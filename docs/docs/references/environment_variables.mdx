@@ -1800,7 +1800,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_ROW_NORMALIZER_KERNEL</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Beam search on a model without a trie: normalize each row's logits with the row logsumexp kernel and take the per-row top-k in the logits' dtype, instead of doing both on an fp32 copy of the logits. Same candidates; a score can differ in its last fp32 bits, so beams with nearly equal scores may swap.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Beam search on a model without a trie: normalize each row's logits with the row logsumexp kernel and take the per-row top-k in the logits' dtype, instead of <code>torch.logsumexp</code> and a top-k on an fp32 copy of the logits. Same candidates; a score can differ in its last fp32 bits, so beams with nearly equal scores may swap.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
   </tbody>

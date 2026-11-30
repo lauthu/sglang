@@ -104,11 +104,11 @@ def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
     return torch.cat(vals), torch.cat(toks)
 
 
-def _rows_topk_logprobs_without_fp32_copy(
+def _rows_topk_logprobs_with_row_normalizer(
     pieces: Sequence[torch.Tensor], num_candidates: int
 ):
-    # _rows_topk_logprobs that reads each piece once for the normalizer and takes
-    # the top-k in the logits' dtype; only the selected values become fp32.
+    # _rows_topk_logprobs with the row logsumexp kernel as normalizer and the
+    # top-k in the logits' dtype; only the selected values become fp32.
     vals, toks = [], []
     for piece in pieces:
         if piece.shape[0] == 0:
@@ -572,7 +572,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     ):
         if self.trie_constraint is None:
             if self._use_row_normalizer_kernel:
-                return _rows_topk_logprobs_without_fp32_copy(
+                return _rows_topk_logprobs_with_row_normalizer(
                     pieces, group.num_candidates
                 )
             return _rows_topk_logprobs(pieces, group.num_candidates)
