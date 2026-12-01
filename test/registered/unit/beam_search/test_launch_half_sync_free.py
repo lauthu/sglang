@@ -192,10 +192,12 @@ class TestBeamLaunchHalf(CustomTestCase):
 
     def test_selection_without_a_trie_never_syncs_the_host(self):
         """Selection from whole-vocabulary logits issues no host sync, on the
-        default path and with the row normalizer kernel."""
-        for use_kernel in (False, True):
-            with self.subTest(use_kernel=use_kernel):
-                with envs.SGLANG_USE_BEAM_ROW_NORMALIZER_KERNEL.override(use_kernel):
+        default path and with the fast selection."""
+        for use_fast_selection in (False, True):
+            with self.subTest(use_fast_selection=use_fast_selection):
+                with envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.override(
+                    use_fast_selection
+                ):
                     # The first call compiles the kernel.
                     _run_request_steps(*_setup(with_trie=False), with_trie=False)
                     torch.cuda.synchronize()

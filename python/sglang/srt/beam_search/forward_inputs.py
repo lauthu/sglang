@@ -42,11 +42,11 @@ class BeamForwardInputs:
     logits_in_lm_head_dtype: bool = False
 
 
-def selects_with_row_normalizer(model_config: ModelConfig) -> bool:
+def uses_fast_vocab_selection(model_config: ModelConfig) -> bool:
     """Whether beam selection takes the row normalizer kernel path: the switch is
     on and the model has no trie. That path reads logits in any dtype."""
     return (
-        envs.SGLANG_USE_BEAM_ROW_NORMALIZER_KERNEL.get()
+        envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
         and get_beam_trie_config(model_config) is None
     )
 
@@ -63,5 +63,5 @@ def build_beam_forward_inputs(
         attention_metadata=attention_metadata,
         # Only a batch of beam requests has attention metadata; nothing samples it.
         logits_in_lm_head_dtype=attention_metadata is not None
-        and selects_with_row_normalizer(model_runner.model_config),
+        and uses_fast_vocab_selection(model_runner.model_config),
     )

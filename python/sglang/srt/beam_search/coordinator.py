@@ -53,7 +53,7 @@ from sglang.srt.beam_search.fork import (
     neutral_member_sampling_params,
     remap_kv_mapping,
 )
-from sglang.srt.beam_search.forward_inputs import selects_with_row_normalizer
+from sglang.srt.beam_search.forward_inputs import uses_fast_vocab_selection
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
@@ -136,10 +136,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
-    _use_row_normalizer_kernel: bool = False
+    _use_fast_vocab_selection: bool = False
 
     def __post_init__(self) -> None:
-        self._use_row_normalizer_kernel = selects_with_row_normalizer(self.model_config)
+        self._use_fast_vocab_selection = uses_fast_vocab_selection(self.model_config)
         config = get_beam_trie_config(self.model_config)
         if config is not None:
             self.trie_constraint = BeamTrieConstraint.load(
@@ -570,7 +570,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         normalizers=None,
     ):
         if self.trie_constraint is None:
-            if self._use_row_normalizer_kernel:
+            if self._use_fast_vocab_selection:
                 return _rows_topk_logprobs_with_row_normalizer(
                     pieces, group.num_candidates
                 )
