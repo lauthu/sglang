@@ -246,6 +246,38 @@ class TestBeamGroup(CustomTestCase):
         self.assertIsNone(results[1].matched_token)
         self.assertAlmostEqual(results[1].beam_score, -0.12, places=5)
 
+    def test_history_on_the_device_gives_the_same_results(self):
+        """Without stop tokens, a group returns the same beams whether its history
+        is on the host or on the device."""
+        results = []
+        for device_history in (False, True):
+            group = self._make_group(stop_token_ids=[], device_history=device_history)
+            group.advance(
+                run_select([0.0], [[-0.1, -0.2, -0.3, -0.4]], [[1, 2, 3, 4]], set(), 2)
+            )
+            # Both survivors descend from the second beam.
+            group.advance(
+                run_select(
+                    group.frontier_cum_logprobs.tolist(),
+                    [[-0.9, -1.0, -1.1, -1.2], [-0.1, -0.2, -0.3, -0.4]],
+                    [[5, 6, 7, 8], [9, 10, 11, 12]],
+                    set(),
+                    2,
+                )
+            )
+            group.advance_final(
+                select_final_topk(
+                    group.frontier_cum_logprobs,
+                    T([[-0.5, -0.9], [-0.1, -0.2]], torch.float32),
+                    T([[13, 14], [15, 16]], torch.int64),
+                    2,
+                )
+            )
+            results.append(group.finalize())
+        on_host, on_device = results
+        self.assertEqual([r.tokens for r in on_host], [[2, 10, 15], [2, 10, 16]])
+        self.assertEqual(on_device, on_host)
+
     def test_insufficient_survivors_finishes_group(self):
         group = self._make_group(stop_token_ids=[5, 6, 7])
         sel = run_select(
