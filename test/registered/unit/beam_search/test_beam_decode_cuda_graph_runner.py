@@ -38,7 +38,9 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 CONFIG = FixedWidthGraphConfig(beam_width=2, max_context_len=4, max_decode_len=3)
 
 
-def _inputs(max_rows, *, trie_head=True) -> BeamGraphInputs:
+def _inputs(
+    max_rows, *, trie_head=True, logits_in_lm_head_dtype=False
+) -> BeamGraphInputs:
     return BeamGraphInputs(
         trie_levels_input=(
             TrieLevelsInput(max_rows=max_rows, device="cpu") if trie_head else None
@@ -46,6 +48,7 @@ def _inputs(max_rows, *, trie_head=True) -> BeamGraphInputs:
         shared_context_input=FixedWidthSharedContextInput(
             max_rows=max_rows, device="cpu", config=CONFIG
         ),
+        logits_in_lm_head_dtype=logits_in_lm_head_dtype,
     )
 
 
@@ -101,6 +104,16 @@ class TestBeamGraphInputs(CustomTestCase):
                     ]
                     self.assertEqual(loaded.tolist(), value.tolist(), field.name)
                 self.assertEqual(tensors, 5)
+
+    def test_graphs_are_captured_for_the_logits_dtype_of_the_batches(self):
+        """A graph captured with the fp32 copy would replay it for every batch."""
+        for in_lm_head_dtype in (False, True):
+            with self.subTest(in_lm_head_dtype=in_lm_head_dtype):
+                inputs = _inputs(
+                    8, trie_head=False, logits_in_lm_head_dtype=in_lm_head_dtype
+                )
+                captured = inputs.prepare_capture_inputs(4)
+                self.assertEqual(captured.logits_in_lm_head_dtype, in_lm_head_dtype)
 
     def test_only_a_batch_that_fits_the_graph_replays(self):
         inputs = _inputs(8)
