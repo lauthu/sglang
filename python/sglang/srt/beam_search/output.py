@@ -47,18 +47,24 @@ def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
     if not results:
         return None
     results = results[: group.num_return]
+    # Beams that finish the same way share one finish reason.
+    finish_reasons: Dict[tuple, dict] = {}
     sequences = []
     for r in results:
-        if r.matched_token is not None:
-            finish_reason = FINISH_MATCHED_TOKEN(matched=r.matched_token)
-        else:
-            finish_reason = FINISH_LENGTH(length=len(r.tokens))
+        finished_by = (r.matched_token, len(r.tokens))
+        finish_reason = finish_reasons.get(finished_by)
+        if finish_reason is None:
+            if r.matched_token is not None:
+                reason = FINISH_MATCHED_TOKEN(matched=r.matched_token)
+            else:
+                reason = FINISH_LENGTH(length=len(r.tokens))
+            finish_reason = finish_reasons[finished_by] = reason.to_json()
         sequences.append(
             BeamSearchSequence(
                 tokens=r.tokens,
                 cum_logprob=r.cum_logprob,
                 beam_score=r.beam_score,
-                finish_reason=finish_reason.to_json(),
+                finish_reason=finish_reason,
             )
         )
     return BeamSearchOutput(sequences=sequences)
