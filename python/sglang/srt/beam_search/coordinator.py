@@ -53,6 +53,7 @@ from sglang.srt.beam_search.fork import (
     neutral_member_sampling_params,
     remap_kv_mapping,
 )
+from sglang.srt.beam_search.forward_inputs import selects_with_row_normalizer
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
@@ -138,9 +139,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     _use_row_normalizer_kernel: bool = False
 
     def __post_init__(self) -> None:
-        self._use_row_normalizer_kernel = (
-            envs.SGLANG_USE_BEAM_ROW_NORMALIZER_KERNEL.get()
-        )
+        self._use_row_normalizer_kernel = selects_with_row_normalizer(self.model_config)
         config = get_beam_trie_config(self.model_config)
         if config is not None:
             self.trie_constraint = BeamTrieConstraint.load(
@@ -290,8 +289,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # Frontier state lives on device: selection consumes device top-2k
             # tensors in place; only k-sized results ever reach the host.
             device=self.req_to_token_pool.device,
-            # No beam of such a group finishes before the last step.
+            # Trie groups and groups without stop tokens: no beam finishes before
+            # the last step.
             device_history=self.trie_constraint is not None or not stop_token_ids,
+            has_trie=self.trie_constraint is not None,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(

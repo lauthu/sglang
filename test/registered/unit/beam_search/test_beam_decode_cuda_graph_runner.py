@@ -105,8 +105,8 @@ class TestBeamGraphInputs(CustomTestCase):
                     self.assertEqual(loaded.tolist(), value.tolist(), field.name)
                 self.assertEqual(tensors, 5)
 
-    def test_graphs_are_captured_for_the_logits_dtype_of_the_batches(self):
-        """A graph captured with the fp32 copy would replay it for every batch."""
+    def test_capture_inputs_carry_the_logits_dtype(self):
+        """A graph captured without it would replay the fp32 copy for every batch."""
         for in_lm_head_dtype in (False, True):
             with self.subTest(in_lm_head_dtype=in_lm_head_dtype):
                 inputs = _inputs(

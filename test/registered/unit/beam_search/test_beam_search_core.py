@@ -278,6 +278,14 @@ class TestBeamGroup(CustomTestCase):
         self.assertEqual([r.tokens for r in on_host], [[2, 10, 15], [2, 10, 16]])
         self.assertEqual(on_device, on_host)
 
+    def test_only_trie_groups_reserve_their_decode_slots(self):
+        """A group without a trie keeps admission's generic estimate, also when it
+        has no stop tokens and keeps its history on the device."""
+        no_stop = dict(stop_token_ids=[], device_history=True)
+        trie_group = self._make_group(has_trie=True, **no_stop)
+        self.assertEqual(trie_group.decode_slot_budget(), 2 * (3 - 1))
+        self.assertIsNone(self._make_group(**no_stop).decode_slot_budget())
+
     def test_insufficient_survivors_finishes_group(self):
         group = self._make_group(stop_token_ids=[5, 6, 7])
         sel = run_select(

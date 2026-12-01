@@ -1228,14 +1228,15 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
-        returns_lm_head_dtype = self._returns_lm_head_dtype(logits_metadata)
-        if returns_lm_head_dtype:
-            logits_buffer = self._borrow_logits_buffer_storage(
+        keeps_lm_head_dtype = self._keeps_lm_head_dtype(logits_metadata)
+        lm_head_out = logits_buffer
+        if keeps_lm_head_dtype:
+            lm_head_out = self._borrow_logits_buffer_storage(
                 hidden_states=hidden_states, lm_head=lm_head, backing=logits_buffer
             )
         with get_forward().scoped(lora_batch_layout=lora_batch_layout):
             logits = self._compute_lm_head(
-                hidden_states, lm_head, embedding_bias, out=logits_buffer
+                hidden_states, lm_head, embedding_bias, out=lm_head_out
             )
         _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
         if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
@@ -1295,7 +1296,7 @@ class LogitsProcessor(nn.Module):
                 "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
             )
 
-        if returns_lm_head_dtype:
+        if keeps_lm_head_dtype:
             return logits[:, : self.vocab_size]
 
         fuse_cast_softcap = (
@@ -1320,10 +1321,10 @@ class LogitsProcessor(nn.Module):
 
         return logits
 
-    def _returns_lm_head_dtype(self, logits_metadata: LogitsMetadata) -> bool:
+    def _keeps_lm_head_dtype(self, logits_metadata: LogitsMetadata) -> bool:
         return (
             logits_metadata.beam_logits_in_lm_head_dtype
-            # Softcapping writes fp32; a tensor-parallel gather has a buffer of its own.
+            # Softcapping writes fp32; the tensor-parallel gather is not supported.
             and not self.final_logit_softcapping
             and not self.do_tensor_parallel_all_gather
         )

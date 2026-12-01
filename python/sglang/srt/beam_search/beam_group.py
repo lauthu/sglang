@@ -75,6 +75,7 @@ class BeamGroup:
         num_return: Optional[int] = None,
         device: torch.device | str = "cpu",
         device_history: bool = False,
+        has_trie: bool = False,
     ):
         self.beam_width = beam_width
         self.num_candidates = 2 * beam_width
@@ -95,6 +96,7 @@ class BeamGroup:
         self.completed: List[CompletedBeam] = []
         self.state = BeamGroupState.DECODING
         self.device_history = device_history
+        self.has_trie = has_trie
         self._device_tokens: List[torch.Tensor] = []
         self._device_parents: List[torch.Tensor] = []
         self._device_final_tokens: Optional[torch.Tensor] = None
@@ -149,10 +151,10 @@ class BeamGroup:
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
-        """Unallocated decode slots needed to finish, for trie groups, which
-        always decode max_new_tokens steps; None defers to the generic estimate,
-        also once the group has retired."""
-        if self.trie_prefix_codes is None or self.retired:
+        """Unallocated decode slots needed to finish, for trie groups: admission
+        has checked that they fit the KV pool. None defers to the generic estimate:
+        for every other group, also one without stop tokens, and once retired."""
+        if not self.has_trie or self.retired:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
