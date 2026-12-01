@@ -289,10 +289,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # Frontier state lives on device: selection consumes device top-2k
             # tensors in place; only k-sized results ever reach the host.
             device=self.req_to_token_pool.device,
-            # Trie groups and groups without stop tokens: no beam finishes before
-            # the last step.
-            device_history=self.trie_constraint is not None or not stop_token_ids,
-            has_trie=self.trie_constraint is not None,
+            device_history=self.trie_constraint is not None,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
