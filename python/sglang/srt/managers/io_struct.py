@@ -125,7 +125,14 @@ class MMInputsProcessError(msgspec.Struct, frozen=True):
 
 
 class BeamSearchOutput(BaseBatchReq, kw_only=True):
-    sequences: List[BeamSearchSequence]
+    sequences: List[BeamSearchSequence] = []
+    # Columnar carrier: avoids 256 per-beam structs and repeated finish_reason dicts.
+    tokens: Optional[List[List[int]]] = None
+    cum_logprobs: Optional[List[float]] = None
+    beam_scores: Optional[List[float]] = None
+    finish_reasons: Optional[List[Dict[str, Any]]] = None
+    texts: Optional[List[str]] = None
+    catalog_results: Optional[List[Optional[Dict[str, Any]]]] = None
 
 
 class PickleWrapper(msgspec.Struct, tag=True, array_like=True):

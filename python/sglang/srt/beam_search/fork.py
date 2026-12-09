@@ -30,8 +30,9 @@ decode step computes the selected token's KV like normal decode.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import List, NamedTuple, Optional
 
+import msgspec
 import torch
 
 
@@ -80,29 +81,78 @@ def alias_members_prompt_kv(
     req_to_token[dst_rows, :prompt_len] = req_to_token[leader_row, :prompt_len]
 
 
+class DetachedMemberKv(msgspec.Struct, frozen=True):
+    """A group's decode region, arena state, staged orphans and member rows,
+    taken out of the group at finish and released after streaming outputs."""
+
+    slots: Optional[torch.Tensor]
+    member_rows: Optional[List[int]]
+    paged_state: Optional[object] = None
+    orphans: List[StagedOrphans] = []
+    # True when finalize already drained the group's selection stream on host.
+    already_synced: bool = False
+
+    def free(self, group, storage) -> None:
+        free_pages = getattr(storage, "free_pages", None)
+        for entry in self.orphans:
+            orphan_slots = collect_orphan_slots(entry.old_mapping, entry.new_mapping)
+            if orphan_slots.numel():
+                if group is not None:
+                    group.slots_freed += orphan_slots.numel()
+                storage.free_tokens(orphan_slots)
+        if self.paged_state is not None:
+            self.paged_state.release(
+                storage.free_tokens,
+                sync_stream=not self.already_synced,
+                free_pages=free_pages,
+            )
+        if self.slots is not None:
+            storage.free_tokens(self.slots.flatten().unique())
+        if self.member_rows is not None:
+            storage.release_rows(self.member_rows)
+
+
+def detach_member_rows(
+    group, storage, *, orphans: Optional[List[StagedOrphans]] = None, already_synced: bool = False
+) -> Optional[DetachedMemberKv]:
+    """Take the decode region, arena state and member rows out of the group
+    without freeing them. Idempotent; rewinds the leader row immediately."""
+    paged_state = getattr(group, "gr_paged_kv", None)
+    if paged_state is not None and paged_state.released:
+        paged_state = None
+    orphans = orphans or []
+    if group.member_rows is None and paged_state is None and not orphans:
+        return None
+    slots = None
+    member_rows = None
+    if group.member_rows is not None:
+        leader = group.leader
+        start = group.prompt_len
+        end = leader.kv.kv_allocated_len
+        if paged_state is None and end > start:
+            slots = storage.requests.req_to_token[group.all_rows, start:end]
+            # Rewind immediately so the leader's per-Req release skips decode slots.
+            leader.kv.set_row_len(start)
+        member_rows = group.member_rows_cpu.tolist()
+        group.member_rows = None
+        group.member_rows_cpu = None
+        group.all_rows = None
+    return DetachedMemberKv(
+        slots=slots,
+        member_rows=member_rows,
+        paged_state=paged_state,
+        orphans=orphans,
+        already_synced=already_synced,
+    )
+
+
 def free_member_rows(group, storage) -> None:
     """Release the decode-suffix KV plus the member row slots through the KV
     storage. Idempotent; must run while the leader's kv info still carries the
     lockstep allocated length."""
-    paged_state = getattr(group, "gr_paged_kv", None)
-    if paged_state is not None:
-        # Reservation precedes prefill/member spawn, including D=1 and errors.
-        paged_state.release(storage.free_tokens)
-    if group.member_rows is None:
-        return
-    leader = group.leader
-    start = group.prompt_len
-    end = leader.kv.kv_allocated_len
-    if paged_state is None and end > start:
-        # The rewind below is required: without it the leader's own per-Req
-        # release frees this decode region a second time.
-        slots = storage.requests.req_to_token[group.all_rows, start:end]
-        storage.free_tokens(slots.flatten().unique())
-        leader.kv.set_row_len(start)
-    storage.release_rows(group.member_rows_cpu.tolist())
-    group.member_rows = None
-    group.member_rows_cpu = None
-    group.all_rows = None
+    detached = detach_member_rows(group, storage)
+    if detached is not None:
+        detached.free(group, storage)
 
 
 def remap_kv_mapping(

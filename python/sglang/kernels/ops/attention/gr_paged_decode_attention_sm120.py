@@ -44,6 +44,28 @@ def gr_paged_decode_attention(
         context_lens,
         history_lens,
     )
+    is_capturing = torch.cuda.is_current_stream_capturing()
+    stream_id = (
+        torch.cuda.current_stream(q.device).cuda_stream if not is_capturing else 0
+    )
+    if _workspace is not None and not is_capturing:
+        fast_key = (
+            "sm120_fast",
+            q.device,
+            q.dtype,
+            q.shape,
+            q.stride(),
+            page_size,
+            stream_id,
+        )
+        prepared = _workspace.get(fast_key)
+        if prepared is not None:
+            compiled, num_splits, partials = prepared
+            out = torch.empty_like(q)
+            compiled(*inputs, out if num_splits == 1 else partials, out, float(scale))
+            return out
+    else:
+        fast_key = None
     sm_count = torch.cuda.get_device_properties(q.device).multi_processor_count
     context_capacity = context_pages.shape[1] * page_size
     split_cap = min(16, max(1, context_capacity // 256))
@@ -137,6 +159,13 @@ def gr_paged_decode_attention(
                 options="--enable-tvm-ffi",
             )
             _COMPILED[cache_key] = compiled
+
+        if fast_key is not None:
+            _workspace[fast_key] = (
+                compiled,
+                num_splits,
+                partials if num_splits > 1 else None,
+            )
 
         compiled(*tensors, float(scale))
 

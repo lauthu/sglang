@@ -1191,12 +1191,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     )
                 else:
                     pin_memory = is_pin_memory_available(device)
-                    ret.extend_seq_lens = torch.tensor(
-                        extend_seq_lens, dtype=torch.int32, pin_memory=pin_memory
+                    n_ext = len(extend_seq_lens)
+                    ext_dev = torch.tensor(
+                        extend_seq_lens + extend_prefix_lens,
+                        dtype=torch.int32,
+                        pin_memory=pin_memory,
                     ).to(device, non_blocking=True)
-                    ret.extend_prefix_lens = torch.tensor(
-                        extend_prefix_lens, dtype=torch.int32, pin_memory=pin_memory
-                    ).to(device, non_blocking=True)
+                    ret.extend_seq_lens = ext_dev[:n_ext]
+                    ret.extend_prefix_lens = ext_dev[n_ext:]
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
             else:

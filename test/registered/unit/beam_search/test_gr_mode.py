@@ -274,6 +274,45 @@ class TestGRAdmission(CustomTestCase):
                 _, error = self.admit(True, width, **kwargs)
                 self.assertIn(message, error)
 
+    def test_sampling_batch_info_reuses_cached_neutral_scalars_for_beam_only(self):
+        """Beam-only batches skip 4 per-batch tensor allocations; mixed batches
+        preserve each request's sampling parameters."""
+        from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.test.test_utils import published_topology
+
+        req1, err1 = self.admit(True, 4)
+        req2, err2 = self.admit(True, 4)
+        self.assertIsNone(err1)
+        self.assertIsNone(err2)
+        for r in (req1, req2):
+            r.custom_logit_processor = None
+            r.return_sampling_mask = False
+            r.sampling_logprobs_mode = "selected"
+        ordinary_params = SamplingParams(temperature=0.5, top_p=0.8, top_k=5)
+        ordinary_params.normalize(None)
+        ordinary_req = _Req(
+            beam_group=None,
+            sampling_params=ordinary_params,
+            custom_logit_processor=None,
+            return_sampling_mask=False,
+            sampling_logprobs_mode="selected",
+        )
+        with published_topology():
+            info = SamplingBatchInfo.from_schedule_batch(
+                _Req(reqs=[req1, req2], device="cpu"), 16
+            )
+            mixed_info = SamplingBatchInfo.from_schedule_batch(
+                _Req(reqs=[req1, ordinary_req], device="cpu"), 16
+            )
+        self.assertEqual(info.temperatures.shape, (2, 1))
+        self.assertEqual(info.temperatures.stride(0), 0)
+        self.assertEqual(info.top_ps.stride(0), 0)
+        self.assertEqual(info.top_ks.stride(0), 0)
+        self.assertEqual(info.min_ps.stride(0), 0)
+        self.assertEqual(mixed_info.temperatures.view(-1).tolist(), [1.0, 0.5])
+        self.assertEqual(mixed_info.top_ks.tolist(), [req1.sampling_params.top_k, 5])
+
 
 class TestGRCandidateSelection(CustomTestCase):
     def test_full_vocabulary_oracle(self):

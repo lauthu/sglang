@@ -2368,13 +2368,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # Stay on pinned CPU; H2D is deferred to forward stream via
         # resolve_forward_inputs.
         pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
-        seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
-            self.device, non_blocking=True
+        n_reqs = len(reqs)
+        lens_staged = torch.tensor(
+            seq_lens + orig_seq_lens, dtype=torch.int64, pin_memory=_pin
         )
-        seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        orig_seq_lens_tensor = torch.tensor(
-            orig_seq_lens, dtype=torch.int32, pin_memory=_pin
-        ).to(self.device, non_blocking=True)
+        seq_lens_cpu = lens_staged[:n_reqs]
+        lens_dev = lens_staged.to(self.device, non_blocking=True)
+        seq_lens_tensor = lens_dev[:n_reqs]
+        orig_seq_lens_tensor = lens_dev[n_reqs:].to(torch.int32)
 
         # Set batch fields needed by alloc_for_extend
         self.prefix_lens = prefix_lens

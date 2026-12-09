@@ -169,6 +169,71 @@ class TestFlushPrefill(CustomTestCase):
             ["free_group_begin", SEND, *kv_calls, "free_group_end"],
         )
 
+    def test_decode_streams_beam_reply_before_releasing_kv(self):
+        """A finished beam group in decode streams its reply before releasing
+        the leader's KV cache and freeing the group's arena/member KV."""
+        log = []
+        allocator = Mock()
+        allocator.free_group_begin.side_effect = lambda: log.append("free_group_begin")
+        allocator.free_group_end.side_effect = lambda: log.append("free_group_end")
+        streamer = Mock()
+        streamer.stream_output.side_effect = lambda *args: log.append("send")
+        beam_coord = Mock()
+        beam_coord.commit_decode.side_effect = lambda reqs, it: log.append("commit_decode")
+        beam_coord.free_finished_member_kv.side_effect = lambda: log.append(
+            "free_finished_member_kv"
+        )
+        req = _req("b0", 1)
+        req.beam_group = SimpleNamespace(retired=True)
+        req.finish_outside_step(SimpleNamespace())
+        kwargs = dict.fromkeys(
+            f.name for f in fields(SchedulerBatchResultProcessor) if f.default is MISSING
+        )
+        kwargs.update(
+            is_generation=True,
+            disaggregation_mode=DisaggregationMode.NULL,
+            model_config=SimpleNamespace(
+                self_opened_think_start_ids=None, think_end_ids=None
+            ),
+            token_to_kv_pool_allocator=allocator,
+            metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
+            model_worker=Mock(
+                prepare_for_kv_cache_release=lambda r: log.append("prep_release")
+            ),
+            request_retirer=release_only_retirer(tree_cache=Mock()),
+            output_streamer=streamer,
+            beam_coordinator=beam_coord,
+            still_in_batch=lambda r: True,
+        )
+        batch = ScheduleBatch(reqs=[req], spec_algorithm=SpeculativeAlgorithm.NONE)
+        batch.forward_iter = 3
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=torch.tensor([0]),
+        )
+        with (
+            published_topology(),
+            patch(
+                f"{RETIRER}.release_kv_cache",
+                lambda r, tree, *, checkpoint: log.append(("release_kv", r.rid)),
+            ),
+        ):
+            SchedulerBatchResultProcessor(**kwargs).process_batch_result_decode(
+                batch, result
+            )
+        self.assertEqual(
+            log,
+            [
+                "free_group_begin",
+                "commit_decode",
+                "send",
+                "prep_release",
+                ("release_kv", "b0"),
+                "free_finished_member_kv",
+                "free_group_end",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

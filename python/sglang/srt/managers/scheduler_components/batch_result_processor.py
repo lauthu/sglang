@@ -631,6 +631,8 @@ class SchedulerBatchResultProcessor:
             kv_ops,
             skip_stream_req,
         )
+        if self.beam_coordinator is not None:
+            self.beam_coordinator.free_finished_member_kv()
 
         can_run_cuda_graph = result.can_run_cuda_graph
         # None on decode->extend converted batches; they are decode work and
@@ -1170,6 +1172,7 @@ class SchedulerBatchResultProcessor:
         reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
         if batch.spec_algorithm.is_none() and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
+        deferred_kv_ops: List[Callable[[], None]] = []
 
         for i, req in enumerate(batch.reqs):
             req: Req
@@ -1182,7 +1185,12 @@ class SchedulerBatchResultProcessor:
             if req.beam_group is not None:
                 req.time_stats.set_last_decode_finish_time()
                 self._handle_finish_state_updated_req(
-                    req, batch, result, i, logits_output
+                    req,
+                    batch,
+                    result,
+                    i,
+                    logits_output,
+                    deferred_kv_ops=deferred_kv_ops,
                 )
                 continue
 
@@ -1259,6 +1267,10 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
+        for op in deferred_kv_ops:
+            op()
+        if self.beam_coordinator is not None:
+            self.beam_coordinator.free_finished_member_kv()
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
@@ -1537,6 +1549,8 @@ class SchedulerBatchResultProcessor:
         i: int,
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
+        *,
+        deferred_kv_ops: Optional[List[Callable[[], None]]] = None,
     ):
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
@@ -1607,13 +1621,19 @@ class SchedulerBatchResultProcessor:
                 if not self.decode_offload_manager.offload_kv_cache(req):
                     self.decode_offload_manager.finalize_release_on_finish(req)
             else:
-                self._prepare_kv_cache_release(req)
                 checkpoint = (
                     req.mamba_lazy_checkpoint
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                self.request_retirer.release(req, checkpoint=checkpoint)
+                if deferred_kv_ops is not None:
+                    deferred_kv_ops.append(partial(self._prepare_kv_cache_release, req))
+                    deferred_kv_ops.append(
+                        partial(self.request_retirer.release, req, checkpoint=checkpoint)
+                    )
+                else:
+                    self._prepare_kv_cache_release(req)
+                    self.request_retirer.release(req, checkpoint=checkpoint)
 
             req.time_stats.set_completion_time()
 

@@ -261,6 +261,69 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
         self.assertEqual(len(allocator.freed), len(by_rows) + len(orphans))
         self.assertEqual(coordinator._num_live_groups, 0)
 
+    def test_finish_defers_member_kv_and_arena_free_until_after_stream(self):
+        """Finishing a group detaches member KV and arena pages without freeing
+        them until free_finished_member_kv runs after streaming outputs."""
+        from sglang.srt.beam_search.paged_kv import GRPagedKVState
+
+        req_to_token = torch.arange(36, dtype=torch.int64).reshape(3, 12)
+        pool = _FakeReqToTokenPool(req_to_token)
+        allocator = _FakeAllocator()
+        allocator.page_size = 1
+        allocator.device = "cpu"
+        allocator.alloc = lambda size: torch.arange(100, 100 + size, dtype=torch.int64)
+        free_pages = []
+        allocator.free_page_ids = lambda ids: free_pages.extend(ids.tolist())
+
+        from sglang.srt.beam_search.coordinator import BeamCoordinator
+
+        coordinator = BeamCoordinator(
+            model_config=None,
+            spec_algorithm=None,
+            dllm_enabled=False,
+            max_req_len=0,
+            req_to_token_pool=pool,
+            token_to_kv_pool_allocator=allocator,
+            tree_cache=None,
+            future_map=None,
+        )
+        coordinator._num_live_groups = 1
+        paged = GRPagedKVState(5, 3, 3, 1)
+        paged.reserve(allocator)
+        leader = SimpleNamespace(
+            to_finish=None,
+            finish_outside_step=lambda reason: setattr(leader, "finished_reason", reason),
+            kv=ReqKvInfo(kv_allocated_len=5, kv_committed_len=5),
+        )
+        group = SimpleNamespace(
+            leader=leader,
+            prompt_len=5,
+            member_rows=torch.tensor([1, 2], dtype=torch.int64),
+            member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
+            all_rows=torch.tensor([0, 1, 2], dtype=torch.int64),
+            gr_paged_kv=paged,
+            finalize=lambda: [SimpleNamespace(matched_token=None)],
+            num_committed=3,
+            pending_orphans=[],
+            slots_freed=0,
+            retired=False,
+            _pending_steps=[],
+            _selection_stream_synced=True,
+        )
+
+        coordinator._finish_group(group)
+        self.assertEqual(free_pages, [])
+        self.assertEqual(pool.freed, [])
+        self.assertFalse(paged.released)
+        self.assertTrue(group.retired)
+        self.assertEqual(coordinator._num_live_groups, 0)
+
+        coordinator.free_finished_member_kv()
+        coordinator.free_finished_member_kv()
+        self.assertEqual(sorted(free_pages), list(range(100, 106)))
+        self.assertEqual(sorted(pool.freed), [1, 2])
+        self.assertTrue(paged.released)
+
 
 class TestNeutralParams(CustomTestCase):
     def test_neutral_params(self):
