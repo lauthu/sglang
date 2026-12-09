@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sglang-sid-scheduler-plugin"
+version = "0.1.0"
+description = "Out-of-tree SGLang scheduler plugin for multi-request GR/SID beam search"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.entry-points."sglang.srt.plugins"]
+sid_scheduler = "sglang_sid_scheduler_plugin:register_plugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]
