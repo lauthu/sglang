@@ -60,7 +60,8 @@ Live counters, physical decode row histograms, wait-budget distributions, and de
 | `SID_SCHED_MODE` | `off` | `off`, `observe`, `policy`, or `graph_guard`. |
 | `SID_SCHED_WAIT_BUDGET_MS` | `18.43` | Wait-budget guard `W` (`ms`, typically `L / 4` of E2E P99 SLO `L`). |
 | `SID_SCHED_FINISH_RATIO` | `0.5` | Fraction of active beam rows with `rem_steps == 1` (`D3`) that triggers 1-step drain deferral. |
-| `SID_SCHED_SOFT_CAP_ROWS` | `768` | Active beam row threshold at or above which decode is treated as saturated (`D2` cohorts drain before admitting fresh prefills, within budget `W`). |
+| `SID_SCHED_SOFT_CAP_ROWS` | `768` | Active beam row threshold at or above which decode is treated as saturated (`D2` cohorts drain before admitting fresh prefills, within budget `W`). For ultra-wide beams (`beam_width >= 1,800`, e.g. LinkedIn QRP/LHA), `soft_cap = 768 <= beam_width` automatically drains saturated `1,800+`-row groups before admitting overlapping prefills. |
+| `SID_SCHED_ENABLE_WAIT_BUDGET` | `true` | Enforce wait-budget override `W`. Set to `false` for offline batch-throughput pipelines (e.g. LinkedIn QRP) so full multi-request prefill waves form cleanly behind draining `1,800`-beam decode steps while retaining the `BeamDecodeCudaGraphRunner` ceiling and aging-SJF. |
 | `SID_SCHED_MAX_GRAPH_ROWS` | `0` | Explicit max beam-graph row cap (`0` = auto-detect from `BeamDecodeCudaGraphRunner`). |
 | `SID_SCHED_ENABLE_AGING_SJF` | `true` | Enable starvation-safe aging shortest-prefill-first ordering on pure-SID waiting queues in `graph_guard` mode. |
 | `SID_SCHED_AGING_TOK_PER_MS` | `96.0` | Aging slope (`tokens/ms`) so a `2,048`-token prompt overtakes a fresh `256`-token prompt after `~18.7 ms` (`~ W`). |

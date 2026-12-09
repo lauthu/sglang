@@ -113,6 +113,7 @@ class TestSidSchedulerPlugin(CustomTestCase):
     def setUp(self):
         self._saved_mode = sid_plugin.STATE.mode
         self._saved_budget = sid_plugin.STATE.wait_budget_ms
+        self._saved_enable_budget = sid_plugin.STATE.enable_wait_budget
         self._saved_soft_cap = sid_plugin.STATE.soft_batch_cap_rows
         self._saved_aging = sid_plugin.STATE.aging_tokens_per_ms
         sid_plugin.STATE._cached_max_beam_graph_rows = None
@@ -121,6 +122,7 @@ class TestSidSchedulerPlugin(CustomTestCase):
     def tearDown(self):
         sid_plugin.STATE.mode = self._saved_mode
         sid_plugin.STATE.wait_budget_ms = self._saved_budget
+        sid_plugin.STATE.enable_wait_budget = self._saved_enable_budget
         sid_plugin.STATE.soft_batch_cap_rows = self._saved_soft_cap
         sid_plugin.STATE.aging_tokens_per_ms = self._saved_aging
         sid_plugin.STATE._cached_max_beam_graph_rows = None
@@ -209,6 +211,20 @@ class TestSidSchedulerPlugin(CustomTestCase):
             self.assertTrue(
                 sid_plugin.around_should_defer_prefill(
                     lambda *a, **kw: False, sched, d2_saturated
+                )
+            )
+
+            # 5. Offline throughput mode (`enable_wait_budget=False`) keeps draining saturated
+            # cohorts even when aged waiters exceed W, forming full prefill waves behind D3.
+            sid_plugin.STATE.enable_wait_budget = False
+            self.assertTrue(
+                sid_plugin.around_should_defer_prefill(
+                    lambda *a, **kw: False, aged_sched, d3_finishing
+                )
+            )
+            self.assertTrue(
+                sid_plugin.around_should_defer_prefill(
+                    lambda *a, **kw: False, aged_sched, d2_saturated
                 )
             )
 

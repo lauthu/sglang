@@ -86,6 +86,10 @@ class SidSchedulerState:
         # growing past it stalls active cohorts unless waiting work approaches W.
         self.soft_batch_cap_rows: int = _env_int("SID_SCHED_SOFT_CAP_ROWS", 768)
         self.configured_max_graph_rows: int = _env_int("SID_SCHED_MAX_GRAPH_ROWS", 0)
+        # Disable wait-budget override under sustained offline batching (`0` = pure drain
+        # once `finish_ratio >= threshold` or `active_rows >= soft_cap`, maximizing batch
+        # throughput when beam_width >= 1,800 saturates Tensor Cores in a single group).
+        self.enable_wait_budget: bool = _env_bool("SID_SCHED_ENABLE_WAIT_BUDGET", True)
         # 96 tok/ms lets a 2,048-token prompt overtake a 256-token prompt after ~18.7 ms (~W).
         self.aging_tokens_per_ms: float = _env_float("SID_SCHED_AGING_TOK_PER_MS", 96.0)
         self.enable_aging_sjf: bool = _env_bool("SID_SCHED_ENABLE_AGING_SJF", True)
@@ -488,7 +492,7 @@ def around_should_defer_prefill(original_fn, self, running_batch, *args, **kwarg
             STATE.counts["contention.deferred"] += 1
             STATE.counts["graph_guard.defer_at_cap"] += 1
         elif finish_ratio >= STATE.finish_row_ratio_threshold:
-            if projected_wait_ms >= STATE.wait_budget_ms:
+            if STATE.enable_wait_budget and projected_wait_ms >= STATE.wait_budget_ms:
                 defer = False
                 reason = "budget_reached_allow_prefill"
                 STATE.counts["contention.allow_prefill"] += 1
@@ -498,7 +502,7 @@ def around_should_defer_prefill(original_fn, self, running_batch, *args, **kwarg
                 reason = "high_finish_ratio_defer_prefill"
                 STATE.counts["contention.deferred"] += 1
         elif sid.active_rows >= STATE.soft_batch_cap_rows:
-            if projected_wait_ms >= STATE.wait_budget_ms:
+            if STATE.enable_wait_budget and projected_wait_ms >= STATE.wait_budget_ms:
                 defer = False
                 reason = "soft_cap_budget_allow_prefill"
                 STATE.counts["contention.allow_prefill"] += 1
@@ -767,6 +771,7 @@ def around_get_internal_state(original_fn, self, recv_req, *args, **kwargs):
         "wait_budget_ms": STATE.wait_budget_ms,
         "finish_row_ratio_threshold": STATE.finish_row_ratio_threshold,
         "soft_batch_cap_rows": STATE.soft_batch_cap_rows,
+        "enable_wait_budget": STATE.enable_wait_budget,
         "max_beam_graph_rows": STATE.resolve_max_beam_graph_rows(self),
         "aging_tokens_per_ms": STATE.aging_tokens_per_ms,
         "enable_aging_sjf": STATE.enable_aging_sjf,
