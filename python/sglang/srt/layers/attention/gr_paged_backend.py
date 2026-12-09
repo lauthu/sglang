@@ -10,26 +10,33 @@ from dataclasses import dataclass, field
 from math import gcd
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
-from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
 )
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
-# Select once per worker, outside the decode hot path.
+# Select once per worker, outside the decode and prefill hot paths.
 _device_capability = (
     torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 )
 if _device_capability == (12, 0):
+    from sglang.kernels.ops.attention.flash_attention_v4_sm120 import (
+        flash_attn_with_kvcache,
+    )
     from sglang.kernels.ops.attention.gr_paged_decode_attention_sm120 import (
         gr_paged_decode_attention,
     )
 else:
+    from sglang.kernels.ops.attention.flash_attention_v4 import (
+        flash_attn_with_kvcache,
+    )
     from sglang.kernels.ops.attention.gr_paged_decode_attention import (
         gr_paged_decode_attention,
     )
@@ -178,6 +185,11 @@ class GRPagedAttentionBackend(AttentionBackend):
     """Ordinary SGLang backend; owns compute scratch, never KV allocations."""
 
     _cuda_graph_metadata = None
+    _pinned_scalars_ring = None
+    _pinned_scalars_np = None
+    _pinned_scalars_idx = 0
+    _prefill_ratio_offsets = None
+    _paged_kv_views = None
 
     def __init__(self, runner):
         super().__init__()
@@ -199,7 +211,37 @@ class GRPagedAttentionBackend(AttentionBackend):
             raise ValueError("gr_paged requires head-sharded KV (TP <= KV heads)")
         if self.token_to_kv_pool.page_size != self.page_size:
             raise ValueError("gr_paged backend and KV pool page sizes must agree")
+        self._paged_kv_views = {}
         torch.backends.cuda.matmul.allow_tf32 = False
+
+    def _stage_int32_cpu(self, values, device):
+        if self._pinned_scalars_ring is None:
+            self._pinned_scalars_ring = torch.zeros(
+                (16, 4), dtype=torch.int32, pin_memory=True
+            )
+            self._pinned_scalars_np = self._pinned_scalars_ring.numpy()
+            self._pinned_scalars_idx = 0
+        idx = self._pinned_scalars_idx & 15
+        self._pinned_scalars_idx += 1
+        n = len(values)
+        self._pinned_scalars_np[idx, :n] = values
+        return self._pinned_scalars_ring[idx, :n]
+
+    def _stage_int32(self, values, device):
+        if device.type != "cuda" or not is_pin_memory_available(device):
+            return async_h2d(values, dtype=torch.int32, device=device)
+        return self._stage_int32_cpu(values, device).to(device, non_blocking=True)
+
+    def _get_prefill_ratio_offsets(self, ratio: int, device: torch.device):
+        cache = self._prefill_ratio_offsets
+        if cache is None:
+            cache = self._prefill_ratio_offsets = {}
+        key = (ratio, device)
+        offsets = cache.get(key)
+        if offsets is None:
+            offsets = torch.arange(ratio, dtype=torch.int32, device=device)
+            cache[key] = offsets
+        return offsets
 
     @property
     def requires_eager_metadata(self):
@@ -285,13 +327,19 @@ class GRPagedAttentionBackend(AttentionBackend):
             ancestors[0, :width, :history_len].copy_(meta.topk_indices)
             if width < bs:
                 ancestors[0, width:, :history_len].zero_()
-            pin = is_pin_memory_available(pages.device)
-            self._cuda_graph_lengths.copy_(
-                torch.tensor(
-                    [meta.context_len, history_len], dtype=torch.int32, pin_memory=pin
-                ),
-                non_blocking=pin,
-            )
+            if pages.device.type == "cuda" and is_pin_memory_available(pages.device):
+                self._cuda_graph_lengths.copy_(
+                    self._stage_int32_cpu([meta.context_len, history_len], pages.device),
+                    non_blocking=True,
+                )
+            else:
+                self._cuda_graph_lengths.copy_(
+                    async_h2d(
+                        [meta.context_len, history_len],
+                        dtype=torch.int32,
+                        device=pages.device,
+                    )
+                )
         self.forward_metadata = metadata[bs]
         self.context_lens = self._cuda_graph_lengths[:1]
         self.history_lens = self._cuda_graph_lengths[1:]
@@ -302,16 +350,11 @@ class GRPagedAttentionBackend(AttentionBackend):
             if meta is None or meta.page_size != self.page_size:
                 raise ValueError("gr_paged decode requires matching GR page metadata")
             self.forward_metadata = meta
-            self.context_lens = async_h2d(
-                [meta.context_len],
-                dtype=torch.int32,
-                device=meta.context_pages.device,
+            staged = self._stage_int32(
+                [meta.context_len, meta.step + 1], meta.context_pages.device
             )
-            self.history_lens = async_h2d(
-                [meta.step + 1],
-                dtype=torch.int32,
-                device=meta.context_pages.device,
-            )
+            self.context_lens = staged[:1]
+            self.history_lens = staged[1:]
         elif batch.forward_mode.is_extend() and not batch.forward_mode.is_mixed():
             if len(batch.extend_seq_lens_cpu) != 1:
                 raise ValueError("gr_paged supports one admitted GR group per batch")
@@ -320,29 +363,36 @@ class GRPagedAttentionBackend(AttentionBackend):
             context_len = prefix + query_len
             if context_len < 1 or query_len < 1:
                 raise ValueError("gr_paged requires a nonempty prefill suffix")
-            context_locs = self.req_to_token_pool.req_to_token[
-                batch.req_pool_indices[0], :context_len
-            ]
+            req_to_token = self.req_to_token_pool.req_to_token
+            if (
+                isinstance(batch, ForwardBatch)
+                and batch.req_pool_indices_cpu is not None
+                and batch.req_pool_indices_cpu.numel() > 0
+            ):
+                context_locs = req_to_token[
+                    int(batch.req_pool_indices_cpu[0]), :context_len
+                ]
+            elif batch.req_pool_indices.device.type == "cpu":
+                context_locs = req_to_token[int(batch.req_pool_indices[0]), :context_len]
+            else:
+                context_locs = req_to_token[batch.req_pool_indices[:1], :context_len][0]
             pages = context_locs[:: self.page_size] // self.page_size
             # Subdivide allocator pages into zero-copy prefill KV views.
             prefill_page_size = gcd(self.page_size, 64)
             ratio = self.page_size // prefill_page_size
             block_table = pages.unsqueeze(0).to(torch.int32)
             if ratio > 1:
-                offsets = torch.arange(ratio, dtype=torch.int32, device=pages.device)
+                offsets = self._get_prefill_ratio_offsets(ratio, pages.device)
                 block_table = (block_table[..., None] * ratio + offsets).flatten(1)
+            staged = self._stage_int32([context_len, 0, query_len], pages.device)
             self.forward_metadata = _PrefillMetadata(
                 context_pages=pages,
                 context_len=context_len,
                 prefix_len=prefix,
                 prefill_page_size=prefill_page_size,
                 block_table=block_table,
-                cache_seqlens=async_h2d(
-                    [context_len], dtype=torch.int32, device=pages.device
-                ),
-                cu_seqlens_q=async_h2d(
-                    [0, query_len], dtype=torch.int32, device=pages.device
-                ),
+                cache_seqlens=staged[:1],
+                cu_seqlens_q=staged[1:],
             )
         elif not batch.forward_mode.is_idle():
             raise ValueError("gr_paged supports prefill and decode only")
@@ -374,10 +424,26 @@ class GRPagedAttentionBackend(AttentionBackend):
     def _prefill_attention(self, q, key_pool, value_pool, meta, scale, out=None):
         kv_heads, head_dim = key_pool.shape[-2:]
         page_size = meta.prefill_page_size
+        views = self._paged_kv_views
+        view_key = (
+            key_pool.data_ptr(),
+            value_pool.data_ptr(),
+            key_pool.shape,
+            key_pool.stride(),
+            page_size,
+        )
+        cached = views.get(view_key) if views is not None else None
+        if cached is None:
+            k_cache = paged_kv_view(key_pool, page_size, kv_heads, head_dim)
+            v_cache = paged_kv_view(value_pool, page_size, kv_heads, head_dim)
+            if views is not None:
+                views[view_key] = (k_cache, v_cache)
+        else:
+            k_cache, v_cache = cached
         return flash_attn_with_kvcache(
             q=q,
-            k_cache=paged_kv_view(key_pool, page_size, kv_heads, head_dim),
-            v_cache=paged_kv_view(value_pool, page_size, kv_heads, head_dim),
+            k_cache=k_cache,
+            v_cache=v_cache,
             page_table=meta.block_table,
             cache_seqlens=meta.cache_seqlens,
             cu_seqlens_q=meta.cu_seqlens_q,

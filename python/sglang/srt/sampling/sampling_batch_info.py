@@ -34,6 +34,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@cache
+def _neutral_beam_sampling_scalars(
+    device: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Beam leaders carry neutral params (temp=1, top_p=1, top_k=TOP_K_ALL, min_p=0).
+    return (
+        torch.ones((1, 1), dtype=torch.float, device=device),
+        torch.ones((1,), dtype=torch.float, device=device),
+        torch.full((1,), TOP_K_ALL, dtype=torch.int32, device=device),
+        torch.zeros((1,), dtype=torch.float, device=device),
+    )
+
+
 def _rows_to_device_indices(
     rows: List[int], device: str, pin: Optional[bool] = None
 ) -> torch.Tensor:
@@ -137,30 +150,48 @@ class SamplingBatchInfo:
         reqs = batch.reqs
         device = batch.device
         _pin = is_pin_memory_available(device)
-        temperatures = (
-            torch.tensor(
-                [r.sampling_params.temperature for r in reqs],
+        if (
+            reqs
+            and all(r.beam_group is not None for r in reqs)
+            and all(
+                r.sampling_params.temperature == 1.0
+                and r.sampling_params.top_p == 1.0
+                and r.sampling_params.top_k == TOP_K_ALL
+                and r.sampling_params.min_p == 0.0
+                for r in reqs
+            )
+        ):
+            n = len(reqs)
+            t1, p1, k1, m1 = _neutral_beam_sampling_scalars(str(device))
+            temperatures = t1.expand(n, 1)
+            top_ps = p1.expand(n)
+            top_ks = k1.expand(n)
+            min_ps = m1.expand(n)
+        else:
+            temperatures = (
+                torch.tensor(
+                    [r.sampling_params.temperature for r in reqs],
+                    dtype=torch.float,
+                    pin_memory=_pin,
+                )
+                .to(device, non_blocking=True)
+                .view(-1, 1)
+            )
+            top_ps = torch.tensor(
+                [r.sampling_params.top_p for r in reqs],
                 dtype=torch.float,
                 pin_memory=_pin,
-            )
-            .to(device, non_blocking=True)
-            .view(-1, 1)
-        )
-        top_ps = torch.tensor(
-            [r.sampling_params.top_p for r in reqs],
-            dtype=torch.float,
-            pin_memory=_pin,
-        ).to(device, non_blocking=True)
-        top_ks = torch.tensor(
-            [r.sampling_params.top_k for r in reqs],
-            dtype=torch.int32,
-            pin_memory=_pin,
-        ).to(device, non_blocking=True)
-        min_ps = torch.tensor(
-            [r.sampling_params.min_p for r in reqs],
-            dtype=torch.float,
-            pin_memory=_pin,
-        ).to(device, non_blocking=True)
+            ).to(device, non_blocking=True)
+            top_ks = torch.tensor(
+                [r.sampling_params.top_k for r in reqs],
+                dtype=torch.int32,
+                pin_memory=_pin,
+            ).to(device, non_blocking=True)
+            min_ps = torch.tensor(
+                [r.sampling_params.min_p for r in reqs],
+                dtype=torch.float,
+                pin_memory=_pin,
+            ).to(device, non_blocking=True)
         sampling_seed = (
             torch.tensor(
                 [

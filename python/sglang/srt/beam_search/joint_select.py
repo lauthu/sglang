@@ -100,10 +100,22 @@ def joint_select(
         ),
     )
 
-    if stop_token_ids.numel() > 0:  # static-shape branch, constant under capture
-        is_stop = torch.isin(tokens, stop_token_ids)
-    else:
-        is_stop = torch.zeros_like(tokens, dtype=torch.bool)
+    if stop_token_ids.numel() == 0:
+        zeros = tokens.new_zeros(num_candidates)
+        return SelectResult(
+            next_tokens=tokens[:k],
+            parent_idx=parent[:k],
+            new_cum_logprobs=cand_scores[:k],
+            num_survivors=torch.full(
+                (), min(k, tokens.shape[0]), dtype=tokens.dtype, device=tokens.device
+            ),
+            fin_tokens=zeros,
+            fin_parent_idx=zeros,
+            fin_cum_logprobs=cand_scores.new_zeros(num_candidates),
+            num_finished=tokens.new_zeros(()),
+        )
+
+    is_stop = torch.isin(tokens, stop_token_ids)
 
     non_stop = ~is_stop
     non_stop_rank = non_stop.long().cumsum(0)  # 1-based at non-stop positions

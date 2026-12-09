@@ -372,6 +372,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     def free(self, free_index: torch.Tensor):
         raise NotImplementedError()
 
+    def free_page_ids(self, page_ids: torch.Tensor):
+        """Free distinct page IDs directly without deduplicating token slots."""
+        self.free(page_ids * self.page_size)
+
     def free_full(self, free_index: torch.Tensor):
         """Free full-attention slots whose paired SWA slots the caller already
         released. A single pool has no SWA peer, so this is a plain free()."""

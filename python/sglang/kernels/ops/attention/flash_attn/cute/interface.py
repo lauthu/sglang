@@ -404,9 +404,14 @@ def _flash_attn_fwd(
     arch = _get_device_arch() if _arch is None else _arch
     arch_forward_host = get_forward_host(arch)
     requested_num_splits = num_splits
+    # Launch plans key on the default tile choice; explicit tiles bypass them.
+    uses_default_tiles = (
+        tile_mn is None and mma_pv_is_rs is None and intra_wg_overlap is None
+    )
     if (
         not fake_mode
         and arch_forward_host is not None
+        and uses_default_tiles
         and not return_lse
         and lse is None
         and softcap in (None, 0.0)
@@ -1821,6 +1826,7 @@ def _flash_attn_fwd(
         )
     if (
         not fake_mode
+        and uses_default_tiles
         and not torch.cuda.is_current_stream_capturing()
         and arch_forward_host is not None
         and q is not None

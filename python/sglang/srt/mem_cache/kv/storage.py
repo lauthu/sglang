@@ -357,6 +357,10 @@ class KVStorage:
         """Give back owner token ids no request holds any more."""
         self._allocator.free(ids)
 
+    def free_pages(self, page_ids: torch.Tensor) -> None:
+        """Give back distinct owner page IDs no request holds any more."""
+        self._allocator.free_page_ids(page_ids)
+
     def advance(
         self,
         req: Req,

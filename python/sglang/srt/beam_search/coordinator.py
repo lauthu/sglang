@@ -47,9 +47,11 @@ from sglang.srt.beam_search.beam_group import BeamGroup, BeamGroupState
 from sglang.srt.beam_search.catalog import DeviceItemCatalog, get_catalog
 from sglang.srt.beam_search.fork import (
     MEMBER_LENGTH_MARGIN,
+    DetachedMemberKv,
     StagedOrphans,
     alias_members_prompt_kv,
     collect_orphan_slots,
+    detach_member_rows,
     free_member_rows,
     neutral_member_sampling_params,
     remap_kv_mapping,
@@ -118,6 +120,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _catalogs: dict = msgspec.field(default_factory=dict)
+    # Member KV and arenas of groups finished in the current result pass,
+    # freed right after outputs are streamed.
+    _finished_member_kv: List[tuple] = msgspec.field(default_factory=list)
 
     def _storage(self):
         """Where member rows and their token ids are taken and given back."""
@@ -257,17 +262,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             if prompt_len > get_schedule().max_prefill_tokens:
                 return "GR paged attention requires the full prompt to fit --max-prefill-tokens."
 
+        stop_token_ids = self._collect_stop_token_ids(req, user_params)
         group = BeamGroup(
             beam_width=beam_width,
             # Fixed-length GR returns the cumulative SID log-probability.
             length_penalty=0.0 if enable_gr else 1.0,
-            stop_token_ids=self._collect_stop_token_ids(req, user_params),
+            stop_token_ids=stop_token_ids,
             max_new_tokens=max_new_tokens,
             num_return=user_params.n,
             num_candidates=num_candidates,
             # GR has no stopped candidates to replace, so top-k suffices.
             # Frontier state stays on device until the deferred commit.
             device=self.req_to_token_pool.device,
+            device_history=enable_gr and catalog is not None and not stop_token_ids,
+            fixed_length_device_history=enable_gr and not stop_token_ids,
         )
         group.leader = req
         group.prompt_len = prompt_len
@@ -403,16 +411,21 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if group.gr_paged_kv is not None:
             group.gr_paged_kv.record_selection_ready()
 
-    def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:
+    def commit_prefill(
+        self, req: Req, up_to_tick: Optional[int] = None, *, defer_kv_free: bool = True
+    ) -> None:
         """Deferred half of the leader's prefill tick: fold the staged selection
         into the DAG (the designated D2H point) and apply finish/abort."""
         group: BeamGroup = req.beam_group
         if req.to_finish is not None:
             self._abort_group(group)
             return
-        self._reclaim_orphans(group, up_to_tick)
+        if not defer_kv_free:
+            self._reclaim_orphans(group, up_to_tick)
         if group.commit_pending(up_to_tick):
-            self._finish_group(group)
+            self._finish_group(group, defer_kv_free=defer_kv_free)
+        elif defer_kv_free:
+            self._reclaim_orphans(group, up_to_tick)
 
     def _spawn_member_rows(self, group: BeamGroup, leader: Req) -> None:
         rows = self._storage().take_rows(group.beam_width - 1)
@@ -472,7 +485,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             )
             self._apply_survivors(group, next_tokens, parent_idx, batch.forward_iter)
 
-    def commit_decode(self, reqs: List[Req], forward_iter: int) -> None:
+    def commit_decode(
+        self, reqs: List[Req], forward_iter: int, *, defer_kv_free: bool = True
+    ) -> None:
         """Deferred half: fold staged selections into the DAG and apply
         finish/abort, on ``reqs``, the requests the step at ``forward_iter``
         commits on."""
@@ -482,14 +497,18 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             group = req.beam_group
             if group is None:
                 continue
-            # Reclaim even if the DAG commit is discarded: the launch path
-            # already mutated req_to_token, so the orphans are real either way.
-            self._reclaim_orphans(group, forward_iter)
             if req.to_finish is not None:
+                # Reclaim even if the DAG commit is discarded: the launch path
+                # already mutated req_to_token, so the orphans are real either way.
+                self._reclaim_orphans(group, forward_iter)
                 self._abort_group(group)
                 continue
+            if not defer_kv_free:
+                self._reclaim_orphans(group, forward_iter)
             if group.commit_pending(forward_iter):
-                self._finish_group(group)
+                self._finish_group(group, defer_kv_free=defer_kv_free)
+            elif defer_kv_free:
+                self._reclaim_orphans(group, forward_iter)
 
     def _select_group(
         self,
@@ -589,7 +608,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 group.slots_freed += orphans.numel()
                 storage.free_tokens(orphans)
 
-    def _finish_group(self, group: BeamGroup) -> None:
+    def _finish_group(self, group: BeamGroup, *, defer_kv_free: bool = True) -> None:
         if getattr(group.leader, "to_finish", None) is not None:
             self._abort_group(group)
             return
@@ -601,8 +620,23 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             leader.finish_outside_step(FINISH_MATCHED_TOKEN(matched=top.matched_token))
         else:
             leader.finish_outside_step(FINISH_LENGTH(length=group.num_committed))
-        self._free_member_rows(group)
-        self._retire_group(group)
+        already_synced = bool(getattr(group, "_selection_stream_synced", False))
+        detached = self._detach_member_rows(group, already_synced=already_synced)
+        if defer_kv_free:
+            if detached is not None:
+                self._finished_member_kv.append((group, detached))
+        elif detached is not None:
+            detached.free(group, self._storage())
+        self._retire_group(group, release_paged=not defer_kv_free)
+
+    def free_finished_member_kv(self) -> None:
+        """Free the member KV and arenas of groups finished in the current result pass."""
+        if not self._finished_member_kv:
+            return
+        finished, self._finished_member_kv = self._finished_member_kv, []
+        storage = self._storage()
+        for group, detached in finished:
+            detached.free(group, storage)
 
     def _abort_group(self, group: BeamGroup) -> None:
         group.state = BeamGroupState.FINISHED
@@ -625,21 +659,35 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         group.final_results = []
         self._retire_group(group)
 
+    def _detach_member_rows(
+        self, group: BeamGroup, *, already_synced: bool = False
+    ) -> Optional[DetachedMemberKv]:
+        orphans, group.pending_orphans = group.pending_orphans, []
+        return detach_member_rows(
+            group, self._storage(), orphans=orphans, already_synced=already_synced
+        )
+
     def _free_member_rows(self, group: BeamGroup) -> None:
         # Staged orphans are unreachable from every row, so the group-wide
         # dedup free below would miss them.
-        self._reclaim_orphans(group)
-        free_member_rows(group, self._storage())
+        detached = self._detach_member_rows(group)
+        if detached is not None:
+            detached.free(group, self._storage())
 
-    def _retire_group(self, group: BeamGroup) -> None:
+    def _retire_group(self, group: BeamGroup, *, release_paged: bool = True) -> None:
         # Exactly once per group, so the O(1) live gate stays accurate.
         if not group.retired:
             # Staged orphans are referenced by no row, so the retract-abort
             # path's direct fork.free_member_rows cannot see them.
             self._reclaim_orphans(group)
-            paged_state = getattr(group, "gr_paged_kv", None)
-            if paged_state is not None:
-                paged_state.release(self._storage().free_tokens)
+            if release_paged:
+                paged_state = getattr(group, "gr_paged_kv", None)
+                if paged_state is not None:
+                    storage = self._storage()
+                    paged_state.release(
+                        storage.free_tokens,
+                        free_pages=getattr(storage, "free_pages", None),
+                    )
             group.retired = True
             # Drops overshoot selections staged after the terminal commit.
             group._pending_steps.clear()

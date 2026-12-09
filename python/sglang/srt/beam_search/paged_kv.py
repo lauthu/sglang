@@ -68,6 +68,7 @@ class GRPagedKVState:
     released: bool = field(default=False, init=False)
     beam_pages: torch.Tensor | None = field(default=None, init=False, repr=False)
     history: torch.Tensor | None = field(default=None, init=False, repr=False)
+    _beam_columns: torch.Tensor | None = field(default=None, init=False, repr=False)
     _prepared_topk_indices: torch.Tensor | None = field(
         default=None, init=False, repr=False
     )
@@ -115,6 +116,9 @@ class GRPagedKVState:
             history = torch.empty(
                 (self.beam_width, 0), device=pages.device, dtype=torch.int64
             )
+            beam_columns = torch.arange(
+                self.beam_width, device=pages.device, dtype=torch.int64
+            )
         except Exception:
             # Metadata preparation can fail after the existing allocator has
             # handed us pages. Return that lease, then propagate the failure.
@@ -123,6 +127,7 @@ class GRPagedKVState:
             raise
         self.beam_pages = beam_pages
         self.history = history
+        self._beam_columns = beam_columns
         self.has_reservation = True
 
     def record_selection_ready(self) -> None:
@@ -150,7 +155,7 @@ class GRPagedKVState:
         # Radix checkpointing can replace the leader's context mapping. Capture
         # it after checkpointing, never an earlier member-row alias.
         context_locs = context_locs.to(dtype=torch.int64, copy=True)
-        beam_columns = torch.arange(self.beam_width, device=self.beam_pages.device)
+        beam_columns = self._beam_columns
         topk_indices = torch.cat((self.history, beam_columns[:, None]), dim=1)
         self._prepared_topk_indices = topk_indices
         out_cache_loc = (
@@ -183,7 +188,13 @@ class GRPagedKVState:
         self.step += 1
         self._prepared_topk_indices = None
 
-    def release(self, free_tokens: Callable[[torch.Tensor], None]) -> None:
+    def release(
+        self,
+        free_tokens: Callable[[torch.Tensor], None],
+        *,
+        sync_stream: bool = True,
+        free_pages: Callable[[torch.Tensor], None] | None = None,
+    ) -> None:
         """Retire once, including aborts before member rows were created.
 
         Cover the latest model/selection and this stream's metadata work before
@@ -193,14 +204,19 @@ class GRPagedKVState:
             return
         if self.has_reservation and self.beam_pages.is_cuda:
             self.wait_selection_ready()
-            torch.cuda.current_stream(self.beam_pages.device).synchronize()
+            if sync_stream:
+                torch.cuda.current_stream(self.beam_pages.device).synchronize()
         if self.has_reservation and self.beam_pages.numel():
-            # Free one representative token per whole owned page through the
-            # caller's storage interface. At P=1 each token is its own page.
-            free_tokens(self.beam_pages.reshape(-1) * self.page_size)
+            if free_pages is not None:
+                free_pages(self.beam_pages.reshape(-1))
+            else:
+                # Free one representative token per whole owned page through the
+                # caller's storage interface. At P=1 each token is its own page.
+                free_tokens(self.beam_pages.reshape(-1) * self.page_size)
         self.has_reservation = False
         self.released = True
         self.beam_pages = None
         self.history = None
+        self._beam_columns = None
         self._prepared_topk_indices = None
         self._selection_ready = None

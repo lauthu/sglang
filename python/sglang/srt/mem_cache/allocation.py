@@ -361,17 +361,6 @@ def alloc_for_extend(
     if batch.is_dllm():
         reuse_kv = [r.kv.holds_kv and bool(r.dllm_incomplete_ids) for r in batch.reqs]
 
-    # Create tensors for allocation
-    pin_memory = is_pin_memory_available(batch.device)
-    prefix_lens_cpu = torch.tensor(
-        batch.prefix_lens, dtype=torch.int64, pin_memory=pin_memory
-    )
-    extend_lens_cpu = torch.tensor(
-        batch.extend_lens, dtype=torch.int64, pin_memory=pin_memory
-    )
-    prefix_lens_device = prefix_lens_cpu.to(batch.device, non_blocking=True)
-    extend_lens_device = extend_lens_cpu.to(batch.device, non_blocking=True)
-
     storage = kv_storage_of(batch.req_to_token_pool, batch.token_to_kv_pool_allocator)
     # Allocate req slots (raises RuntimeError if the pool is exhausted)
     req_pool_indices = alloc_req_slots(
@@ -380,10 +369,21 @@ def alloc_for_extend(
         batch.reqs,
         batch.tree_cache,
     )
-    req_pool_indices_cpu = torch.tensor(
-        req_pool_indices, dtype=torch.int64, pin_memory=pin_memory
+    # Merge prefix_lens, extend_lens and req_pool_indices into one pinned H2D upload.
+    pin_memory = is_pin_memory_available(batch.device)
+    n_reqs = len(batch.reqs)
+    alloc_staged = torch.tensor(
+        batch.prefix_lens + batch.extend_lens + req_pool_indices,
+        dtype=torch.int64,
+        pin_memory=pin_memory,
     )
-    req_pool_indices_device = req_pool_indices_cpu.to(batch.device, non_blocking=True)
+    prefix_lens_cpu = alloc_staged[:n_reqs]
+    extend_lens_cpu = alloc_staged[n_reqs : 2 * n_reqs]
+    req_pool_indices_cpu = alloc_staged[2 * n_reqs :]
+    alloc_dev = alloc_staged.to(batch.device, non_blocking=True)
+    prefix_lens_device = alloc_dev[:n_reqs]
+    extend_lens_device = alloc_dev[n_reqs : 2 * n_reqs]
+    req_pool_indices_device = alloc_dev[2 * n_reqs :]
 
     # Admission already charged HiSparse scratch; allocate it with the request
     # slot so subsequent scheduling sees the remaining physical capacity.

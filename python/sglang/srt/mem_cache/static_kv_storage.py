@@ -403,6 +403,9 @@ class StaticKVStorage:
     def free_tokens(self, ids: torch.Tensor) -> None:
         self._allocator.free(ids)
 
+    def free_pages(self, page_ids: torch.Tensor) -> None:
+        self._allocator.free_page_ids(page_ids)
+
     def advance(
         self,
         req: Req,

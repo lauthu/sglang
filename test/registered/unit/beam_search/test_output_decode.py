@@ -112,7 +112,7 @@ def _decode(group, *, disable_batch_decode):
         disable_batch_decode=disable_batch_decode,
         trim_matched_stop=_trim,
     )
-    return {tuple(s.tokens): s.text for s in packed.sequences}
+    return dict(zip(map(tuple, packed.tokens), packed.texts))
 
 
 class TestDecodeBeamSearchOutput(CustomTestCase):
@@ -160,8 +160,8 @@ class TestDecodeBeamSearchOutput(CustomTestCase):
             disable_batch_decode=True,
             trim_matched_stop=_trim,
         )
-        for seq in packed.sequences:
-            self.assertEqual(seq.text, ",".join(map(str, seq.tokens)))
+        for tokens, text in zip(packed.tokens, packed.texts):
+            self.assertEqual(text, ",".join(map(str, tokens)))
 
     def test_non_beam_item_in_a_mixed_batch_is_skipped(self):
         group = _mixed_group(stop_wins=True)
@@ -177,7 +177,7 @@ class TestDecodeBeamSearchOutput(CustomTestCase):
             disable_batch_decode=False,
             trim_matched_stop=_trim,
         )
-        self.assertTrue(all(s.text is not None for s in packed.sequences))
+        self.assertEqual(len(packed.texts), len(packed.tokens))
 
     def test_beam_row_without_detokenize_state_is_skipped(self):
         """A row with no header gets no beam text instead of failing the whole batch."""
@@ -196,7 +196,42 @@ class TestDecodeBeamSearchOutput(CustomTestCase):
                     disable_batch_decode=disable_batch_decode,
                     trim_matched_stop=_trim,
                 )
-                self.assertTrue(all(s.text is None for s in packed.sequences))
+                self.assertIsNone(packed.texts)
+
+    def test_columnar_reply_isolates_per_beam_finish_reason_dicts(self):
+        """Columnar IPC shares one finish_reason dict across beams that finished
+        alike, while reply building gives each beam its own mutable copy."""
+        from sglang.srt.beam_search.beam_group import BeamResult
+        from sglang.srt.beam_search.output import try_build_beam_search_out_dict
+
+        results = [
+            BeamResult([10, 11], -0.2, -0.2, None),
+            BeamResult([10, 12], -0.4, -0.4, None),
+        ]
+        group = SimpleNamespace(
+            final_results=results, num_return=2, catalog=None, catalog_id=None
+        )
+        packed = pack_beam_search_output(SimpleNamespace(beam_group=group))
+        self.assertIs(packed.finish_reasons[0], packed.finish_reasons[1])
+
+        from sglang.srt.managers.io_struct import BatchTokenIDOutput
+        import msgspec
+
+        fields = {
+            f.name: None
+            for f in msgspec.structs.fields(BatchTokenIDOutput)
+            if f.required
+        }
+        fields.update(
+            rids=["r0"],
+            finished_reasons=[{"type": "length", "length": 2}],
+            beam_search_output=[packed],
+        )
+        recv_obj = BatchTokenIDOutput(**fields)
+        out = try_build_beam_search_out_dict(recv_obj, 0, {"id": "r0"})
+        beams = out["beam_results"]
+        beams[0]["meta_info"]["finish_reason"]["type"] = "tool_calls"
+        self.assertEqual(beams[1]["meta_info"]["finish_reason"]["type"], "length")
 
 
 if __name__ == "__main__":
