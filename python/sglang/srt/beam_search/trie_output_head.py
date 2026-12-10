@@ -26,6 +26,7 @@ from sglang.srt.beam_search.trie_config import (
     TrieOutputHeadConfig,
     get_beam_trie_config,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_cpu, is_npu
 from sglang.srt.utils.device import async_h2d
 
@@ -137,6 +138,28 @@ def compute_beam_trie_logits(
     if depths.ndim != 1 or depths.shape[0] != hidden_states.shape[0]:
         raise RuntimeError("Per-row beam trie depths must match the LM-head input rows")
     assert not processor.do_tensor_parallel_all_gather
+
+    if envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get() and not processor.use_fp32_lm_head:
+        from sglang.kernels.ops.gemm.trie_head_projection import (
+            fused_trie_head_project,
+            fused_trie_head_projection_supported,
+        )
+
+        if fused_trie_head_projection_supported(
+            hidden_states, lm_head.weight, depths, output_head.vocab_size
+        ):
+            logits, normalizer = fused_trie_head_project(
+                hidden_states,
+                lm_head.weight,
+                depths,
+                vocab_size=output_head.vocab_size,
+                token_start=output_head.config.token_start,
+                codebook_size=output_head.config.codebook_size,
+                num_codebooks=output_head.config.num_codebooks,
+                logit_scale=processor.logit_scale,
+                softcap=processor.final_logit_softcapping,
+            )
+            return BeamTrieHeadOutput(logits=logits, normalizer=normalizer)
 
     def project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return _project_lm_head(processor, hidden, weight)

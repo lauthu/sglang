@@ -1833,6 +1833,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Beam search on a model without a trie: a faster selection of each step's candidates from the whole vocabulary. It normalizes each row's logits with the row logsumexp kernel and takes the per-row top-k in the logits' dtype, instead of <code>torch.logsumexp</code> and a top-k on an fp32 copy of the logits. Decode batches that hold only beam requests and run shared-context attention then return their logits in the LM head's dtype, without the fp32 copy (not with tensor parallelism or logit softcapping). Same candidates. A score can differ in its last fp32 bits, so beams with nearly equal scores may swap; which of several tokens with equal logits comes first is left to <code>torch.topk</code>. Set to <code>false</code> for the previous selection and the fp32 copy.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_BEAM_MEGA_SELECTION</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable Two-Stage MegaBeamSelection for trie-constrained and unconstrained beam search: fuses BF16 LM-head projection with online full-vocabulary log-sum-exp and active SID codebook extraction or per-tile upper-bound summaries in CuTe-DSL (SM90, SM100, SM120), followed by multi-group CuTe-DSL beam selection and KV slot remapping. Unsupported shapes or dtypes fall back to the default projection and selection path.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
   </tbody>
 </table>
 

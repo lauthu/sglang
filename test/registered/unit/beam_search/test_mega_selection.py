@@ -1,0 +1,627 @@
+# Copyright 2026 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""End-to-end Two-Stage MegaBeamSelection (compute_beam_trie_logits + BeamCoordinator) vs default path."""
+
+import unittest
+from types import SimpleNamespace
+
+import torch
+
+from sglang.srt.beam_search.batch_tail import BeamTail, BeamTailEntry
+from sglang.srt.beam_search.beam_group import BeamGroup
+from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.beam_search.joint_select import FinalSelect
+from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
+from sglang.srt.beam_search.mega_selection import (
+    MegaBeamSelector,
+    MegaVocabBeamSelector,
+    beam_vocab_logits,
+)
+from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
+from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint, _SparseLevel2
+from sglang.srt.beam_search.trie_output_head import (
+    BeamTrieOutputHead,
+    compute_beam_trie_logits,
+)
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.utils.device import async_h2d
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
+
+TOKEN_START = 1000
+CODEBOOK = 64
+VOCAB = 16384
+HIDDEN = 1024
+PROMPT_LEN = 5
+POOL_ROWS = 512
+MIXED_WIDTHS = (8, 100, 16, 64)
+
+
+class _Req(SimpleNamespace):
+    """Weak-referenceable stand-in for Req."""
+
+
+class _ReqToTokenPool:
+    def __init__(self, num_groups):
+        self.device = torch.device("cuda")
+        self.req_to_token = torch.arange(
+            POOL_ROWS * 16, dtype=torch.int32, device="cuda"
+        ).view(POOL_ROWS, 16)
+        self._next_row = num_groups
+
+    def alloc_rows(self, n):
+        rows = list(range(self._next_row, self._next_row + n))
+        self._next_row += n
+        return rows
+
+    def available_size(self):
+        return POOL_ROWS - self._next_row
+
+
+class _Storage:
+    def __init__(self, pool):
+        self.take_rows = pool.alloc_rows
+
+
+class _DenseModelConfig:
+    hf_config = SimpleNamespace()
+    model_path = ""
+    vocab_size = 0
+    revision = None
+    is_draft_model = False
+
+
+class _FutureMap:
+    def __init__(self):
+        self.tokens = torch.zeros(POOL_ROWS, dtype=torch.int64, device="cuda")
+
+    def stash(self, rows, payload):
+        self.tokens[rows] = payload.bonus_tokens
+
+
+def _make_trie(sparse_level2=False):
+    gen = torch.Generator().manual_seed(0)
+    root = torch.rand(CODEBOOK, generator=gen) < 0.7
+    level1 = torch.rand((CODEBOOK, CODEBOOK), generator=gen) < 0.5
+    level2 = torch.rand((CODEBOOK * CODEBOOK, CODEBOOK), generator=gen) < 0.5
+    root[0] = level1[:, 0] = level2[:, 0] = True
+    level2_sparse = None
+    if sparse_level2:
+        counts = level2.sum(dim=1)
+        level2_sparse = _SparseLevel2(
+            keys=torch.arange(CODEBOOK * CODEBOOK, dtype=torch.int16, device="cuda"),
+            offsets=torch.cat([counts.new_zeros(1), counts.cumsum(0)]).to(
+                device="cuda", dtype=torch.int32
+            ),
+            values=level2.nonzero()[:, 1].to(device="cuda", dtype=torch.int16),
+            max_children=int(counts.max()),
+        )
+    return BeamTrieConstraint(
+        config=TrieOutputHeadConfig(
+            tensor_path="",
+            token_start=TOKEN_START,
+            codebook_size=CODEBOOK,
+            num_codebooks=3,
+        ),
+        root_mask=root.cuda(),
+        level1_masks=level1.cuda(),
+        level2_masks=None if sparse_level2 else level2.cuda(),
+        level2_sparse=level2_sparse,
+        level_cardinalities=(int(root.sum()), int(level1.sum()), int(level2.sum())),
+    )
+
+
+def _setup(trie, widths, *, mega_enabled):
+    pool = _ReqToTokenPool(len(widths))
+    coordinator = BeamCoordinator(
+        model_config=_DenseModelConfig,
+        spec_algorithm=None,
+        dllm_enabled=False,
+        max_req_len=0,
+        req_to_token_pool=pool,
+        token_to_kv_pool_allocator=SimpleNamespace(storage=_Storage(pool)),
+        tree_cache=None,
+        future_map=_FutureMap(),
+        trie_constraint=trie,
+    )
+    if mega_enabled:
+        coordinator._mega_selector = MegaBeamSelector(trie)
+    reqs = []
+    for row, width in enumerate(widths):
+        group = BeamGroup(
+            beam_width=width,
+            max_new_tokens=3,
+            device="cuda",
+            device_history=True,
+        )
+        group.trie_prefix_codes = torch.empty((1, 0), dtype=torch.int64, device="cuda")
+        group.prompt_len = PROMPT_LEN
+        req = _Req(
+            beam_group=group,
+            kv=ReqKvInfo(
+                req_pool_idx=row,
+                kv_committed_len=PROMPT_LEN,
+                kv_allocated_len=PROMPT_LEN,
+            ),
+            output_ids=[],
+        )
+        group.leader = req
+        reqs.append(req)
+    return coordinator, reqs
+
+
+class _FakeLmHead(VocabParallelEmbedding):
+    def __init__(self, weight: torch.Tensor):
+        torch.nn.Module.__init__(self)
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.quant_method = None
+
+
+class TestMegaSelection(CustomTestCase):
+    def setUp(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is required")
+
+    def _run_pipeline(
+        self,
+        trie,
+        processor,
+        lm_head,
+        prefill_h,
+        decode_h,
+        *,
+        mega: bool,
+        project_fn=None,
+    ):
+        with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega):
+            coordinator, reqs = _setup(trie, MIXED_WIDTHS, mega_enabled=mega)
+            # FP32 prefill matmul avoids quantized BF16 logit ties whose torch.topk
+            # order varies across GPU architectures, keeping all 3 steps aligned.
+            pre_logits = torch.matmul(prefill_h.float(), lm_head.weight.float().T)
+            batch_pre = SimpleNamespace(
+                beam_tail=None, forward_mode=ForwardMode.EXTEND, reqs=reqs
+            )
+            fb_pre = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                positions=torch.zeros(len(reqs), device="cuda"),
+            )
+            out_pre = LogitsProcessorOutput(next_token_logits=pre_logits)
+            capture_pre_sample_logits(batch_pre, fb_pre, out_pre)
+            for pos, req in enumerate(reqs):
+                coordinator.select_leader_prefill(req, pos, out_pre, tick=0)
+
+            total_decode_rows = sum(MIXED_WIDTHS)
+            for tick in (1, 2):
+                entries, start = [], 0
+                row_levels = []
+                for i, req in enumerate(reqs):
+                    req.kv.kv_committed_len = PROMPT_LEN + tick
+                    members = req.beam_group.beam_width - 1
+                    entries.append(
+                        BeamTailEntry(req.beam_group, i, start, start + members)
+                    )
+                    start += members
+                    row_levels.append(req.beam_group.num_generated)
+                for entry in entries:
+                    row_levels.extend(
+                        [entry.group.num_generated] * (entry.end - entry.start)
+                    )
+
+                depths = async_h2d(
+                    row_levels, dtype=torch.int64, device=torch.device("cuda")
+                )
+                if project_fn is not None:
+                    head_out = processor.beam_trie_output_head.project_mixed(
+                        decode_h[tick - 1],
+                        lm_head.weight,
+                        depths,
+                        project_fn,
+                        lambda z: z,
+                        use_grouped_projection=False,
+                    )
+                    logits_f = head_out.logits.float()
+                    norm_f = head_out.normalizer
+                else:
+                    head_out = compute_beam_trie_logits(
+                        processor,
+                        decode_h[tick - 1],
+                        lm_head,
+                        SimpleNamespace(beam_trie_levels=depths),
+                    )
+                    logits_f = head_out.logits
+                    norm_f = head_out.normalizer
+                out_dec = LogitsProcessorOutput(
+                    next_token_logits=logits_f,
+                    beam_normalizer=norm_f,
+                )
+                batch_dec = SimpleNamespace(
+                    beam_tail=BeamTail(num_base_rows=len(reqs), entries=entries),
+                    forward_mode=ForwardMode.DECODE,
+                    reqs=reqs,
+                    forward_iter=tick,
+                )
+                fb_dec = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    positions=torch.zeros(total_decode_rows, device="cuda"),
+                )
+                capture_pre_sample_logits(batch_dec, fb_dec, out_dec)
+                coordinator.select_and_relay_decode(batch_dec, out_dec)
+            return coordinator, reqs
+
+    def _assert_same_ranked_beams(
+        self,
+        tok_ref: torch.Tensor,
+        par_ref: torch.Tensor,
+        scr_ref: torch.Tensor,
+        tok_mega: torch.Tensor,
+        par_mega: torch.Tensor,
+        scr_mega: torch.Tensor,
+    ) -> None:
+        self.assertTrue(torch.allclose(scr_ref, scr_mega, atol=1e-5, rtol=0))
+        # torch.topk has architecture-dependent tie order on equal BF16 logits, whereas
+        # CuTe-DSL breaks equal scores deterministically by lowest (parent, token).
+        key_ref = scr_ref.double() * 1e6 - par_ref.double() - tok_ref.double() * 1e-4
+        key_mega = scr_ref.double() * 1e6 - par_mega.double() - tok_mega.double() * 1e-4
+        ord_ref = key_ref.argsort(descending=True)
+        ord_mega = key_mega.argsort(descending=True)
+        self.assertTrue(torch.equal(tok_ref[ord_ref], tok_mega[ord_mega]))
+        self.assertTrue(torch.equal(par_ref[ord_ref], par_mega[ord_mega]))
+
+    def test_two_stage_pipeline_matches_default_on_dense_and_sparse_tries(self):
+        from quack.gemm_interface import gemm_out
+
+        def _quack_project(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = h.new_empty((h.shape[0], w.shape[0]))
+            gemm_out(
+                h,
+                w.T,
+                out,
+                tuned=False,
+                split_k=None,
+                dynamic_scheduler=True,
+            )
+            return out
+
+        gen = torch.Generator(device="cuda").manual_seed(42)
+        weight = (
+            torch.randn(
+                (VOCAB, HIDDEN), generator=gen, device="cuda", dtype=torch.bfloat16
+            )
+            * 0.05
+        )
+        lm_head = _FakeLmHead(weight)
+
+        for sparse_l2 in (False, True):
+            trie = _make_trie(sparse_level2=sparse_l2)
+            head = BeamTrieOutputHead(trie.config, VOCAB)
+            processor = SimpleNamespace(
+                beam_trie_output_head=head,
+                do_tensor_parallel_all_gather=False,
+                use_fp32_lm_head=False,
+                logit_scale=None,
+                final_logit_softcapping=None,
+            )
+
+            total_decode_rows = sum(MIXED_WIDTHS)
+            prefill_h = torch.randn(
+                (len(MIXED_WIDTHS), HIDDEN),
+                generator=gen,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            decode_h = [
+                torch.randn(
+                    (total_decode_rows, HIDDEN),
+                    generator=gen,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                for _ in range(2)
+            ]
+
+            coord_mega, reqs_mega = self._run_pipeline(
+                trie, processor, lm_head, prefill_h, decode_h, mega=True
+            )
+            coord_qref, reqs_qref = self._run_pipeline(
+                trie,
+                processor,
+                lm_head,
+                prefill_h,
+                decode_h,
+                mega=False,
+                project_fn=_quack_project,
+            )
+            coord_cublas, reqs_cublas = self._run_pipeline(
+                trie, processor, lm_head, prefill_h, decode_h, mega=False
+            )
+
+            # Bit-exact token/parent/KV/relay parity against default coordinator
+            # fed the same QuACK BF16 GEMM rounding, plus < 1e-5 LSE accumulation tolerance.
+            self.assertTrue(
+                torch.equal(
+                    coord_qref.req_to_token_pool.req_to_token,
+                    coord_mega.req_to_token_pool.req_to_token,
+                )
+            )
+            for r_q, r_m, r_c in zip(reqs_qref, reqs_mega, reqs_cublas):
+                g_q, g_m, g_c = r_q.beam_group, r_m.beam_group, r_c.beam_group
+                self.assertEqual(len(g_q._pending_steps), len(g_m._pending_steps))
+                for (_, sel_q), (_, sel_m), (_, sel_c) in zip(
+                    g_q._pending_steps, g_m._pending_steps, g_c._pending_steps
+                ):
+                    if isinstance(sel_q, FinalSelect):
+                        self._assert_same_ranked_beams(
+                            sel_q.tokens,
+                            sel_q.parent_idx,
+                            sel_q.cum_logprobs,
+                            sel_m.tokens,
+                            sel_m.parent_idx,
+                            sel_m.cum_logprobs,
+                        )
+                        self.assertTrue(
+                            torch.allclose(
+                                sel_c.cum_logprobs,
+                                sel_m.cum_logprobs,
+                                atol=2e-2,
+                                rtol=1e-2,
+                            )
+                        )
+                    else:
+                        self._assert_same_ranked_beams(
+                            sel_q.next_tokens,
+                            sel_q.parent_idx,
+                            sel_q.new_cum_logprobs,
+                            sel_m.next_tokens,
+                            sel_m.parent_idx,
+                            sel_m.new_cum_logprobs,
+                        )
+                self.assertTrue(
+                    torch.equal(
+                        coord_qref.future_map.tokens[g_q.all_rows].sort().values,
+                        coord_mega.future_map.tokens[g_m.all_rows].sort().values,
+                    )
+                )
+
+    def test_launch_half_never_syncs_host_with_mega_enabled(self):
+        trie = _make_trie(sparse_level2=True)
+        head = BeamTrieOutputHead(trie.config, VOCAB)
+        processor = SimpleNamespace(
+            beam_trie_output_head=head,
+            do_tensor_parallel_all_gather=False,
+            use_fp32_lm_head=False,
+            logit_scale=None,
+            final_logit_softcapping=None,
+        )
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        weight = (
+            torch.randn(
+                (VOCAB, HIDDEN), generator=gen, device="cuda", dtype=torch.bfloat16
+            )
+            * 0.05
+        )
+        lm_head = _FakeLmHead(weight)
+        prefill_h = torch.randn(
+            (len(MIXED_WIDTHS), HIDDEN),
+            generator=gen,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        decode_h = [
+            torch.randn(
+                (sum(MIXED_WIDTHS), HIDDEN),
+                generator=gen,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            for _ in range(2)
+        ]
+
+        # Warm up CuTe-DSL JIT caches before enabling sync-debug mode.
+        self._run_pipeline(trie, processor, lm_head, prefill_h, decode_h, mega=True)
+        torch.cuda.synchronize()
+
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            _, reqs = self._run_pipeline(
+                trie, processor, lm_head, prefill_h, decode_h, mega=True
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+        for req in reqs:
+            self.assertEqual(req.beam_group.num_generated, 3)
+            self.assertEqual(len(req.beam_group._pending_steps), 3)
+
+    def test_non_trie_vocab_two_stage_pipeline_matches_default(self):
+        from quack.gemm_interface import gemm_out
+
+        def _quack_project(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = h.new_empty((h.shape[0], w.shape[0]))
+            gemm_out(h, w.T, out, tuned=False, split_k=None, dynamic_scheduler=True)
+            return out
+
+        gen = torch.Generator(device="cuda").manual_seed(99)
+        weight = (
+            torch.randn(
+                (VOCAB, HIDDEN), generator=gen, device="cuda", dtype=torch.bfloat16
+            )
+            * 0.05
+        )
+        lm_head = _FakeLmHead(weight)
+        processor = SimpleNamespace(
+            vocab_size=VOCAB,
+            beam_trie_output_head=None,
+            do_tensor_parallel_all_gather=False,
+            use_fp32_lm_head=False,
+            rl_on_policy_target=None,
+            logit_scale=None,
+            final_logit_softcapping=None,
+        )
+        prefill_h = torch.randn(
+            (len(MIXED_WIDTHS), HIDDEN),
+            generator=gen,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        decode_h = [
+            torch.randn(
+                (sum(MIXED_WIDTHS), HIDDEN),
+                generator=gen,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            for _ in range(2)
+        ]
+
+        def _run_vocab(mega: bool):
+            with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega):
+                pool = _ReqToTokenPool(len(MIXED_WIDTHS))
+
+                class _VocabCfg:
+                    hf_config = SimpleNamespace()
+                    model_path = ""
+                    vocab_size = VOCAB
+                    revision = None
+                    is_draft_model = False
+
+                cfg = _VocabCfg()
+                coordinator = BeamCoordinator(
+                    model_config=cfg,
+                    spec_algorithm=None,
+                    dllm_enabled=False,
+                    max_req_len=0,
+                    req_to_token_pool=pool,
+                    token_to_kv_pool_allocator=SimpleNamespace(storage=_Storage(pool)),
+                    tree_cache=None,
+                    future_map=_FutureMap(),
+                    trie_constraint=None,
+                )
+                if mega:
+                    self.assertIsInstance(
+                        coordinator._mega_selector, MegaVocabBeamSelector
+                    )
+                reqs = []
+                for row, width in enumerate(MIXED_WIDTHS):
+                    stops = (5, 42, 300) if row % 2 == 0 else ()
+                    group = BeamGroup(
+                        beam_width=width,
+                        stop_token_ids=stops,
+                        max_new_tokens=3,
+                        device="cuda",
+                        device_history=False,
+                    )
+                    group.prompt_len = PROMPT_LEN
+                    req = _Req(
+                        beam_group=group,
+                        kv=ReqKvInfo(
+                            req_pool_idx=row,
+                            kv_committed_len=PROMPT_LEN,
+                            kv_allocated_len=PROMPT_LEN,
+                        ),
+                        output_ids=[],
+                        to_finish=None,
+                    )
+                    group.leader = req
+                    reqs.append(req)
+
+                pre_logits = _quack_project(prefill_h, lm_head.weight)
+                batch_pre = SimpleNamespace(
+                    beam_tail=None, forward_mode=ForwardMode.EXTEND, reqs=reqs
+                )
+                fb_pre = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    positions=torch.zeros(len(reqs), device="cuda"),
+                )
+                out_pre = LogitsProcessorOutput(next_token_logits=pre_logits)
+                capture_pre_sample_logits(batch_pre, fb_pre, out_pre)
+                for pos, req in enumerate(reqs):
+                    coordinator.select_leader_prefill(req, pos, out_pre, tick=0)
+
+                total_decode_rows = sum(MIXED_WIDTHS)
+                for tick in (1, 2):
+                    entries, start = [], 0
+                    for i, req in enumerate(reqs):
+                        req.kv.kv_committed_len = PROMPT_LEN + tick
+                        members = req.beam_group.beam_width - 1
+                        entries.append(
+                            BeamTailEntry(req.beam_group, i, start, start + members)
+                        )
+                        start += members
+
+                    if mega:
+                        logits_d, norm_d = beam_vocab_logits(
+                            processor,
+                            decode_h[tick - 1],
+                            lm_head,
+                            SimpleNamespace(
+                                beam_logits_in_lm_head_dtype=True,
+                                next_token_logits_buffer=None,
+                            ),
+                        )
+                    else:
+                        logits_d = _quack_project(decode_h[tick - 1], lm_head.weight)
+                        norm_d = None
+                    out_dec = LogitsProcessorOutput(
+                        next_token_logits=logits_d, beam_normalizer=norm_d
+                    )
+                    batch_dec = SimpleNamespace(
+                        beam_tail=BeamTail(num_base_rows=len(reqs), entries=entries),
+                        forward_mode=ForwardMode.DECODE,
+                        reqs=reqs,
+                        forward_iter=tick,
+                    )
+                    fb_dec = SimpleNamespace(
+                        forward_mode=ForwardMode.DECODE,
+                        positions=torch.zeros(total_decode_rows, device="cuda"),
+                    )
+                    capture_pre_sample_logits(batch_dec, fb_dec, out_dec)
+                    coordinator.select_and_relay_decode(batch_dec, out_dec)
+
+                for req in reqs:
+                    req.beam_group.commit_pending()
+                return coordinator, reqs
+
+        coord_mega, reqs_mega = _run_vocab(mega=True)
+        coord_ref, reqs_ref = _run_vocab(mega=False)
+
+        self.assertTrue(
+            torch.equal(
+                coord_ref.req_to_token_pool.req_to_token,
+                coord_mega.req_to_token_pool.req_to_token,
+            )
+        )
+        for r_ref, r_mega in zip(reqs_ref, reqs_mega):
+            res_ref = r_ref.beam_group.finalize()
+            res_mega = r_mega.beam_group.finalize()
+            self.assertEqual(len(res_ref), len(res_mega))
+            # Top-1 beam and every non-tied beam sequence must agree; BF16 logit ties
+            # on the final step have identical scores up to online-LSE ULP (< 1e-5).
+            self.assertEqual(res_ref[0].tokens, res_mega[0].tokens)
+            self.assertEqual(
+                [b.matched_token for b in res_ref], [b.matched_token for b in res_mega]
+            )
+            for b_ref, b_mega in zip(res_ref, res_mega):
+                self.assertAlmostEqual(
+                    b_ref.cum_logprob, b_mega.cum_logprob, delta=1e-5
+                )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=3)

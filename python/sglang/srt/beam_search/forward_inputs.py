@@ -56,7 +56,10 @@ def asks_logits_in_lm_head_dtype(
     logits, and the selection of a model without a trie reads them in any dtype."""
     return (
         runs_shared_context_attention
-        and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        and (
+            envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+            or envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+        )
         and get_beam_trie_config(model_config) is None
     )
 
