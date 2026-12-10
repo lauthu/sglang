@@ -26,6 +26,7 @@ if str(_PLUGIN_SRC) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_SRC))
 
 import sglang_sid_scheduler_plugin as sid_plugin
+from sglang_sid_scheduler_plugin import hooks as sid_hooks
 
 
 def _sid_req(
@@ -177,7 +178,7 @@ class TestSidSchedulerPlugin(CustomTestCase):
             waiting_reqs=[_sid_req("w0", wait_entry_time=fixed_now - 0.001)]
         )
 
-        with patch.object(time, "perf_counter", return_value=fixed_now):
+        with patch.object(sid_hooks.time, "perf_counter", return_value=fixed_now):
             # 1. Small cohort at D2 (256 rows, rem_steps=2 -> finish_ratio=0.0): allows co-batching
             d2_small = _batch([_sid_req("r0", num_generated=1)])
             self.assertFalse(
@@ -239,7 +240,7 @@ class TestSidSchedulerPlugin(CustomTestCase):
         policy_self = SimpleNamespace(enable_priority_scheduling=False)
         fixed_now = 1_000.0
 
-        with patch.object(time, "perf_counter", return_value=fixed_now):
+        with patch.object(sid_hooks.time, "perf_counter", return_value=fixed_now):
             long_fresh = _sid_req(
                 "long-fresh", prompt_len=2048, wait_entry_time=fixed_now - 0.001
             )
@@ -285,6 +286,19 @@ class TestSidSchedulerPlugin(CustomTestCase):
             lambda _self, waiting, *a, **kw: list(waiting), policy_self, mixed_waiting
         )
         self.assertEqual([r.rid for r in ordered], ["ord-long", "sid-short"])
+
+    def test_pyproject_entrypoint_resolves_to_hooks_register_plugin(self):
+        """pyproject.toml [project.entry-points.'sglang.srt.plugins'].sid_scheduler
+        must resolve directly to the callable register_plugin in hooks.py."""
+        import importlib
+        import tomllib
+
+        pyproject = _PLUGIN_SRC.parent / "pyproject.toml"
+        meta = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        ep_spec = meta["project"]["entry-points"]["sglang.srt.plugins"]["sid_scheduler"]
+        mod_name, attr_name = ep_spec.split(":")
+        fn = getattr(importlib.import_module(mod_name), attr_name)
+        self.assertIs(fn, sid_plugin.register_plugin)
 
 
 if __name__ == "__main__":
