@@ -20,6 +20,9 @@ import time
 
 from sglang_sid_scheduler_plugin.policy import (
     compute_capped_allocatable_reqs,
+    compute_mid_chunk_short_reservation,
+    compute_sid_adaptive_chunk_size,
+    compute_wave_prefill_token_cap,
     inspect_running_sid,
     inspect_waiting_head,
     reorder_waiting_aging_sjf,
@@ -50,7 +53,12 @@ def around_get_num_allocatable_reqs(
         *args,
         **kwargs,
     )
-    if STATE.mode != "graph_guard" or beam_width is None or beam_width <= 1 or res <= 0:
+    if (
+        not STATE.is_graph_guard_family
+        or beam_width is None
+        or beam_width <= 1
+        or res <= 0
+    ):
         return res
 
     max_graph_rows = STATE.resolve_max_beam_graph_rows(self)
@@ -92,7 +100,7 @@ def around_calc_priority(
         **kwargs,
     )
     if (
-        STATE.mode != "graph_guard"
+        not STATE.is_graph_guard_family
         or not STATE.enable_aging_sjf
         or len(ordered) <= 1
         or self.enable_priority_scheduling
@@ -110,6 +118,41 @@ def around_calc_priority(
     if reordered != ordered:
         STATE.counts["graph_guard.sjf_reordered"] += 1
     return reordered
+
+
+def around_shortest_prefill_chunk_limit(
+    original_fn,
+    self,
+    chunked_req,
+    waiting_queue,
+    budget: int,
+    page_size: int,
+    *args,
+    **kwargs,
+):
+    native_limit = original_fn(
+        self, chunked_req, waiting_queue, budget, page_size, *args, **kwargs
+    )
+    if (
+        not STATE.is_graph_guard_family
+        or STATE.contention_chunk_tokens <= 0
+        or not STATE.enable_chunk_short_preempt
+        or native_limit is not None
+    ):
+        return native_limit
+
+    limit = compute_mid_chunk_short_reservation(
+        chunked_req=chunked_req,
+        waiting_queue=waiting_queue,
+        budget=budget,
+        page_size=page_size,
+        now=time.perf_counter(),
+        aging_tokens_per_ms=STATE.aging_tokens_per_ms,
+        short_prompt_max_tokens=STATE.short_prompt_max_tokens,
+    )
+    if limit is not None:
+        STATE.counts["chunked_guard.short_preempt_reserved"] += 1
+    return limit
 
 
 def around_should_defer_prefill(original_fn, self, running_batch, *args, **kwargs):
@@ -216,10 +259,23 @@ def around_should_defer_prefill(original_fn, self, running_batch, *args, **kwarg
         (sid.finishing_rows / sid.active_rows) if sid.active_rows > 0 else 0.0
     )
 
-    if STATE.mode == "graph_guard":
+    if STATE.is_graph_guard_family:
         max_graph_rows = STATE.resolve_max_beam_graph_rows(self)
+        # Note: if `chunked_req` still has > chunk_tokens left, an intermediate chunk
+        # spawns 0 beam rows (`req is chunked_req` skips `select_leader_prefill`!),
+        # so only block at `max_graph_rows` when the upcoming pass would finish prefill!
+        chunk_spawns_now = True
+        if (
+            self.chunked_req is not None
+            and STATE.contention_chunk_tokens > 0
+            and (len(self.chunked_req.origin_input_ids) - int(self.chunked_req.prefix_len))
+            > STATE.contention_chunk_tokens
+        ):
+            chunk_spawns_now = False
+
         would_exceed_graph = (
             max_graph_rows > 0
+            and chunk_spawns_now
             and (sid.active_rows + max(wait.head_beam_width, 1)) > max_graph_rows
         )
         if would_exceed_graph:
@@ -320,7 +376,55 @@ def around_should_defer_prefill(original_fn, self, running_batch, *args, **kwarg
 
 
 def around_get_new_batch_prefill(original_fn, self, running_batch, *args, **kwargs):
-    plan = original_fn(self, running_batch, *args, **kwargs)
+    # SID-Aware Adaptive Chunked Prefill (`chunked_guard`) or Zero-Split Wave Token
+    # Cap + Short-Wave Isolation (`wave_guard`): dynamically adjust scheduler token
+    # limits for this pass and restore exact original attributes in `finally`.
+    saved_chunk = self.chunked_prefill_size
+    saved_max_pref = self.max_prefill_tokens
+    applied_override = False
+    if STATE.is_graph_guard_family:
+        sid = inspect_running_sid(running_batch)
+        if STATE.contention_chunk_tokens > 0:
+            dyn_chunk = compute_sid_adaptive_chunk_size(
+                running_sid=sid,
+                chunked_req=self.chunked_req,
+                waiting_queue=self.waiting_queue,
+                contention_chunk_tokens=STATE.contention_chunk_tokens,
+                short_prompt_max_tokens=STATE.short_prompt_max_tokens,
+                max_graph_rows=STATE.resolve_max_beam_graph_rows(self),
+                page_size=int(self.page_size),
+            )
+            if dyn_chunk is not None:
+                self.chunked_prefill_size = (
+                    min(saved_chunk, dyn_chunk) if saved_chunk is not None else dyn_chunk
+                )
+                self.max_prefill_tokens = min(saved_max_pref, self.chunked_prefill_size)
+                applied_override = True
+                STATE.counts["chunked_guard.adaptive_chunk_passes"] += 1
+            else:
+                STATE.counts["chunked_guard.idle_unchunked_passes"] += 1
+        elif STATE.batch_token_cap > 0 and self.chunked_req is None:
+            wave_cap = compute_wave_prefill_token_cap(
+                running_sid=sid,
+                waiting_queue=self.waiting_queue,
+                batch_token_cap=STATE.batch_token_cap,
+                short_prompt_max_tokens=STATE.short_prompt_max_tokens,
+                enable_short_wave_isolation=STATE.enable_short_wave_isolation,
+                now=time.perf_counter(),
+                aging_tokens_per_ms=STATE.aging_tokens_per_ms,
+            )
+            if wave_cap is not None and wave_cap < saved_max_pref:
+                self.max_prefill_tokens = wave_cap
+                applied_override = True
+                STATE.counts["wave_guard.capped_prefill_passes"] += 1
+
+    try:
+        plan = original_fn(self, running_batch, *args, **kwargs)
+    finally:
+        if applied_override:
+            self.chunked_prefill_size = saved_chunk
+            self.max_prefill_tokens = saved_max_pref
+
     if STATE.mode == "off":
         return plan
 
@@ -331,10 +435,16 @@ def around_get_new_batch_prefill(original_fn, self, running_batch, *args, **kwar
     if new_batch is not None and not new_batch.is_empty():
         now = time.perf_counter()
         STATE.counts["prefill.admitted_batches"] += 1
-        STATE.counts["prefill.admitted_reqs"] += len(new_batch.reqs)
-        if pending is not None and pending["running_reqs"] > 0:
-            STATE.counts["contention.admitted"] += 1
+        # Only count newly completed prefill admissions (not mid-chunk continuations)
+        # toward `prefill.admitted_reqs` and `prefill_wait_ms_samples` so per-request
+        # wait percentiles remain 1-to-1 with requests!
+        mid_chunk_req = self.chunked_req
+        if mid_chunk_req is not None and any(r is mid_chunk_req for r in new_batch.reqs):
+            STATE.counts["chunked_guard.mid_chunk_batches"] += 1
         for req in new_batch.reqs:
+            if req is mid_chunk_req:
+                continue
+            STATE.counts["prefill.admitted_reqs"] += 1
             entry = req.time_stats.wait_queue_entry_time
             if entry > 0:
                 w_ms = max(0.0, (now - entry) * 1000.0)
@@ -346,6 +456,8 @@ def around_get_new_batch_prefill(original_fn, self, running_batch, *args, **kwar
                         STATE.budget_overrun_ms_samples.append(
                             w_ms - STATE.wait_budget_ms
                         )
+        if pending is not None and pending["running_reqs"] > 0:
+            STATE.counts["contention.admitted"] += 1
     elif pending is not None:
         STATE.counts["prefill.blocked_by_resources"] += 1
         if pending["running_reqs"] > 0:
@@ -508,6 +620,8 @@ def around_get_internal_state(original_fn, self, recv_req, *args, **kwargs):
         "finish_row_ratio_threshold": STATE.finish_row_ratio_threshold,
         "soft_batch_cap_rows": STATE.soft_batch_cap_rows,
         "enable_wait_budget": STATE.enable_wait_budget,
+        "contention_chunk_tokens": STATE.contention_chunk_tokens,
+        "enable_chunk_short_preempt": STATE.enable_chunk_short_preempt,
         "max_beam_graph_rows": STATE.resolve_max_beam_graph_rows(self),
         "aging_tokens_per_ms": STATE.aging_tokens_per_ms,
         "enable_aging_sjf": STATE.enable_aging_sjf,
@@ -584,7 +698,7 @@ def register_plugin() -> None:
         around_get_internal_state,
         HookType.AROUND,
     )
-    if STATE.mode == "graph_guard":
+    if STATE.is_graph_guard_family:
         HookRegistry.register(
             "sglang.srt.managers.scheduler.Scheduler.get_num_allocatable_reqs",
             around_get_num_allocatable_reqs,
@@ -595,10 +709,16 @@ def register_plugin() -> None:
             around_calc_priority,
             HookType.AROUND,
         )
+        HookRegistry.register(
+            "sglang.srt.managers.schedule_policy.SchedulePolicy.shortest_prefill_chunk_limit",
+            around_shortest_prefill_chunk_limit,
+            HookType.AROUND,
+        )
     logger.info(
-        "Registered sid_scheduler plugin hooks (mode=%s, W=%.2f ms, finish_ratio=%.2f, soft_cap=%d)",
+        "Registered sid_scheduler plugin hooks (mode=%s, W=%.2f ms, finish_ratio=%.2f, soft_cap=%d, contention_chunk=%d)",
         STATE.mode,
         STATE.wait_budget_ms,
         STATE.finish_row_ratio_threshold,
         STATE.soft_batch_cap_rows,
+        STATE.contention_chunk_tokens,
     )

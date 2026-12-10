@@ -107,6 +107,9 @@ def _fake_scheduler(
         require_mlp_sync=require_mlp_sync,
         running_batch=_batch([]),
         prefill_admission_no_token=False,
+        chunked_prefill_size=None,
+        max_prefill_tokens=16_384,
+        page_size=1,
     )
 
 
@@ -117,6 +120,9 @@ class TestSidSchedulerPlugin(CustomTestCase):
         self._saved_enable_budget = sid_plugin.STATE.enable_wait_budget
         self._saved_soft_cap = sid_plugin.STATE.soft_batch_cap_rows
         self._saved_aging = sid_plugin.STATE.aging_tokens_per_ms
+        self._saved_chunk = sid_plugin.STATE.contention_chunk_tokens
+        self._saved_bcap = sid_plugin.STATE.batch_token_cap
+        self._saved_iso = sid_plugin.STATE.enable_short_wave_isolation
         sid_plugin.STATE._cached_max_beam_graph_rows = None
         sid_plugin.STATE.reset()
 
@@ -126,6 +132,9 @@ class TestSidSchedulerPlugin(CustomTestCase):
         sid_plugin.STATE.enable_wait_budget = self._saved_enable_budget
         sid_plugin.STATE.soft_batch_cap_rows = self._saved_soft_cap
         sid_plugin.STATE.aging_tokens_per_ms = self._saved_aging
+        sid_plugin.STATE.contention_chunk_tokens = self._saved_chunk
+        sid_plugin.STATE.batch_token_cap = self._saved_bcap
+        sid_plugin.STATE.enable_short_wave_isolation = self._saved_iso
         sid_plugin.STATE._cached_max_beam_graph_rows = None
         sid_plugin.STATE.reset()
 
@@ -299,6 +308,99 @@ class TestSidSchedulerPlugin(CustomTestCase):
         mod_name, attr_name = ep_spec.split(":")
         fn = getattr(importlib.import_module(mod_name), attr_name)
         self.assertIs(fn, sid_plugin.register_plugin)
+
+    def test_sid_adaptive_chunked_prefill_unchunked_when_idle_and_preemptive_under_load(
+        self,
+    ):
+        """SID-aware chunked prefill runs solo long prompts unchunked (0% tax),
+        bounds prefill slices under contention, and reserves mid-chunk space so
+        waiting 256-token prompts complete alongside a continuing 2,048-token chunk."""
+        from unittest.mock import patch
+
+        sid_plugin.STATE.mode = "chunked_guard"
+        sid_plugin.STATE.contention_chunk_tokens = 1024
+        sid_plugin.STATE.aging_tokens_per_ms = 96.0
+        fixed_now = 1_000.0
+
+        # 1. Idle solo 2,048-token request: chunked_prefill_size stays None during prefill!
+        solo_long = _sid_req("solo-long", prompt_len=2048, wait_entry_time=fixed_now - 0.001)
+        idle_sched = _fake_scheduler(waiting_reqs=[solo_long])
+        seen_idle = []
+
+        def _capture_idle(_self, _rb):
+            seen_idle.append((_self.chunked_prefill_size, _self.max_prefill_tokens))
+            return SimpleNamespace(batch_to_run=_batch([solo_long]))
+
+        sid_plugin.around_get_new_batch_prefill(_capture_idle, idle_sched, _batch([]))
+        self.assertEqual(seen_idle, [(None, 16_384)])
+
+        # 2. Contention (running SID group at D2): chunked_prefill_size is set to 1,024
+        # during get_new_batch_prefill and restored to None afterward!
+        cont_sched = _fake_scheduler(waiting_reqs=[solo_long])
+        seen_cont = []
+
+        def _capture_cont(_self, _rb):
+            seen_cont.append((_self.chunked_prefill_size, _self.max_prefill_tokens))
+            return SimpleNamespace(batch_to_run=_batch([solo_long]))
+
+        d2_running = _batch([_sid_req("run-d2", num_generated=1)])
+        sid_plugin.around_get_new_batch_prefill(_capture_cont, cont_sched, d2_running)
+        self.assertEqual(seen_cont, [(1024, 1024)])
+        self.assertIsNone(cont_sched.chunked_prefill_size)
+        self.assertEqual(cont_sched.max_prefill_tokens, 16_384)
+
+        # 3. Mid-chunk short reservation: a 2,048-tok request after chunk 1 (prefix_len=1024,
+        # 1,024 tok remaining) yields 256 tokens of a 1,024-token pass budget to a fresh
+        # 256-tok SID waiter (`1024 - 256 = 768` limit on the continuing chunk).
+        mid_long = _sid_req("mid-long", prompt_len=2048, wait_entry_time=fixed_now - 0.003)
+        mid_long.prefix_len = 1024
+        short_waiter = _sid_req(
+            "short-urgent", prompt_len=256, wait_entry_time=fixed_now - 0.0005
+        )
+        policy_self = SimpleNamespace(enable_priority_scheduling=False)
+        with patch.object(sid_hooks.time, "perf_counter", return_value=fixed_now):
+            limit = sid_plugin.around_shortest_prefill_chunk_limit(
+                lambda *_a, **_kw: None,
+                policy_self,
+                mid_long,
+                [short_waiter],
+                1024,
+                1,
+            )
+        self.assertEqual(limit, 768)
+
+        # 4. Graph-cap final-chunk holdback: when active_rows == 2,048 (at cap) and
+        # chunked_req has 1,024 tokens left, hold back 1 page (1,023 tok) so member
+        # spawn does not overflow 2,048 rows until the active decode step drains!
+        full_running = _batch([_sid_req(f"r-{i}", num_generated=1) for i in range(8)])
+        full_snap = sid_plugin.inspect_running_sid(full_running)
+        holdback_chunk = sid_plugin.compute_sid_adaptive_chunk_size(
+            running_sid=full_snap,
+            chunked_req=mid_long,
+            waiting_queue=[],
+            contention_chunk_tokens=1024,
+            short_prompt_max_tokens=512,
+            max_graph_rows=2048,
+            page_size=1,
+        )
+        self.assertEqual(holdback_chunk, 1023)
+
+        # 5. Wave token cap + Short-Wave Isolation (`wave_guard`): isolates two 256-tok
+        # short requests (`512` tok cap) ahead of a fresh 2,048-tok boulder without
+        # splitting requests (`chunked_prefill_size` stays None).
+        s0 = _sid_req("s0", prompt_len=256, wait_entry_time=fixed_now - 0.001)
+        s1 = _sid_req("s1", prompt_len=256, wait_entry_time=fixed_now - 0.0008)
+        l0 = _sid_req("l0", prompt_len=2048, wait_entry_time=fixed_now - 0.0012)
+        wave_cap = sid_plugin.compute_wave_prefill_token_cap(
+            running_sid=sid_plugin.inspect_running_sid(_batch([])),
+            waiting_queue=[l0, s0, s1],
+            batch_token_cap=2048,
+            short_prompt_max_tokens=512,
+            enable_short_wave_isolation=True,
+            now=fixed_now,
+            aging_tokens_per_ms=96.0,
+        )
+        self.assertEqual(wave_cap, 512)
 
 
 if __name__ == "__main__":

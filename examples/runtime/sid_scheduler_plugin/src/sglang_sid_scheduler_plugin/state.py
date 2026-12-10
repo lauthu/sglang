@@ -57,6 +57,33 @@ class SidSchedulerState:
         # 96 tok/ms lets a 2,048-token prompt overtake a 256-token prompt after ~18.7 ms (~W).
         self.aging_tokens_per_ms: float = env_float("SID_SCHED_AGING_TOK_PER_MS", 96.0)
         self.enable_aging_sjf: bool = env_bool("SID_SCHED_ENABLE_AGING_SJF", True)
+
+        # SID-Aware Adaptive Chunked Prefill (`SID_SCHED_MODE=chunked_guard` or
+        # `SID_SCHED_CONTENTION_CHUNK_TOKENS > 0`):
+        # Sub-request chunking (`1024`) splits a single 2,048-tok request into 2 forward
+        # passes (`~2.4 ms` extra weight-read tax per split), whereas Batch-Level Token
+        # Capping (`SID_SCHED_BATCH_TOKEN_CAP = 2048` in `wave_guard` mode) runs any
+        # single <=2,048-tok request whole in 1 pass while preventing multi-request
+        # 4,096..8,192-tok prefill boulders (`~20..35 ms`) from stalling active D2/D3
+        # decode cohorts or coalescing fresh long boulders into short-prompt waves!
+        self.contention_chunk_tokens: int = env_int(
+            "SID_SCHED_CONTENTION_CHUNK_TOKENS",
+            1024 if self.mode == "chunked_guard" else 0,
+        )
+        self.batch_token_cap: int = env_int(
+            "SID_SCHED_BATCH_TOKEN_CAP",
+            2048 if self.mode == "wave_guard" else 0,
+        )
+        self.short_prompt_max_tokens: int = env_int(
+            "SID_SCHED_SHORT_MAX_TOKENS", 512
+        )
+        self.enable_short_wave_isolation: bool = env_bool(
+            "SID_SCHED_SHORT_WAVE_ISOLATION", self.mode == "wave_guard"
+        )
+        self.enable_chunk_short_preempt: bool = env_bool(
+            "SID_SCHED_CHUNK_SHORT_PREEMPT", True
+        )
+
         self.max_decision_samples: int = env_int("SID_SCHED_MAX_SAMPLES", 256)
         self.trace_path: str = os.environ.get("SID_SCHED_TRACE_PATH", "").strip()
         self.reset_on_read: bool = env_bool("SID_SCHED_RESET_ON_READ", False)
@@ -88,6 +115,10 @@ class SidSchedulerState:
 
         self._cached_max_beam_graph_rows: int | None = None
         self.reset()
+
+    @property
+    def is_graph_guard_family(self) -> bool:
+        return self.mode in ("graph_guard", "chunked_guard", "wave_guard")
 
     def reset(self) -> None:
         self.counts: Counter[str] = Counter()

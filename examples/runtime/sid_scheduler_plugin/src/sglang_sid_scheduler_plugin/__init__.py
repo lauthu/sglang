@@ -20,12 +20,16 @@ from sglang_sid_scheduler_plugin.hooks import (
     around_get_num_allocatable_reqs,
     around_process_batch_result,
     around_run_batch,
+    around_shortest_prefill_chunk_limit,
     around_should_defer_prefill,
     register_plugin,
 )
 from sglang_sid_scheduler_plugin.policy import (
     RunningSidSnapshot,
     WaitingHeadSnapshot,
+    compute_mid_chunk_short_reservation,
+    compute_sid_adaptive_chunk_size,
+    compute_wave_prefill_token_cap,
     inspect_running_sid,
     inspect_waiting_head,
 )
@@ -42,7 +46,11 @@ __all__ = [
     "around_get_num_allocatable_reqs",
     "around_process_batch_result",
     "around_run_batch",
+    "around_shortest_prefill_chunk_limit",
     "around_should_defer_prefill",
+    "compute_mid_chunk_short_reservation",
+    "compute_sid_adaptive_chunk_size",
+    "compute_wave_prefill_token_cap",
     "inspect_running_sid",
     "inspect_waiting_head",
     "register_plugin",

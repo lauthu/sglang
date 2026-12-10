@@ -125,7 +125,11 @@ Live counters, physical decode row histograms, wait-budget distributions, and de
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SID_SCHED_MODE` | `off` | `off`, `observe`, `policy`, or `graph_guard`. |
+| `SID_SCHED_MODE` | `off` | `off`, `observe`, `policy`, `graph_guard`, `wave_guard` (adds whole-request batch token cap + short-wave isolation), or `chunked_guard` (adds contention-gated sub-request chunked prefill + mid-chunk short preemption). |
+| `SID_SCHED_BATCH_TOKEN_CAP` | `0` (`2048` in `wave_guard`) | Zero-split whole-request prefill token cap under contention (`chunked_prefill_size` stays `None` so single long requests never split across forward passes, while preventing multi-boulder `8,192+`-tok prefill stalls). |
+| `SID_SCHED_SHORT_WAVE_ISOLATION` | `false` (`true` in `wave_guard`) | Isolate waiting short prompts (`<= SID_SCHED_SHORT_MAX_TOKENS`) into fast homogeneous prefill waves ahead of unaged long boulders. |
+| `SID_SCHED_CONTENTION_CHUNK_TOKENS` | `0` (`1024` in `chunked_guard`) | Contention-gated sub-request `chunked_prefill_size` (`0` = off; idle solo requests always run unchunked). |
+| `SID_SCHED_CHUNK_SHORT_PREEMPT` | `true` | Reserve mid-chunk token budget via `SchedulePolicy.shortest_prefill_chunk_limit` so urgent short SID requests complete alongside a continuing long chunk. |
 | `SID_SCHED_WAIT_BUDGET_MS` | `18.43` | Wait-budget guard `W` (`ms`, typically `(L - P99_low) / 2` or `L / 4`). |
 | `SID_SCHED_ENABLE_WAIT_BUDGET` | `true` | Enforce wait-budget override `W` (`1` = Online SLA mode; `0` = Offline max-throughput wave mode). |
 | `SID_SCHED_FINISH_RATIO` | `0.5` | Fraction of active beam rows with `rem_steps == 1` (`D3`) that triggers 1-step drain deferral. |
