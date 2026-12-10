@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Multi-group ragged 2048-bin radix top-k in CuTe-DSL (`sampling.cutedsl_radix_topk`).
+"""Shared multi-group ragged 2048-bin radix top-k engine in CuTe-DSL.
 
 Why this primitive exists instead of calling an off-the-shelf top-k library:
 1. `quack.topk` uses single-row bitonic sort and asserts `k <= 128` and `N <= 4096`
@@ -51,17 +51,16 @@ Architecture (non-blocking, deadlock-free across SM90, SM100, and SM120):
 from __future__ import annotations
 
 import functools
-from typing import Optional, Sequence
+from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Boolean, Float16, Float32, Int32, Int64, Uint32, const_expr
+from cutlass import Boolean, Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
-from quack.cute_dsl_utils import torch2cute_dtype_map
 
 RADIX_HIST_BINS = 2048
 RADIX_FLAT_TILE_SIZE = 4096
@@ -96,11 +95,6 @@ _SHIST_OUT_ABOVE = 2081
 _SHIST_SPILL_GT_CNT = 2082
 _SHIST_SPILL_EQ_CNT = 2083
 _SHIST_IS_LAST_CTA = 2090
-
-_TORCH_TO_CUTE_SCORE = {
-    **torch2cute_dtype_map,
-    torch.float16: Float16,
-}
 
 
 # ===== Low-Level PTX Building Blocks =====
@@ -1379,271 +1373,3 @@ def launch_radix_topk_from_hist1(
         int(rank_progs),
     )
     return ranked_out
-
-
-# ===== Standalone Public Entry Point (`sampling.cutedsl_radix_topk`) =====
-
-
-class _StandaloneHist1Kernel:
-    @cute.kernel
-    def kernel(
-        self,
-        mScores: cute.Tensor,
-        mRadixDesc: cute.Tensor,
-        mKeys: cute.Tensor,
-        mHist1: cute.Tensor,
-        mMeta: cute.Tensor,
-        num_blocks: Int32,
-    ):
-        tid, _, _ = cute.arch.thread_idx()
-        g, pid, _ = cute.arch.block_idx()
-        warp_id = tid // 32
-        lane = tid % 32
-
-        smem = cutlass.memory.SmemAllocator()
-        sHist = smem.allocate_tensor(
-            Int32, cute.make_layout(_SHIST_ALLOC), byte_alignment=16
-        )
-        for z in cutlass.range_constexpr(8):
-            sHist[z * 256 + tid] = Int32(0)
-        cute.arch.sync_threads()
-
-        cand_base = mRadixDesc[g, RADIX_DESC_CAND_BASE]
-        total = Int32(mRadixDesc[g, RADIX_DESC_TOTAL_LEN])
-        target = Int32(mRadixDesc[g, RADIX_DESC_TARGET_K])
-        t_base = pid * Int32(RADIX_FLAT_TILE_SIZE)
-
-        for i in cutlass.range_constexpr(16):
-            idx = t_base + Int32(i * 256) + tid
-            if idx < total:
-                sc = Float32(mScores[cand_base + Int64(idx)])
-                uk = fp32_to_sortable_u32(sc)
-                mKeys[cand_base + Int64(idx)] = Int32(uk)
-                smem_red_inc_u32(
-                    sHist.iterator, Int32(shr_u32(uk, Int32(21))), Boolean(True)
-                )
-
-        finish_hist1_and_pick_bin1(
-            sHist, mHist1, mMeta, g, num_blocks, target, tid, warp_id, lane
-        )
-
-    @cute.jit
-    def __call__(
-        self,
-        mScores,
-        mRadixDesc,
-        mKeys,
-        mHist1,
-        mMeta,
-        num_blocks: Int32,
-        stream: cuda.CUstream,
-    ):
-        G = mRadixDesc.shape[0]
-        self.kernel(mScores, mRadixDesc, mKeys, mHist1, mMeta, num_blocks).launch(
-            grid=[G, num_blocks, 1],
-            block=[256, 1, 1],
-            smem=_SHIST_ALLOC * 4 + 128,
-            stream=stream,
-        )
-
-
-class _UnpackRankedKernel:
-    @cute.kernel
-    def kernel(
-        self,
-        mRanked: cute.Tensor,
-        mOutVals: cute.Tensor,
-        mOutIdx: cute.Tensor,
-        total_out: Int32,
-    ):
-        tid, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        i = bidx * Int32(256) + tid
-        if i < total_out:
-            sk = mRanked[i]
-            mOutVals[i] = sortable_u32_to_fp32(unpack_cand_ukey(sk))
-            mOutIdx[i] = Int64(unpack_cand_flat(sk))
-
-    @cute.jit
-    def __call__(
-        self, mRanked, mOutVals, mOutIdx, total_out: Int32, stream: cuda.CUstream
-    ):
-        self.kernel(mRanked, mOutVals, mOutIdx, total_out).launch(
-            grid=[cute.ceil_div(max(total_out, Int32(1)), 256), 1, 1],
-            block=[256, 1, 1],
-            stream=stream,
-        )
-
-
-@functools.cache
-def _compile_standalone_helpers(score_dtype: torch.dtype):
-    c_ty = _TORCH_TO_CUTE_SCORE[score_dtype]
-    s_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-
-    def sym1d(ty):
-        return make_fake_tensor(ty, (cute.sym_int(),), leading_dim=0, divisibility=1)
-
-    f_desc = make_fake_tensor(
-        Int64, (cute.sym_int(), RADIX_DESC_COLS), leading_dim=1, divisibility=1
-    )
-    f_hist = make_fake_tensor(
-        Int32, (cute.sym_int(), RADIX_HIST_BINS), leading_dim=1, divisibility=1
-    )
-    f_meta = make_fake_tensor(
-        Int32, (cute.sym_int(), RADIX_META_COLS), leading_dim=1, divisibility=1
-    )
-
-    k_h1 = cute.compile(
-        _StandaloneHist1Kernel(),
-        sym1d(c_ty),
-        f_desc,
-        sym1d(Int32),
-        f_hist,
-        f_meta,
-        Int32(0),
-        s_stream,
-        options="--enable-tvm-ffi",
-    )
-    k_unp = cute.compile(
-        _UnpackRankedKernel(),
-        sym1d(Int64),
-        sym1d(Float32),
-        sym1d(Int64),
-        Int32(0),
-        s_stream,
-        options="--enable-tvm-ffi",
-    )
-    return k_h1, k_unp
-
-
-_STANDALONE_STATES: dict[tuple[int, int], RadixWorkspaceState] = {}
-
-
-def _get_standalone_state(device: torch.device) -> RadixWorkspaceState:
-    key = stream_pool_key(device)
-    st = _STANDALONE_STATES.get(key)
-    if st is None:
-        st = RadixWorkspaceState(device)
-        _STANDALONE_STATES[key] = st
-    return st
-
-
-def cutedsl_radix_topk(
-    scores: torch.Tensor,
-    k: int | Sequence[int],
-    *,
-    group_offsets: Optional[Sequence[int]] = None,
-    sorted: bool = True,
-    workspace: Optional[RadixWorkspaceState] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """CuTe-DSL multi-group 2048-bin radix top-k over rectangular `[B, N]` or ragged `1-D` `scores`.
-
-    Supports `float32`, `bfloat16`, and `float16` on SM90/SM100/SM120+, arbitrary segment
-    lengths `N_g >= 0`, per-group `k_g >= 0` (clamped to `min(k_g, N_g)`), and zero-memset
-    CUDA Graph capture/replay.
-    Returns `(values_fp32, indices_int64)` shaped `[B, min(k, N)]` for rectangular inputs
-    with uniform `k`, or concatenated `1-D` `[sum(min(k_g, N_g))]` when `group_offsets` or
-    per-group `k` is given.
-    """
-    if not scores.is_cuda or scores.dtype not in _TORCH_TO_CUTE_SCORE:
-        raise ValueError(
-            f"scores must be a CUDA float32/bfloat16/float16 tensor, got {scores.device} {scores.dtype}"
-        )
-    device = scores.device
-    is_rect = scores.ndim == 2 and group_offsets is None and isinstance(k, int)
-    if scores.ndim == 2 and group_offsets is None:
-        bsz, cols = scores.shape
-        if bsz <= 0:
-            raise ValueError(
-                f"2-D scores must have B > 0, got shape {tuple(scores.shape)}"
-            )
-        flat_scores = scores.contiguous().view(-1)
-        g_offs = [g * cols for g in range(bsz + 1)]
-    elif scores.ndim == 1 and group_offsets is not None:
-        flat_scores = scores.contiguous()
-        g_offs = [int(x) for x in group_offsets]
-        if len(g_offs) < 2:
-            raise ValueError(
-                f"group_offsets must contain at least 2 elements, got {len(g_offs)}"
-            )
-        if g_offs[0] < 0 or g_offs[-1] > flat_scores.numel():
-            raise ValueError(
-                f"group_offsets [{g_offs[0]}..{g_offs[-1]}] out of bounds for numel={flat_scores.numel()}"
-            )
-        for i in range(len(g_offs) - 1):
-            if g_offs[i] > g_offs[i + 1]:
-                raise ValueError(
-                    f"group_offsets must be non-decreasing, got {g_offs[i]} > {g_offs[i + 1]} at index {i}"
-                )
-        bsz = len(g_offs) - 1
-    else:
-        raise ValueError("scores must be 2-D [B, N] or 1-D with group_offsets")
-
-    if isinstance(k, int):
-        if k < 0:
-            raise ValueError(f"k must be non-negative, got {k}")
-        ks = [int(k)] * bsz
-    else:
-        ks = [int(x) for x in k]
-        if len(ks) != bsz:
-            raise ValueError(
-                f"per-group k length ({len(ks)}) must equal num_groups ({bsz})"
-            )
-        if any(x < 0 for x in ks):
-            raise ValueError(f"all per-group k values must be non-negative, got {ks}")
-
-    out_offs = [0]
-    desc_rows = []
-    max_len_g = 1
-    max_k_g = 1
-    for g in range(bsz):
-        st_i = g_offs[g]
-        ln_i = g_offs[g + 1] - st_i
-        tg_i = min(ks[g], ln_i)
-        desc_rows.append([st_i, ln_i, tg_i, out_offs[-1], 0])
-        out_offs.append(out_offs[-1] + tg_i)
-        max_len_g = max(max_len_g, ln_i)
-        max_k_g = max(max_k_g, tg_i)
-
-    total_out = out_offs[-1]
-    if total_out == 0:
-        out_vals = torch.empty(0, dtype=torch.float32, device=device)
-        out_idx = torch.empty(0, dtype=torch.int64, device=device)
-        if is_rect:
-            return out_vals.view(bsz, 0), out_idx.view(bsz, 0)
-        return out_vals, out_idx
-
-    state = workspace if workspace is not None else _get_standalone_state(device)
-    rdesc = state.upload_radix_desc(desc_rows)
-    keys_buf = torch.empty(
-        max(flat_scores.numel(), 1), dtype=torch.int32, device=device
-    )
-    num_blocks = max((max_len_g + RADIX_FLAT_TILE_SIZE - 1) // RADIX_FLAT_TILE_SIZE, 1)
-
-    k_h1, k_unp = _compile_standalone_helpers(flat_scores.dtype)
-    k_h1(
-        flat_scores,
-        rdesc,
-        keys_buf,
-        state.hist1[:bsz],
-        state.meta[:bsz],
-        int(num_blocks),
-    )
-    ranked = launch_radix_topk_from_hist1(
-        keys_u32=keys_buf,
-        radix_desc=rdesc,
-        state=state,
-        num_groups=bsz,
-        total_out_k=total_out,
-        max_len_g=max_len_g,
-        max_k_g=max_k_g,
-        sorted_output=sorted,
-    )
-
-    out_vals = torch.empty(total_out, dtype=torch.float32, device=device)
-    out_idx = torch.empty(total_out, dtype=torch.int64, device=device)
-    k_unp(ranked, out_vals, out_idx, int(total_out))
-    if is_rect:
-        cols_eff = min(int(k), scores.shape[1])
-        return out_vals.view(bsz, cols_eff), out_idx.view(bsz, cols_eff)
-    return out_vals, out_idx

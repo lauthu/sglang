@@ -866,11 +866,13 @@ class LogitsProcessor(nn.Module):
                 ):
                     from sglang.srt.beam_search.mega_selection import (
                         beam_vocab_logits,
+                        can_fuse_beam_vocab_logits,
                     )
 
-                    fused_vocab = beam_vocab_logits(
-                        self, pruned_states, lm_head, logits_metadata
-                    )
+                    if can_fuse_beam_vocab_logits(self, logits_metadata):
+                        fused_vocab = beam_vocab_logits(
+                            self, pruned_states, lm_head, logits_metadata
+                        )
                 if fused_vocab is not None:
                     logits, beam_normalizer = fused_vocab
                 else:

@@ -122,13 +122,13 @@ class _TrieKeysAndHist1Kernel:
     def __init__(
         self,
         depth: int,
-        kv_len: int,
+        has_kv_remap: bool,
         is_sparse: bool,
         row_stride: int,
         use_tile_max: bool,
     ):
         self.depth = int(depth)
-        self.kv_len = int(kv_len)
+        self.has_kv_remap = bool(has_kv_remap)
         self.is_sparse = bool(is_sparse)
         self.row_stride = int(row_stride)
         self.use_tile_max = bool(use_tile_max)
@@ -158,6 +158,7 @@ class _TrieKeysAndHist1Kernel:
         mMeta: cute.Tensor,
         codebook_size: Int32,
         num_row_tiles: Int32,
+        kv_len: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
         g, pid_r, _ = cute.arch.block_idx()
@@ -184,11 +185,13 @@ class _TrieKeysAndHist1Kernel:
         in_row = r_my < num_rows
         g_row = row0 + r_my
 
-        if const_expr(self.kv_len > 0):
+        if const_expr(self.has_kv_remap):
             if in_row & (t_in_r == 0):
                 slot_row = mKvRows[g_row]
-                for kv_i in cutlass.range_constexpr(self.kv_len):
-                    mOldKv[g_row, kv_i] = mReqToToken[slot_row, kv_base + Int32(kv_i)]
+                kv_i = Int32(0)
+                while kv_i < kv_len:
+                    mOldKv[g_row, kv_i] = mReqToToken[slot_row, kv_base + kv_i]
+                    kv_i = kv_i + Int32(1)
 
         is_leader = r_my == Int32(0)
         src_idx = Int32(cutlass.select_(is_leader, lead_r, tail_s + r_my - Int32(1)))
@@ -426,6 +429,7 @@ class _TrieKeysAndHist1Kernel:
         mMeta,
         codebook_size: Int32,
         num_row_tiles: Int32,
+        kv_len: Int32,
         stream: cuda.CUstream,
     ):
         G = mDesc.shape[0]
@@ -452,6 +456,7 @@ class _TrieKeysAndHist1Kernel:
             mMeta,
             codebook_size,
             num_row_tiles,
+            kv_len,
         ).launch(
             grid=[G, num_row_tiles, 1],
             block=[256, 1, 1],
@@ -461,10 +466,10 @@ class _TrieKeysAndHist1Kernel:
 
 
 class _TrieDecodeWinnersKernel:
-    def __init__(self, depth: int, is_final: bool, kv_len: int, is_sparse: bool):
+    def __init__(self, depth: int, is_final: bool, has_kv_remap: bool, is_sparse: bool):
         self.depth = int(depth)
         self.is_final = bool(is_final)
-        self.kv_len = int(kv_len)
+        self.has_kv_remap = bool(has_kv_remap)
         self.is_sparse = bool(is_sparse)
 
     @cute.kernel
@@ -487,6 +492,7 @@ class _TrieDecodeWinnersKernel:
         codebook_size: Int32,
         row_stride: Int32,
         token_start: Int32,
+        kv_len: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
         g, _, _ = cute.arch.block_idx()
@@ -528,12 +534,14 @@ class _TrieDecodeWinnersKernel:
                 for d_i in cutlass.range_constexpr(self.depth):
                     mOutPrf[out_idx, d_i] = mPref[g_row, d_i]
                 mOutPrf[out_idx, self.depth] = Int64(final_code)
-            if const_expr(self.kv_len > 0):
+            if const_expr(self.has_kv_remap):
                 slot_row = mKvRows[row0 + pos]
-                for kv_i in cutlass.range_constexpr(self.kv_len):
+                kv_i = Int32(0)
+                while kv_i < kv_len:
                     slot_val = mOldKv[g_row, kv_i]
                     mNewKv[out_idx, kv_i] = slot_val
-                    mReqToToken[slot_row, kv_base + Int32(kv_i)] = slot_val
+                    mReqToToken[slot_row, kv_base + kv_i] = slot_val
+                    kv_i = kv_i + Int32(1)
             pos = pos + Int32(256)
 
         if const_expr(self.depth == 0):
@@ -570,6 +578,7 @@ class _TrieDecodeWinnersKernel:
         codebook_size: Int32,
         row_stride: Int32,
         token_start: Int32,
+        kv_len: Int32,
         stream: cuda.CUstream,
     ):
         G = mDesc.shape[0]
@@ -591,6 +600,7 @@ class _TrieDecodeWinnersKernel:
             codebook_size,
             row_stride,
             token_start,
+            kv_len,
         ).launch(grid=[G, 1, 1], block=[256, 1, 1], stream=stream)
 
 
@@ -602,7 +612,7 @@ def _compile_trie_bookends(
     csr_val_dtype: torch.dtype,
     depth: int,
     is_final: bool,
-    kv_len: int,
+    has_kv_remap: bool,
     is_sparse: bool,
     row_stride: int,
     use_tile_max: bool,
@@ -632,10 +642,11 @@ def _compile_trie_bookends(
     )
     prf_in_cols = max(depth, 1)
     prf_out_cols = 1 if is_final else (depth + 1)
-    kv_cols = max(kv_len, 1)
 
     k1 = cute.compile(
-        _TrieKeysAndHist1Kernel(depth, kv_len, is_sparse, row_stride, use_tile_max),
+        _TrieKeysAndHist1Kernel(
+            depth, has_kv_remap, is_sparse, row_stride, use_tile_max
+        ),
         sym2d(c_logits_ty),
         sym2d(c_logits_ty),
         make_fake_tensor(Float32, (cute.sym_int(), 2), leading_dim=1, divisibility=1),
@@ -653,20 +664,19 @@ def _compile_trie_bookends(
         sym1d(Int32),
         sym1d(Int32),
         sym1d(Int32),
-        make_fake_tensor(
-            Int32, (cute.sym_int(), kv_cols), leading_dim=1, divisibility=1
-        ),
+        sym2d(Int32),
         sym2d(Int32),
         sym1d(Int64),
         f_hist,
         f_meta,
         Int32(0),
         Int32(0),
+        Int32(0),
         s_stream,
         options="--enable-tvm-ffi",
     )
     k_dec = cute.compile(
-        _TrieDecodeWinnersKernel(depth, is_final, kv_len, is_sparse),
+        _TrieDecodeWinnersKernel(depth, is_final, has_kv_remap, is_sparse),
         sym1d(Int64),
         sym1d(Int32),
         f_desc,
@@ -681,14 +691,11 @@ def _compile_trie_bookends(
         make_fake_tensor(
             Int64, (cute.sym_int(), prf_out_cols), leading_dim=1, divisibility=1
         ),
-        make_fake_tensor(
-            Int32, (cute.sym_int(), kv_cols), leading_dim=1, divisibility=1
-        ),
-        make_fake_tensor(
-            Int32, (cute.sym_int(), kv_cols), leading_dim=1, divisibility=1
-        ),
+        sym2d(Int32),
+        sym2d(Int32),
         sym2d(Int32),
         sym1d(Int64),
+        Int32(0),
         Int32(0),
         Int32(0),
         Int32(0),
@@ -908,6 +915,7 @@ def cutedsl_select_trie_beams(
         else pool.radix.dummy_i64_1d
     )
 
+    has_kv_remap = plan.eff_kv_len > 0
     k1, k_dec = _compile_trie_bookends(
         leader_logits.dtype,
         plan.csr_keys.dtype,
@@ -915,7 +923,7 @@ def cutedsl_select_trie_beams(
         plan.csr_values.dtype,
         depth,
         final,
-        plan.eff_kv_len,
+        has_kv_remap,
         plan.is_sparse,
         plan.row_stride,
         plan.use_tile_max,
@@ -948,6 +956,7 @@ def cutedsl_select_trie_beams(
         pool.radix.meta[: plan.num_groups],
         int(codebook_size),
         int(plan.num_row_tiles),
+        int(plan.eff_kv_len),
     )
     ranked = launch_radix_topk_from_hist1(
         keys_u32=keys_buf,
@@ -980,6 +989,7 @@ def cutedsl_select_trie_beams(
         int(codebook_size),
         int(plan.row_stride),
         int(token_start),
+        int(plan.eff_kv_len),
     )
     return CuteTrieSelection(
         tokens=out_tokens,

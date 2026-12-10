@@ -17,8 +17,9 @@ Stage 2 of Two-Stage MegaBeamSelection for non-trie beam search.
 Borrowing MegaOps's data-tile metadata decoupling (arXiv:2611.16248), Stage 1
 emits per-128-column `tile_max` alongside BF16 logits and online LSE. Stage 2:
 1. Phase A: Scores `[R_g, N_tiles]` tile upper bounds and invokes the shared
-   `cutedsl_radix_topk` engine (`sorted_output=False`) to prune down to the
-   exact `<= K_g` highest-upper-bound tiles (`64-128 KB` out of `77.8-622 MB`).
+   `cutedsl_radix_topk` engine (`sorted_output=True` for tie-deterministic tile pruning)
+   to prune down to the exact `<= K_g` highest-upper-bound tiles (`64-128 KB` out of
+   `77.8-622 MB`).
 2. Phase B: Expands only those `K_g * 128` candidates, invokes `cutedsl_radix_topk`
    (`sorted_output=True`) to obtain the sorted top-`K_g` candidates, partitions
    stop tokens vs. survivors (`joint_select` semantics), and remaps `req_to_token`
@@ -280,9 +281,9 @@ def compute_vocab_row_stats(logits: torch.Tensor) -> torch.Tensor:
 
 
 class _TileKeysHist1Kernel:
-    def __init__(self, first_step: bool, kv_len: int):
+    def __init__(self, first_step: bool, has_kv_remap: bool):
         self.first_step = bool(first_step)
-        self.kv_len = int(kv_len)
+        self.has_kv_remap = bool(has_kv_remap)
 
     @cute.kernel
     def kernel(
@@ -299,6 +300,7 @@ class _TileKeysHist1Kernel:
         mTileMeta: cute.Tensor,
         n_tiles: Int32,
         num_tile_blocks: Int32,
+        kv_len: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
         g, pid, _ = cute.arch.block_idx()
@@ -322,16 +324,16 @@ class _TileKeysHist1Kernel:
         num_rows = Int32(1) if const_expr(self.first_step) else width
         # Snapshot parent KV decode slots before any write to `req_to_token` so
         # unreferenced orphan rows carry pre-remap slot IDs.
-        if const_expr(self.kv_len > 0):
+        if const_expr(self.has_kv_remap):
             if pid == Int32(0):
                 r_snap = tid
                 while r_snap < num_rows:
                     g_row = row0 + r_snap
                     slot_row = mKvRows[g_row]
-                    for kv_i in cutlass.range_constexpr(self.kv_len):
-                        mOldKv[g_row, kv_i] = mReqToToken[
-                            slot_row, kv_base + Int32(kv_i)
-                        ]
+                    kv_i = Int32(0)
+                    while kv_i < kv_len:
+                        mOldKv[g_row, kv_i] = mReqToToken[slot_row, kv_base + kv_i]
+                        kv_i = kv_i + Int32(1)
                     r_snap = r_snap + Int32(256)
 
         total_tiles = num_rows * n_tiles
@@ -400,6 +402,7 @@ class _TileKeysHist1Kernel:
         mTileMeta,
         n_tiles: Int32,
         num_tile_blocks: Int32,
+        kv_len: Int32,
         stream: cuda.CUstream,
     ):
         G = mDesc.shape[0]
@@ -416,6 +419,7 @@ class _TileKeysHist1Kernel:
             mTileMeta,
             n_tiles,
             num_tile_blocks,
+            kv_len,
         ).launch(
             grid=[G, num_tile_blocks, 1],
             block=[256, 1, 1],
@@ -576,9 +580,9 @@ class _TokExpandAndHist1Kernel:
 
 
 class _VocabRouteWinnersKernel:
-    def __init__(self, first_step: bool, kv_len: int, has_stop: bool):
+    def __init__(self, first_step: bool, has_kv_remap: bool, has_stop: bool):
         self.first_step = bool(first_step)
-        self.kv_len = int(kv_len)
+        self.has_kv_remap = bool(has_kv_remap)
         self.has_stop = bool(has_stop)
 
     @cute.jit
@@ -610,6 +614,7 @@ class _VocabRouteWinnersKernel:
         mReqToToken: cute.Tensor,
         mKvRows: cute.Tensor,
         vocab_size: Int32,
+        kv_len: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
         g, _, _ = cute.arch.block_idx()
@@ -637,13 +642,15 @@ class _VocabRouteWinnersKernel:
                 mOutTok[out_idx] = w_tok
                 mOutPar[out_idx] = Int64(w_par)
                 mOutScr[out_idx] = self._decode_score(w_uk)
-                if const_expr(self.kv_len > 0):
+                if const_expr(self.has_kv_remap):
                     slot_row = mKvRows[row0 + pos]
                     g_row = row0 + w_par
-                    for kv_i in cutlass.range_constexpr(self.kv_len):
+                    kv_i = Int32(0)
+                    while kv_i < kv_len:
                         slot_val = mOldKv[g_row, kv_i]
                         mNewKv[out_idx, kv_i] = slot_val
-                        mReqToToken[slot_row, kv_base + Int32(kv_i)] = slot_val
+                        mReqToToken[slot_row, kv_base + kv_i] = slot_val
+                        kv_i = kv_i + Int32(1)
                 pos = pos + Int32(256)
         else:
             smem = cutlass.memory.SmemAllocator()
@@ -731,13 +738,15 @@ class _VocabRouteWinnersKernel:
                     mOutTok[out_idx] = w_tok
                     mOutPar[out_idx] = Int64(w_par)
                     mOutScr[out_idx] = w_scr
-                    if const_expr(self.kv_len > 0):
+                    if const_expr(self.has_kv_remap):
                         slot_row = mKvRows[row0 + ns_before]
                         g_row = row0 + w_par
-                        for kv_i in cutlass.range_constexpr(self.kv_len):
+                        kv_i = Int32(0)
+                        while kv_i < kv_len:
                             slot_val = mOldKv[g_row, kv_i]
                             mNewKv[out_idx, kv_i] = slot_val
-                            mReqToToken[slot_row, kv_base + Int32(kv_i)] = slot_val
+                            mReqToToken[slot_row, kv_base + kv_i] = slot_val
+                            kv_i = kv_i + Int32(1)
 
                 if is_fin:
                     f_idx = c2w_base + fin_slot
@@ -756,12 +765,14 @@ class _VocabRouteWinnersKernel:
                 mOutTok[out_idx] = Int64(0)
                 mOutPar[out_idx] = Int64(0)
                 mOutScr[out_idx] = Float32(0.0)
-                if const_expr(self.kv_len > 0):
+                if const_expr(self.has_kv_remap):
                     slot_row = mKvRows[row0 + z_s]
-                    for kv_i in cutlass.range_constexpr(self.kv_len):
+                    kv_i = Int32(0)
+                    while kv_i < kv_len:
                         slot_val = mOldKv[row0, kv_i]
                         mNewKv[out_idx, kv_i] = slot_val
-                        mReqToToken[slot_row, kv_base + Int32(kv_i)] = slot_val
+                        mReqToToken[slot_row, kv_base + kv_i] = slot_val
+                        kv_i = kv_i + Int32(1)
                 z_s = z_s + Int32(256)
 
             two_w = width * Int32(2)
@@ -796,6 +807,7 @@ class _VocabRouteWinnersKernel:
         mReqToToken,
         mKvRows,
         vocab_size: Int32,
+        kv_len: Int32,
         stream: cuda.CUstream,
     ):
         G = mDesc.shape[0]
@@ -816,6 +828,7 @@ class _VocabRouteWinnersKernel:
             mReqToToken,
             mKvRows,
             vocab_size,
+            kv_len,
         ).launch(grid=[G, 1, 1], block=[256, 1, 1], smem=128, stream=stream)
 
 
@@ -823,7 +836,7 @@ class _VocabRouteWinnersKernel:
 def _compile_vocab_bookends(
     logits_dtype: torch.dtype,
     first_step: bool,
-    kv_len: int,
+    has_kv_remap: bool,
     has_stop: bool,
 ):
     c_logits_ty = _TORCH_TO_CUTE_DTYPE[logits_dtype]
@@ -846,22 +859,20 @@ def _compile_vocab_bookends(
     f_meta = make_fake_tensor(
         Int32, (cute.sym_int(), RADIX_META_COLS), leading_dim=1, divisibility=1
     )
-    kv_cols = max(kv_len, 1)
 
     t1 = cute.compile(
-        _TileKeysHist1Kernel(first_step, kv_len),
+        _TileKeysHist1Kernel(first_step, has_kv_remap),
         sym2d(Float32),
         sym2d(Float32),
         f_desc,
         sym1d(Float32),
         sym1d(Int32),
-        make_fake_tensor(
-            Int32, (cute.sym_int(), kv_cols), leading_dim=1, divisibility=1
-        ),
+        sym2d(Int32),
         sym2d(Int32),
         sym1d(Int64),
         f_hist,
         f_meta,
+        Int32(0),
         Int32(0),
         Int32(0),
         s_stream,
@@ -887,7 +898,7 @@ def _compile_vocab_bookends(
         options="--enable-tvm-ffi",
     )
     k_route = cute.compile(
-        _VocabRouteWinnersKernel(first_step, kv_len, has_stop),
+        _VocabRouteWinnersKernel(first_step, has_kv_remap, has_stop),
         sym1d(Int64),
         f_desc,
         sym1d(Int64),
@@ -899,14 +910,11 @@ def _compile_vocab_bookends(
         sym1d(Int64),
         sym1d(Float32),
         sym1d(Int64),
-        make_fake_tensor(
-            Int32, (cute.sym_int(), kv_cols), leading_dim=1, divisibility=1
-        ),
-        make_fake_tensor(
-            Int32, (cute.sym_int(), kv_cols), leading_dim=1, divisibility=1
-        ),
+        sym2d(Int32),
+        sym2d(Int32),
         sym2d(Int32),
         sym1d(Int64),
+        Int32(0),
         Int32(0),
         s_stream,
         options="--enable-tvm-ffi",
@@ -1196,8 +1204,9 @@ def cutedsl_select_vocab_beams(
         else pool.tile_radix.dummy_i64_1d
     )
 
+    has_kv_remap = plan.eff_kv_len > 0
     t1, k1, k_route = _compile_vocab_bookends(
-        leader_logits.dtype, first_step, plan.eff_kv_len, plan.has_any_stop
+        leader_logits.dtype, first_step, has_kv_remap, plan.has_any_stop
     )
     cum_flat = cum_logprobs.contiguous().view(-1)
 
@@ -1214,6 +1223,7 @@ def cutedsl_select_vocab_beams(
         pool.tile_radix.meta[: plan.num_groups],
         int(n_tiles),
         int(plan.num_tile_blocks),
+        int(plan.eff_kv_len),
     )
     sel_tiles_ranked = launch_radix_topk_from_hist1(
         keys_u32=tile_keys,
@@ -1282,6 +1292,7 @@ def cutedsl_select_vocab_beams(
         req_tok_arg,
         kv_rows_arg,
         int(vocab_size),
+        int(plan.eff_kv_len),
     )
     return CuteVocabSelection(
         tokens=out_tokens,

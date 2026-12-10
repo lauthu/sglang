@@ -46,6 +46,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def can_fuse_beam_vocab_logits(
+    processor: LogitsProcessor, logits_metadata: LogitsMetadata
+) -> bool:
+    """Lightweight pre-dispatch check for fused non-trie Stage-1 LM-head projection."""
+    return (
+        logits_metadata.logits_in_lm_head_dtype
+        and envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+        and not logits_metadata.forward_mode.is_target_verify()
+        and processor.beam_trie_output_head is None
+        and not processor.do_tensor_parallel_all_gather
+        and not processor.do_tensor_parallel_all_gather_dp_attn
+        and not processor.use_fp32_lm_head
+        and not processor.use_fp32_lm_head_output
+        and processor.rl_on_policy_target is None
+    )
+
+
 def beam_vocab_logits(
     processor: LogitsProcessor,
     hidden_states: torch.Tensor,
@@ -57,14 +74,7 @@ def beam_vocab_logits(
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     if (
-        not logits_metadata.logits_in_lm_head_dtype
-        or not envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
-        or logits_metadata.forward_mode.is_target_verify()
-        or processor.do_tensor_parallel_all_gather
-        or processor.do_tensor_parallel_all_gather_dp_attn
-        or processor.use_fp32_lm_head
-        or processor.use_fp32_lm_head_output
-        or processor.rl_on_policy_target is not None
+        not can_fuse_beam_vocab_logits(processor, logits_metadata)
         or not isinstance(lm_head, VocabParallelEmbedding)
         or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
     ):

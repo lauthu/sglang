@@ -25,9 +25,12 @@ from sglang.kernels.ops.gemm.vocab_head_projection import (
     fused_vocab_head_project,
     fused_vocab_head_projection_supported,
 )
-from sglang.kernels.ops.sampling.cutedsl_radix_topk import cutedsl_radix_topk
-from sglang.kernels.ops.sampling.mega_beam_select import cutedsl_select_trie_beams
+from sglang.kernels.ops.sampling.mega_beam_select import (
+    _compile_trie_bookends,
+    cutedsl_select_trie_beams,
+)
 from sglang.kernels.ops.sampling.mega_vocab_select import (
+    _compile_vocab_bookends,
     compute_vocab_row_stats,
     cutedsl_select_vocab_beams,
 )
@@ -591,67 +594,35 @@ class TestMegaBeamSelect(CustomTestCase):
         ref_lse = -torch.log(torch.tensor(float(vocab), device="cuda"))
         self.assertTrue(torch.allclose(got_tie.cum_logprobs, ref_lse, atol=5e-6))
 
-    def test_cutedsl_radix_topk_rectangular_ragged_and_graph_replay(self):
-        torch.manual_seed(6)
-        # 1. Rectangular [4, 70000], k=512 across positive/negative/zero/inf scores
-        scores_2d = torch.randn((4, 70000), dtype=torch.float32, device="cuda") * 10.0
-        scores_2d[1, :1000] = -float("inf")
-        vals, idx = cutedsl_radix_topk(scores_2d, 512, sorted=True)
-        ref_v, ref_i = torch.topk(scores_2d, 512, dim=-1, sorted=True)
-        self.assertTrue(torch.equal(vals, ref_v))
-        self.assertTrue(torch.equal(idx, ref_i))
+    def test_vocab_compile_cache_stays_constant_across_128_kv_steps(self):
+        """Advancing `kv_len` across 128 decode steps must reuse a single compiled bookend
+        pair rather than triggering O(max_new_tokens) CuTe-DSL JIT recompilations."""
+        vocab, width, max_steps = 4096, 16, 128
+        logits = torch.randn((width, vocab), dtype=torch.bfloat16, device="cuda")
+        cum = -torch.rand(width, dtype=torch.float32, device="cuda")
+        table = torch.arange(
+            width * (max_steps + 16), dtype=torch.int32, device="cuda"
+        ).view(width, max_steps + 16)
+        kv_rows = torch.arange(width, dtype=torch.int64, device="cuda")
 
-        # 2. Ragged multi-group with mixed lengths and mixed k_g + CUDA Graph replay
-        seg_lens = [500, 100000, 4096]
-        ks = [16, 1200, 256]
-        offs = [0]
-        segs = []
-        for ln in seg_lens:
-            offs.append(offs[-1] + ln)
-            segs.append(torch.randn(ln, dtype=torch.float32, device="cuda"))
-        flat = torch.cat(segs)
-
-        def run_ragged():
-            return cutedsl_radix_topk(flat, ks, group_offsets=offs, sorted=True)
-
-        run_ragged()
-        torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            r_vals, r_idx = run_ragged()
-        for _ in range(3):
-            g.replay()
-        torch.cuda.synchronize()
-
-        cur = 0
-        for seg, k_g in zip(segs, ks, strict=True):
-            rv, ri = torch.topk(seg, k_g, sorted=True)
-            self.assertTrue(torch.equal(r_vals[cur : cur + k_g], rv))
-            self.assertTrue(torch.equal(r_idx[cur : cur + k_g], ri))
-            cur += k_g
-
-        # 3. Empty segments, k > segment length, k == 0, and invalid input validation
-        vals_edge, idx_edge = cutedsl_radix_topk(
-            torch.tensor([1.0, 5.0, 3.0], dtype=torch.float32, device="cuda"),
-            [0, 10, 2],
-            group_offsets=[0, 0, 2, 3],
-            sorted=True,
-        )
-        self.assertEqual(vals_edge.tolist(), [5.0, 1.0, 3.0])
-        self.assertEqual(idx_edge.tolist(), [1, 0, 0])
-        vals_zero, idx_zero = cutedsl_radix_topk(scores_2d[:2, :16], 0)
-        self.assertEqual(tuple(vals_zero.shape), (2, 0))
-        self.assertEqual(tuple(idx_zero.shape), (2, 0))
-
-        for bad_call in (
-            lambda: cutedsl_radix_topk(flat, [1, 1], group_offsets=[0, 10]),
-            lambda: cutedsl_radix_topk(flat, [-1, 1, 1], group_offsets=offs),
-            lambda: cutedsl_radix_topk(flat, [1, 1], group_offsets=[0, 20, 10]),
-            lambda: cutedsl_radix_topk(flat, [1], group_offsets=[0, flat.numel() + 1]),
-            lambda: cutedsl_radix_topk(scores_2d, -1),
-        ):
-            with self.assertRaises(ValueError):
-                bad_call()
+        _compile_vocab_bookends.cache_clear()
+        for kv_len in (1, 2, 3, 4, 32, 64, 127):
+            cutedsl_select_vocab_beams(
+                leader_logits=logits[:1],
+                leader_rows=[0],
+                tail_logits=logits[1:],
+                tail_starts=[0],
+                beam_widths=[width],
+                cum_logprobs=cum,
+                first_step=False,
+                final=False,
+                req_to_token=table,
+                kv_rows=kv_rows,
+                kv_starts=[8],
+                kv_len=kv_len,
+            )
+        self.assertEqual(_compile_vocab_bookends.cache_info().currsize, 1)
+        _ = _compile_trie_bookends.cache_info()
 
     def test_unaligned_dense_codebook_c129_cross_tile_winner(self):
         """Dense codebook_size not divisible by 16 (`C=129, W=32, depth=1`) must not drop
