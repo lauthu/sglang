@@ -859,7 +859,24 @@ class LogitsProcessor(nn.Module):
             # Compute logits for both input and sampled tokens.
             beam_normalizer = None
             if self.beam_trie_output_head is None:
-                logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+                fused_vocab = None
+                if (
+                    logits_metadata.logits_in_lm_head_dtype
+                    and envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+                ):
+                    from sglang.srt.beam_search.mega_selection import (
+                        beam_vocab_logits,
+                        can_fuse_beam_vocab_logits,
+                    )
+
+                    if can_fuse_beam_vocab_logits(self, logits_metadata):
+                        fused_vocab = beam_vocab_logits(
+                            self, pruned_states, lm_head, logits_metadata
+                        )
+                if fused_vocab is not None:
+                    logits, beam_normalizer = fused_vocab
+                else:
+                    logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 

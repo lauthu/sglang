@@ -48,6 +48,14 @@ class BeamForwardInputs:
     logits_in_lm_head_dtype: bool = False
 
 
+def uses_mega_vocab_selection(model_config: ModelConfig) -> bool:
+    """Whether unconstrained beam search uses CuTe-DSL Two-Stage MegaBeamSelection."""
+    return (
+        envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+        and get_beam_trie_config(model_config) is None
+    )
+
+
 def asks_logits_in_lm_head_dtype(
     model_config: ModelConfig, *, runs_shared_context_attention: bool
 ) -> bool:
@@ -56,7 +64,10 @@ def asks_logits_in_lm_head_dtype(
     logits, and the selection of a model without a trie reads them in any dtype."""
     return (
         runs_shared_context_attention
-        and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        and (
+            envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+            or uses_mega_vocab_selection(model_config)
+        )
         and get_beam_trie_config(model_config) is None
     )
 

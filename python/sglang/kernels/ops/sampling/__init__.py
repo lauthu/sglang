@@ -296,3 +296,19 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="sampling.cutedsl_select_trie_beams",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.sampling.mega_beam_select:cutedsl_select_trie_beams",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="sampling.cutedsl_select_vocab_beams",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.sampling.mega_vocab_select:cutedsl_select_vocab_beams",
+        capabilities=CUDA_ONLY,
+    )
+)

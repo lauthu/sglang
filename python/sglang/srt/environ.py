@@ -809,6 +809,8 @@ class Envs:
     SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
     # Replay the trie beam selection step as a CUDA graph.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
+    # Run Two-Stage MegaBeamSelection (CuTe-DSL fused LM-head projection + CuTe-DSL trie or vocab selection).
+    SGLANG_ENABLE_BEAM_MEGA_SELECTION = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
     # Beam width of the shared-context beam graphs; a variable-width kernel needs none.

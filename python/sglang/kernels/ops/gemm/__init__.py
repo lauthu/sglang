@@ -879,3 +879,19 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="gemm.fused_trie_head_project",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.trie_head_projection:fused_trie_head_project",
+        capabilities=_SM90 | _SM10X | _SM120,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.fused_vocab_head_project",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.vocab_head_projection:fused_vocab_head_project",
+        capabilities=_SM90 | _SM10X | _SM120,
+    )
+)
