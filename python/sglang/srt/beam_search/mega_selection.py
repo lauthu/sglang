@@ -57,10 +57,13 @@ def beam_vocab_logits(
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     if (
-        not logits_metadata.beam_logits_in_lm_head_dtype
+        not logits_metadata.logits_in_lm_head_dtype
         or not envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+        or logits_metadata.forward_mode.is_target_verify()
         or processor.do_tensor_parallel_all_gather
+        or processor.do_tensor_parallel_all_gather_dp_attn
         or processor.use_fp32_lm_head
+        or processor.use_fp32_lm_head_output
         or processor.rl_on_policy_target is not None
         or not isinstance(lm_head, VocabParallelEmbedding)
         or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)

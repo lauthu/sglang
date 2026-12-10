@@ -42,12 +42,10 @@ Architecture (non-blocking, deadlock-free across SM90, SM100, and SM120):
 - All global histograms, counters, and optional `mFlatTileMax` tile summaries self-reset
   inside the consuming/last-arriving CTA, requiring zero `cudaMemset` under CUDA Graph
   capture and multi-replay.
-- Returns descending-sorted packed `int64` keys `(ukey, payload)` per group. Within the
-  fast path (`<= 256` items in the 22-bit threshold bin, covering >99.99% of real LLM
-  steps), ties break deterministically by lowest `payload`; in the pathological `> 256`
-  22-bit bucket overflow slow path (e.g. synthetic all-zero inputs), a single 10-bit
-  pass locates the exact 32-bit threshold `thresh` and fills remaining ties via bounded
-  shared-memory atomic allocation without multi-pass index histograms.
+- Returns descending-sorted packed `int64` keys `(ukey, payload)` per group. Both the
+  `<= 256` 22-bit threshold bucket fast path and the `> 256` 10-bit bucket overflow slow
+  path break ties deterministically by lowest `payload` (lowest candidate index / `(row,
+  token)` pair) without multi-pass global index histograms.
 """
 
 from __future__ import annotations
@@ -1057,57 +1055,79 @@ class _RadixFinalizeKernel:
                     ties_need = need - above32
                     if tid == 0:
                         sHist[_SHIST_SPILL_GT_CNT] = Int32(0)
-                        sHist[_SHIST_SPILL_EQ_CNT] = Int32(0)
                     cute.arch.sync_threads()
 
-                    idx_c = tid
-                    while idx_c < total:
-                        uk = Uint32(mKeys[cand_base + Int64(idx_c)])
-                        v_ok = (
-                            (uk != Uint32(0))
-                            if const_expr(self.skip_zero_key)
-                            else Boolean(True)
-                        )
-                        if v_ok & (shr_u32(uk, Int32(10)) == pref22):
-                            if gt_u32(uk, thresh):
-                                pos = smem_atomic_add_i32(
-                                    sHist.iterator,
-                                    Int32(_SHIST_SPILL_GT_CNT),
-                                    Int32(1),
+                    # Lockstep 256-wide chunks with ordered prefix scan on `uk == thresh`
+                    # guarantee deterministic tie selection across threads and TP ranks.
+                    eq_so_far = Int32(0)
+                    base_c = Int32(0)
+                    while base_c < total:
+                        idx_c = base_c + tid
+                        in_c = idx_c < total
+                        uk = Uint32(0)
+                        v_ok = Boolean(False)
+                        if in_c:
+                            uk = Uint32(mKeys[cand_base + Int64(idx_c)])
+                            v_ok = (
+                                (uk != Uint32(0))
+                                if const_expr(self.skip_zero_key)
+                                else Boolean(True)
+                            )
+                        in_p22 = v_ok & (shr_u32(uk, Int32(10)) == pref22)
+                        is_gt = in_p22 & gt_u32(uk, thresh)
+                        is_eq = in_p22 & (uk == thresh)
+
+                        if is_gt:
+                            pos = smem_atomic_add_i32(
+                                sHist.iterator,
+                                Int32(_SHIST_SPILL_GT_CNT),
+                                Int32(1),
+                            )
+                            if pos < above32:
+                                pay = (
+                                    mPayload[cand_base + Int64(idx_c)]
+                                    if const_expr(self.has_payload)
+                                    else idx_c
                                 )
-                                if pos < above32:
-                                    pay = (
-                                        mPayload[cand_base + Int64(idx_c)]
-                                        if const_expr(self.has_payload)
-                                        else idx_c
+                                if const_expr(self.sorted_output):
+                                    mSpill[out0 + pos] = pack_cand_i64(uk, pay)
+                                else:
+                                    mRankedOut[out0 + n_sure + pos] = pack_cand_i64(
+                                        uk, pay
                                     )
-                                    if const_expr(self.sorted_output):
-                                        mSpill[out0 + pos] = pack_cand_i64(uk, pay)
-                                    else:
-                                        mRankedOut[out0 + n_sure + pos] = pack_cand_i64(
-                                            uk, pay
-                                        )
-                            elif uk == thresh:
-                                t_pos = smem_atomic_add_i32(
-                                    sHist.iterator,
-                                    Int32(_SHIST_SPILL_EQ_CNT),
-                                    Int32(1),
+
+                        if eq_so_far < ties_need:
+                            eq_i = Int32(cutlass.select_(is_eq, Int32(1), Int32(0)))
+                            eq_w_inc = shfl_up_add_scan_i32(eq_i)
+                            if lane == 31:
+                                sHist[_SHIST_WARP_SUM + warp_id] = eq_w_inc
+                            cute.arch.sync_threads()
+
+                            eq_before_w = Int32(0)
+                            chunk_eq_tot = Int32(0)
+                            for w in cutlass.range_constexpr(8):
+                                wv = sHist[_SHIST_WARP_SUM + w]
+                                if warp_id > Int32(w):
+                                    eq_before_w = eq_before_w + wv
+                                chunk_eq_tot = chunk_eq_tot + wv
+                            t_pos = eq_so_far + eq_before_w + (eq_w_inc - eq_i)
+                            if is_eq & (t_pos < ties_need):
+                                pay = (
+                                    mPayload[cand_base + Int64(idx_c)]
+                                    if const_expr(self.has_payload)
+                                    else idx_c
                                 )
-                                if t_pos < ties_need:
-                                    pay = (
-                                        mPayload[cand_base + Int64(idx_c)]
-                                        if const_expr(self.has_payload)
-                                        else idx_c
+                                if const_expr(self.sorted_output):
+                                    mSpill[out0 + above32 + t_pos] = pack_cand_i64(
+                                        uk, pay
                                     )
-                                    if const_expr(self.sorted_output):
-                                        mSpill[out0 + above32 + t_pos] = pack_cand_i64(
-                                            uk, pay
-                                        )
-                                    else:
-                                        mRankedOut[out0 + n_sure + above32 + t_pos] = (
-                                            pack_cand_i64(uk, pay)
-                                        )
-                        idx_c = idx_c + Int32(256)
+                                else:
+                                    mRankedOut[out0 + n_sure + above32 + t_pos] = (
+                                        pack_cand_i64(uk, pay)
+                                    )
+                            eq_so_far = eq_so_far + chunk_eq_tot
+                            cute.arch.sync_threads()
+                        base_c = base_c + Int32(256)
                     cute.arch.sync_threads()
 
                     if const_expr(self.sorted_output):
@@ -1230,44 +1250,21 @@ def _compile_radix_tail(
     return k2, k3, k4
 
 
-class DescStagingRing:
-    """8-slot pinned-host + device staging ring for small `int64` descriptor tables."""
+def upload_desc_async(rows: list[list[int]], device: torch.device) -> torch.Tensor:
+    # Fresh pinned host tensor per launch: PyTorch's caching host allocator tracks
+    # the enqueued stream event and never reuses the buffer before H2D completes.
+    return torch.tensor(rows, dtype=torch.int64, pin_memory=True).to(
+        device, non_blocking=True
+    )
 
-    def __init__(self, device: torch.device, cols: int, init_rows: int = 64):
-        self.device = device
-        self.cols = int(cols)
-        self._ring = 0
-        self._alloc(init_rows)
 
-    def _alloc(self, cap: int) -> None:
-        self._cpu = [
-            torch.empty((cap, self.cols), dtype=torch.int64, pin_memory=True)
-            for _ in range(8)
-        ]
-        self._gpu = [
-            torch.empty((cap, self.cols), dtype=torch.int64, device=self.device)
-            for _ in range(8)
-        ]
-
-    def upload(self, rows: list[list[int]]) -> torch.Tensor:
-        n = len(rows)
-        if n > self._cpu[0].shape[0]:
-            self._alloc(max(n, self._cpu[0].shape[0] * 2))
-        if torch.cuda.is_current_stream_capturing():
-            return torch.tensor(rows, dtype=torch.int64, pin_memory=True).to(
-                self.device, non_blocking=True
-            )
-        idx = self._ring
-        self._ring = (idx + 1) & 7
-        c_slot = self._cpu[idx][:n]
-        g_slot = self._gpu[idx][:n]
-        c_slot.copy_(torch.tensor(rows, dtype=torch.int64))
-        g_slot.copy_(c_slot, non_blocking=True)
-        return g_slot
+def stream_pool_key(device: torch.device) -> tuple[int, int]:
+    idx = device.index or 0
+    return idx, int(torch.cuda.current_stream(device).cuda_stream)
 
 
 class RadixWorkspaceState:
-    """Self-resetting histogram & metadata state for one logical radix selector stage."""
+    # Self-resetting histogram & metadata state for one logical radix selector stage.
 
     def __init__(self, device: torch.device, init_groups: int = 64):
         self.device = device
@@ -1283,7 +1280,6 @@ class RadixWorkspaceState:
         self.flat_tmax = torch.zeros((65536,), dtype=torch.int32, device=device)
         self.dummy_i32_1d = torch.zeros((1,), dtype=torch.int32, device=device)
         self.dummy_i64_1d = torch.zeros((1,), dtype=torch.int64, device=device)
-        self._desc_ring = DescStagingRing(device, RADIX_DESC_COLS, init_groups)
 
     def ensure(self, num_groups: int, total_flat_tiles: int = 1) -> None:
         if num_groups > self.meta.shape[0]:
@@ -1303,7 +1299,7 @@ class RadixWorkspaceState:
 
     def upload_radix_desc(self, rows: list[list[int]]) -> torch.Tensor:
         self.ensure(len(rows))
-        return self._desc_ring.upload(rows)
+        return upload_desc_async(rows, self.device)
 
 
 def launch_radix_topk_from_hist1(
@@ -1520,15 +1516,15 @@ def _compile_standalone_helpers(score_dtype: torch.dtype):
     return k_h1, k_unp
 
 
-_STANDALONE_STATES: dict[int, RadixWorkspaceState] = {}
+_STANDALONE_STATES: dict[tuple[int, int], RadixWorkspaceState] = {}
 
 
 def _get_standalone_state(device: torch.device) -> RadixWorkspaceState:
-    idx = device.index or 0
-    st = _STANDALONE_STATES.get(idx)
+    key = stream_pool_key(device)
+    st = _STANDALONE_STATES.get(key)
     if st is None:
         st = RadixWorkspaceState(device)
-        _STANDALONE_STATES[idx] = st
+        _STANDALONE_STATES[key] = st
     return st
 
 
@@ -1538,30 +1534,63 @@ def cutedsl_radix_topk(
     *,
     group_offsets: Optional[Sequence[int]] = None,
     sorted: bool = True,
+    workspace: Optional[RadixWorkspaceState] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CuTe-DSL multi-group 2048-bin radix top-k over rectangular `[B, N]` or ragged `1-D` `scores`.
 
     Supports `float32`, `bfloat16`, and `float16` on SM90/SM100/SM120+, arbitrary segment
-    lengths `N_g`, per-group `k_g`, and zero-memset CUDA Graph capture/replay.
-    Returns `(values_fp32, indices_int64)` shaped `[B, k]` for rectangular inputs with uniform
-    `k`, or concatenated `1-D` `[sum(k_g)]` when `group_offsets` or per-group `k` is given.
+    lengths `N_g >= 0`, per-group `k_g >= 0` (clamped to `min(k_g, N_g)`), and zero-memset
+    CUDA Graph capture/replay.
+    Returns `(values_fp32, indices_int64)` shaped `[B, min(k, N)]` for rectangular inputs
+    with uniform `k`, or concatenated `1-D` `[sum(min(k_g, N_g))]` when `group_offsets` or
+    per-group `k` is given.
     """
+    if not scores.is_cuda or scores.dtype not in _TORCH_TO_CUTE_SCORE:
+        raise ValueError(
+            f"scores must be a CUDA float32/bfloat16/float16 tensor, got {scores.device} {scores.dtype}"
+        )
     device = scores.device
     is_rect = scores.ndim == 2 and group_offsets is None and isinstance(k, int)
-    if scores.ndim == 2:
+    if scores.ndim == 2 and group_offsets is None:
         bsz, cols = scores.shape
+        if bsz <= 0:
+            raise ValueError(
+                f"2-D scores must have B > 0, got shape {tuple(scores.shape)}"
+            )
         flat_scores = scores.contiguous().view(-1)
         g_offs = [g * cols for g in range(bsz + 1)]
     elif scores.ndim == 1 and group_offsets is not None:
         flat_scores = scores.contiguous()
         g_offs = [int(x) for x in group_offsets]
+        if len(g_offs) < 2:
+            raise ValueError(
+                f"group_offsets must contain at least 2 elements, got {len(g_offs)}"
+            )
+        if g_offs[0] < 0 or g_offs[-1] > flat_scores.numel():
+            raise ValueError(
+                f"group_offsets [{g_offs[0]}..{g_offs[-1]}] out of bounds for numel={flat_scores.numel()}"
+            )
+        for i in range(len(g_offs) - 1):
+            if g_offs[i] > g_offs[i + 1]:
+                raise ValueError(
+                    f"group_offsets must be non-decreasing, got {g_offs[i]} > {g_offs[i + 1]} at index {i}"
+                )
         bsz = len(g_offs) - 1
     else:
         raise ValueError("scores must be 2-D [B, N] or 1-D with group_offsets")
 
-    assert bsz > 0
-    ks = [int(k)] * bsz if isinstance(k, int) else [int(x) for x in k]
-    assert len(ks) == bsz
+    if isinstance(k, int):
+        if k < 0:
+            raise ValueError(f"k must be non-negative, got {k}")
+        ks = [int(k)] * bsz
+    else:
+        ks = [int(x) for x in k]
+        if len(ks) != bsz:
+            raise ValueError(
+                f"per-group k length ({len(ks)}) must equal num_groups ({bsz})"
+            )
+        if any(x < 0 for x in ks):
+            raise ValueError(f"all per-group k values must be non-negative, got {ks}")
 
     out_offs = [0]
     desc_rows = []
@@ -1577,7 +1606,14 @@ def cutedsl_radix_topk(
         max_k_g = max(max_k_g, tg_i)
 
     total_out = out_offs[-1]
-    state = _get_standalone_state(device)
+    if total_out == 0:
+        out_vals = torch.empty(0, dtype=torch.float32, device=device)
+        out_idx = torch.empty(0, dtype=torch.int64, device=device)
+        if is_rect:
+            return out_vals.view(bsz, 0), out_idx.view(bsz, 0)
+        return out_vals, out_idx
+
+    state = workspace if workspace is not None else _get_standalone_state(device)
     rdesc = state.upload_radix_desc(desc_rows)
     keys_buf = torch.empty(
         max(flat_scores.numel(), 1), dtype=torch.int32, device=device
@@ -1606,8 +1642,7 @@ def cutedsl_radix_topk(
 
     out_vals = torch.empty(total_out, dtype=torch.float32, device=device)
     out_idx = torch.empty(total_out, dtype=torch.int64, device=device)
-    if total_out > 0:
-        k_unp(ranked, out_vals, out_idx, int(total_out))
+    k_unp(ranked, out_vals, out_idx, int(total_out))
     if is_rect:
         cols_eff = min(int(k), scores.shape[1])
         return out_vals.view(bsz, cols_eff), out_idx.view(bsz, cols_eff)

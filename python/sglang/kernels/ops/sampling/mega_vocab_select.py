@@ -44,7 +44,6 @@ from sglang.kernels.ops.sampling.cutedsl_radix_topk import (
     RADIX_FLAT_TILE_SIZE,
     RADIX_HIST_BINS,
     RADIX_META_COLS,
-    DescStagingRing,
     RadixWorkspaceState,
     finish_hist1_and_pick_bin1,
     fp32_to_sortable_u32,
@@ -53,8 +52,10 @@ from sglang.kernels.ops.sampling.cutedsl_radix_topk import (
     shr_u32,
     smem_red_inc_u32,
     sortable_u32_to_fp32,
+    stream_pool_key,
     unpack_cand_flat,
     unpack_cand_ukey,
+    upload_desc_async,
 )
 
 _TORCH_TO_CUTE_DTYPE = {
@@ -913,31 +914,30 @@ def _compile_vocab_bookends(
     return t1, k1, k_route
 
 
-class _VocabWorkspacePool:
+class VocabWorkspacePool:
     def __init__(self, device: torch.device):
         self.device = device
         self.tile_radix = RadixWorkspaceState(device)
         self.tok_radix = RadixWorkspaceState(device)
         self.dummy_i32_2d = torch.zeros((1, 1), dtype=torch.int32, device=device)
         self.dummy_f32_1d = torch.zeros((1,), dtype=torch.float32, device=device)
-        self._desc_ring = DescStagingRing(device, _VOCAB_DESC_COLS)
 
     def upload_desc(self, desc_rows: list[list[int]]) -> torch.Tensor:
         n = len(desc_rows)
         self.tile_radix.ensure(n)
         self.tok_radix.ensure(n)
-        return self._desc_ring.upload(desc_rows)
+        return upload_desc_async(desc_rows, self.device)
 
 
-_VOCAB_POOLS: dict[int, _VocabWorkspacePool] = {}
+_VOCAB_POOLS: dict[tuple[int, int], VocabWorkspacePool] = {}
 
 
-def _get_vocab_pool(device: torch.device) -> _VocabWorkspacePool:
-    idx = device.index or 0
-    pool = _VOCAB_POOLS.get(idx)
+def _get_vocab_pool(device: torch.device) -> VocabWorkspacePool:
+    key = stream_pool_key(device)
+    pool = _VOCAB_POOLS.get(key)
     if pool is None:
-        pool = _VocabWorkspacePool(device)
-        _VOCAB_POOLS[idx] = pool
+        pool = VocabWorkspacePool(device)
+        _VOCAB_POOLS[key] = pool
     return pool
 
 
@@ -968,7 +968,7 @@ def _normalize_logits_and_stats(
 
 def _build_vocab_plan(
     *,
-    pool: _VocabWorkspacePool,
+    pool: VocabWorkspacePool,
     device: torch.device,
     vocab_size: int,
     n_tiles: int,
@@ -995,7 +995,21 @@ def _build_vocab_plan(
             stop_starts.append(s_cur)
             stop_lens.append(slen)
             if slen > 0:
-                stop_pieces.append(st.to(device=device, dtype=torch.int64).view(-1))
+                if st.device == device and st.dtype == torch.int64:
+                    stop_pieces.append(st.view(-1))
+                elif st.is_cpu:
+                    stop_pieces.append(
+                        st.to(dtype=torch.int64)
+                        .pin_memory()
+                        .to(device=device, non_blocking=True)
+                        .view(-1)
+                    )
+                else:
+                    stop_pieces.append(
+                        st.to(device=device, dtype=torch.int64, non_blocking=True).view(
+                            -1
+                        )
+                    )
                 s_cur += slen
     else:
         stop_starts = [0] * num_groups
@@ -1130,6 +1144,7 @@ def cutedsl_select_vocab_beams(
     kv_rows: Optional[torch.Tensor] = None,
     kv_starts: Optional[Sequence[int]] = None,
     kv_len: int = 0,
+    workspace: Optional[VocabWorkspacePool] = None,
 ) -> CuteVocabSelection:
     """CuTe-DSL multi-group unconstrained vocabulary beam selection with data-tile pruning."""
     device = leader_logits.device
@@ -1139,7 +1154,7 @@ def cutedsl_select_vocab_beams(
         leader_logits, leader_normalizer, tail_logits, tail_normalizer, 2 + n_tiles
     )
 
-    pool = _get_vocab_pool(device)
+    pool = workspace if workspace is not None else _get_vocab_pool(device)
     plan = _build_vocab_plan(
         pool=pool,
         device=device,
@@ -1208,7 +1223,7 @@ def cutedsl_select_vocab_beams(
         total_out_k=plan.total_sel_tiles,
         max_len_g=plan.max_tile_len,
         max_k_g=plan.max_target_tiles,
-        sorted_output=False,
+        sorted_output=True,
     )
 
     k1(

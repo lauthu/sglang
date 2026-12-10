@@ -40,7 +40,6 @@ from sglang.kernels.ops.sampling.cutedsl_radix_topk import (
     RADIX_FLAT_TILE_SIZE,
     RADIX_HIST_BINS,
     RADIX_META_COLS,
-    DescStagingRing,
     RadixWorkspaceState,
     atomic_max_relaxed_gpu_u32,
     finish_hist1_and_pick_bin1,
@@ -54,8 +53,10 @@ from sglang.kernels.ops.sampling.cutedsl_radix_topk import (
     shr_u32,
     smem_red_inc_u32,
     sortable_u32_to_fp32,
+    stream_pool_key,
     unpack_cand_flat,
     unpack_cand_ukey,
+    upload_desc_async,
 )
 
 _TORCH_TO_CUTE_DTYPE = {
@@ -97,6 +98,7 @@ class CuteTrieSelection(msgspec.Struct):
 class _TriePlan(msgspec.Struct, frozen=True):
     num_groups: int
     is_sparse: bool
+    use_tile_max: bool
     row_stride: int
     eff_kv_len: int
     num_row_tiles: int
@@ -117,11 +119,19 @@ class _TriePlan(msgspec.Struct, frozen=True):
 
 
 class _TrieKeysAndHist1Kernel:
-    def __init__(self, depth: int, kv_len: int, is_sparse: bool, row_stride: int):
+    def __init__(
+        self,
+        depth: int,
+        kv_len: int,
+        is_sparse: bool,
+        row_stride: int,
+        use_tile_max: bool,
+    ):
         self.depth = int(depth)
         self.kv_len = int(kv_len)
         self.is_sparse = bool(is_sparse)
         self.row_stride = int(row_stride)
+        self.use_tile_max = bool(use_tile_max)
 
     @cute.kernel
     def kernel(
@@ -290,16 +300,18 @@ class _TrieKeysAndHist1Kernel:
                             Int32(shr_u32(uk, Int32(21))),
                             Boolean(True),
                         )
-                hw_max = shfl_bfly_max_16_u32(uk_step)
-                if in_row & (t_in_r == 0) & (hw_max != Uint32(0)):
-                    atomic_max_relaxed_gpu_u32(
-                        mFlatTileMax.iterator,
-                        fmax_base
-                        + (
-                            (Int64(r_my) * Int64(S_STRIDE) + Int64(base_s)) >> Int64(12)
-                        ),
-                        hw_max,
-                    )
+                if const_expr(self.use_tile_max):
+                    hw_max = shfl_bfly_max_16_u32(uk_step)
+                    if in_row & (t_in_r == 0) & (hw_max != Uint32(0)):
+                        atomic_max_relaxed_gpu_u32(
+                            mFlatTileMax.iterator,
+                            fmax_base
+                            + (
+                                (Int64(r_my) * Int64(S_STRIDE) + Int64(base_s))
+                                >> Int64(12)
+                            ),
+                            hw_max,
+                        )
                 base_s = base_s + Int32(16)
         else:
             flat_pref = Int64(0)
@@ -365,17 +377,18 @@ class _TrieKeysAndHist1Kernel:
                             Int32(shr_u32(uk, Int32(21))),
                             Boolean(True),
                         )
-                hw_max = shfl_bfly_max_16_u32(uk_step)
-                if in_row & (t_in_r == 0) & (hw_max != Uint32(0)):
-                    atomic_max_relaxed_gpu_u32(
-                        mFlatTileMax.iterator,
-                        fmax_base
-                        + (
-                            (Int64(r_my) * Int64(codebook_size) + Int64(c_base))
-                            >> Int64(12)
-                        ),
-                        hw_max,
-                    )
+                if const_expr(self.use_tile_max):
+                    hw_max = shfl_bfly_max_16_u32(uk_step)
+                    if in_row & (t_in_r == 0) & (hw_max != Uint32(0)):
+                        atomic_max_relaxed_gpu_u32(
+                            mFlatTileMax.iterator,
+                            fmax_base
+                            + (
+                                (Int64(r_my) * Int64(codebook_size) + Int64(c_base))
+                                >> Int64(12)
+                            ),
+                            hw_max,
+                        )
                 c_base = c_base + Int32(16)
 
         eff_stride = (
@@ -592,6 +605,7 @@ def _compile_trie_bookends(
     kv_len: int,
     is_sparse: bool,
     row_stride: int,
+    use_tile_max: bool,
 ):
     c_logits_ty = _TORCH_TO_CUTE_DTYPE[logits_dtype]
     c_ckey_ty = _TORCH_TO_CUTE_DTYPE[csr_key_dtype]
@@ -621,7 +635,7 @@ def _compile_trie_bookends(
     kv_cols = max(kv_len, 1)
 
     k1 = cute.compile(
-        _TrieKeysAndHist1Kernel(depth, kv_len, is_sparse, row_stride),
+        _TrieKeysAndHist1Kernel(depth, kv_len, is_sparse, row_stride, use_tile_max),
         sym2d(c_logits_ty),
         sym2d(c_logits_ty),
         make_fake_tensor(Float32, (cute.sym_int(), 2), leading_dim=1, divisibility=1),
@@ -684,31 +698,30 @@ def _compile_trie_bookends(
     return k1, k_dec
 
 
-class _TrieWorkspacePool:
+class TrieWorkspacePool:
     def __init__(self, device: torch.device):
         self.device = device
         self.radix = RadixWorkspaceState(device)
         self.dummy_u8 = torch.zeros((1, 1), dtype=torch.uint8, device=device)
         self.dummy_i32_2d = torch.zeros((1, 1), dtype=torch.int32, device=device)
         self.dummy_i64_2d = torch.zeros((1, 1), dtype=torch.int64, device=device)
-        self._desc_ring = DescStagingRing(device, _TRIE_DESC_COLS)
 
     def upload_desc(
         self, desc_rows: list[list[int]], total_flat_tiles: int
     ) -> torch.Tensor:
         self.radix.ensure(len(desc_rows), total_flat_tiles)
-        return self._desc_ring.upload(desc_rows)
+        return upload_desc_async(desc_rows, self.device)
 
 
-_POOLS: dict[int, _TrieWorkspacePool] = {}
+_POOLS: dict[tuple[int, int], TrieWorkspacePool] = {}
 
 
-def _get_pool(device: torch.device) -> _TrieWorkspacePool:
-    idx = device.index or 0
-    pool = _POOLS.get(idx)
+def _get_pool(device: torch.device) -> TrieWorkspacePool:
+    key = stream_pool_key(device)
+    pool = _POOLS.get(key)
     if pool is None:
-        pool = _TrieWorkspacePool(device)
-        _POOLS[idx] = pool
+        pool = TrieWorkspacePool(device)
+        _POOLS[key] = pool
     return pool
 
 
@@ -718,7 +731,7 @@ def _next_pow2(x: int) -> int:
 
 def _build_trie_plan(
     *,
-    pool: _TrieWorkspacePool,
+    pool: TrieWorkspacePool,
     leader_rows: Sequence[int],
     tail_starts: Optional[Sequence[int]],
     beam_widths: Sequence[int],
@@ -745,6 +758,10 @@ def _build_trie_plan(
         csr_keys = pool.radix.dummy_i32_1d
         csr_offsets = pool.radix.dummy_i32_1d
         csr_values = pool.radix.dummy_i32_1d
+
+    # Half-warp 16-lane `mFlatTileMax` reduction stays within one 4096-candidate tile
+    # iff `row_stride` is a multiple of 16; unaligned strides scan without tile skip.
+    use_tile_max = (row_stride & 15) == 0
 
     rows_per_group = [1 if depth == 0 else int(w) for w in beam_widths]
     row_offsets = [0]
@@ -790,6 +807,7 @@ def _build_trie_plan(
     return _TriePlan(
         num_groups=num_groups,
         is_sparse=is_sparse,
+        use_tile_max=use_tile_max,
         row_stride=row_stride,
         eff_kv_len=kv_len if req_to_token is not None and kv_len > 0 else 0,
         num_row_tiles=(max(rows_per_group) + 15) // 16,
@@ -801,7 +819,7 @@ def _build_trie_plan(
         total_fmax=total_fmax,
         offsets=offsets,
         row_offsets=row_offsets,
-        desc=pool.upload_desc(desc_rows, total_fmax),
+        desc=pool.upload_desc(desc_rows, total_fmax if use_tile_max else 1),
         rdesc=pool.radix.upload_radix_desc(radix_desc_rows),
         masks_u8=masks_u8,
         csr_keys=csr_keys,
@@ -831,10 +849,11 @@ def cutedsl_select_trie_beams(
     kv_rows: Optional[torch.Tensor] = None,
     kv_starts: Optional[Sequence[int]] = None,
     kv_len: int = 0,
+    workspace: Optional[TrieWorkspacePool] = None,
 ) -> CuteTrieSelection:
     """CuTe-DSL multi-group trie-constrained beam selection."""
     device = leader_logits.device
-    pool = _get_pool(device)
+    pool = workspace if workspace is not None else _get_pool(device)
     plan = _build_trie_plan(
         pool=pool,
         leader_rows=leader_rows,
@@ -899,6 +918,12 @@ def cutedsl_select_trie_beams(
         plan.eff_kv_len,
         plan.is_sparse,
         plan.row_stride,
+        plan.use_tile_max,
+    )
+    fmax_arg = (
+        pool.radix.flat_tmax[: plan.total_fmax]
+        if plan.use_tile_max
+        else pool.radix.dummy_i32_1d
     )
     k1(
         leader_logits.contiguous() if leader_logits.stride(-1) != 1 else leader_logits,
@@ -915,7 +940,7 @@ def cutedsl_select_trie_beams(
         keys_buf,
         cand_code,
         fallback,
-        pool.radix.flat_tmax[: plan.total_fmax],
+        fmax_arg,
         old_kv_arg,
         req_tok_arg,
         kv_rows_arg,
@@ -932,7 +957,7 @@ def cutedsl_select_trie_beams(
         total_out_k=plan.total_beams,
         max_len_g=plan.max_len_g,
         max_k_g=plan.max_k_g,
-        use_tile_max=True,
+        use_tile_max=plan.use_tile_max,
         total_flat_tiles=plan.total_fmax,
         skip_zero_key=True,
         sorted_output=True,

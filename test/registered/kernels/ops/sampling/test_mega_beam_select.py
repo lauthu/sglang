@@ -630,6 +630,220 @@ class TestMegaBeamSelect(CustomTestCase):
             self.assertTrue(torch.equal(r_idx[cur : cur + k_g], ri))
             cur += k_g
 
+        # 3. Empty segments, k > segment length, k == 0, and invalid input validation
+        vals_edge, idx_edge = cutedsl_radix_topk(
+            torch.tensor([1.0, 5.0, 3.0], dtype=torch.float32, device="cuda"),
+            [0, 10, 2],
+            group_offsets=[0, 0, 2, 3],
+            sorted=True,
+        )
+        self.assertEqual(vals_edge.tolist(), [5.0, 1.0, 3.0])
+        self.assertEqual(idx_edge.tolist(), [1, 0, 0])
+        vals_zero, idx_zero = cutedsl_radix_topk(scores_2d[:2, :16], 0)
+        self.assertEqual(tuple(vals_zero.shape), (2, 0))
+        self.assertEqual(tuple(idx_zero.shape), (2, 0))
+
+        for bad_call in (
+            lambda: cutedsl_radix_topk(flat, [1, 1], group_offsets=[0, 10]),
+            lambda: cutedsl_radix_topk(flat, [-1, 1, 1], group_offsets=offs),
+            lambda: cutedsl_radix_topk(flat, [1, 1], group_offsets=[0, 20, 10]),
+            lambda: cutedsl_radix_topk(flat, [1], group_offsets=[0, flat.numel() + 1]),
+            lambda: cutedsl_radix_topk(scores_2d, -1),
+        ):
+            with self.assertRaises(ValueError):
+                bad_call()
+
+    def test_unaligned_dense_codebook_c129_cross_tile_winner(self):
+        """Dense codebook_size not divisible by 16 (`C=129, W=32, depth=1`) must not drop
+        a winner straddling the 4096-candidate flat-tile boundary (`31 * 129 + 97 == 4096`).
+        """
+        size, width, depth = 129, 32, 1
+        masks = torch.ones((size, size), dtype=torch.bool, device="cuda")
+        pref = torch.arange(width, dtype=torch.int64, device="cuda").view(width, 1)
+        all_logits = torch.full(
+            (width, size), -20.0, dtype=torch.float32, device="cuda"
+        )
+        # Place 31 runner-up candidates inside flat tile 0 (`flat < 4096`).
+        for r in range(31):
+            all_logits[r, 2] = 5.0 - 0.05 * r
+        # Place the unique global top-1 candidate at parent 31, col 97 (`31 * 129 + 97 == 4096`, tile 1).
+        all_logits[31, 97] = 25.0
+        lead_logits, tail_logits = all_logits[:1], all_logits[1:]
+        lead_norm = torch.zeros((1, 2), dtype=torch.float32, device="cuda")
+        tail_norm = torch.zeros((width - 1, 2), dtype=torch.float32, device="cuda")
+        cum = torch.zeros(width, dtype=torch.float32, device="cuda")
+
+        got = cutedsl_select_trie_beams(
+            leader_logits=lead_logits,
+            leader_normalizer=lead_norm,
+            leader_rows=[0],
+            tail_logits=tail_logits,
+            tail_normalizer=tail_norm,
+            tail_starts=[0],
+            beam_widths=[width],
+            cum_logprobs=cum,
+            prefix_codes=pref,
+            depth=depth,
+            codebook_size=size,
+            token_start=TOKEN_START + size,
+            final=False,
+            child_masks=masks,
+        )
+
+        v, t = torch.topk(all_logits, width, dim=-1)
+        ref = joint_select(
+            cum,
+            v,
+            t + (TOKEN_START + size),
+            torch.empty(0, dtype=torch.int64, device="cuda"),
+            width,
+            width,
+        )
+        self.assertEqual(int(got.parent_idx[0].item()), 31)
+        self.assertEqual(int(got.tokens[0].item()), TOKEN_START + size + 97)
+        self.assertTrue(torch.equal(got.tokens, ref.next_tokens[:width]))
+        self.assertTrue(torch.equal(got.parent_idx, ref.parent_idx[:width]))
+        self.assertTrue(torch.equal(got.cum_logprobs, ref.new_cum_logprobs[:width]))
+
+    def test_async_burst_descriptors_dual_streams_and_cutoff_tie_determinism(self):
+        """1) >= 9 queued async descriptors behind a busy stream must not overwrite H2D staging;
+        2) dual concurrent streams with distinct group layouts must not clobber workspaces;
+        3) > 256 tied cutoff candidates with EOS stop tokens must match deterministically across
+        independent rank/stream executions."""
+        torch.manual_seed(8)
+        size = 256
+        masks = torch.ones((size, size), dtype=torch.bool, device="cuda")
+
+        # 1. Queue 12 distinct descriptor layouts behind a busy matmul on one stream.
+        cases = []
+        for idx in range(12):
+            w = 8 + 4 * idx
+            logits = torch.randn((w, size), dtype=torch.float32, device="cuda")
+            norm = torch.zeros((w, 2), dtype=torch.float32, device="cuda")
+            cum = -torch.rand(w, dtype=torch.float32, device="cuda")
+            pref = torch.zeros((w, 1), dtype=torch.int64, device="cuda")
+            cases.append((w, logits, norm, cum, pref))
+
+        busy_a = torch.randn((2048, 2048), dtype=torch.bfloat16, device="cuda")
+        busy_b = torch.randn((2048, 2048), dtype=torch.bfloat16, device="cuda")
+        _ = torch.mm(busy_a, busy_b)
+        outs = [
+            cutedsl_select_trie_beams(
+                leader_logits=lg[:1],
+                leader_normalizer=nm[:1],
+                leader_rows=[0],
+                tail_logits=lg[1:],
+                tail_normalizer=nm[1:],
+                tail_starts=[0],
+                beam_widths=[w],
+                cum_logprobs=cm,
+                prefix_codes=pf,
+                depth=1,
+                codebook_size=size,
+                token_start=TOKEN_START,
+                final=True,
+                child_masks=masks,
+            )
+            for (w, lg, nm, cm, pf) in cases
+        ]
+        torch.cuda.synchronize()
+        for (w, lg, _, cm, _), got in zip(cases, outs, strict=True):
+            v, t = torch.topk(lg, w, dim=-1)
+            ref = select_final_topk(cm, v, t + TOKEN_START, w)
+            self.assertTrue(torch.equal(got.tokens, ref.tokens))
+            self.assertTrue(torch.equal(got.parent_idx, ref.parent_idx))
+
+        # 2. Dual non-default streams with distinct group layouts + > 256 cutoff ties + EOS stops
+        vocab, w_rank = 4096, 64
+        # All 64 * 4096 = 262,144 candidates tie in the same 22-bit bucket (> 256 overflow),
+        # with stop tokens sprinkled among the lowest token IDs so survivor/finished split
+        # depends on deterministic tie order!
+        tie_logits = torch.zeros((w_rank, vocab), dtype=torch.bfloat16, device="cuda")
+        tie_cum = torch.zeros(w_rank, dtype=torch.float32, device="cuda")
+        stops = [torch.tensor([1, 3, 5, 7, 9], dtype=torch.int64, device="cuda")]
+        kv_rows = torch.arange(w_rank, dtype=torch.int64, device="cuda")
+        base_table = torch.arange(w_rank * 16, dtype=torch.int32, device="cuda").view(
+            w_rank, 16
+        )
+        tab_s1 = base_table.clone()
+        tab_s2 = base_table.clone()
+
+        # Concurrent different-layout background stream workload
+        other_l = torch.randn((16, vocab), dtype=torch.bfloat16, device="cuda")
+        other_c = -torch.rand(16, dtype=torch.float32, device="cuda")
+
+        s1 = torch.cuda.Stream()
+        s2 = torch.cuda.Stream()
+        s3 = torch.cuda.Stream()
+        with torch.cuda.stream(s1):
+            r1 = cutedsl_select_vocab_beams(
+                leader_logits=tie_logits[:1],
+                leader_rows=[0],
+                tail_logits=tie_logits[1:],
+                tail_starts=[0],
+                beam_widths=[w_rank],
+                cum_logprobs=tie_cum,
+                first_step=False,
+                final=False,
+                stop_token_ids=stops,
+                req_to_token=tab_s1,
+                kv_rows=kv_rows,
+                kv_starts=[4],
+                kv_len=3,
+            )
+        with torch.cuda.stream(s3):
+            other_got = cutedsl_select_vocab_beams(
+                leader_logits=other_l[:1],
+                leader_rows=[0],
+                tail_logits=other_l[1:],
+                tail_starts=[0],
+                beam_widths=[16],
+                cum_logprobs=other_c,
+                first_step=False,
+                final=True,
+            )
+        with torch.cuda.stream(s2):
+            r2 = cutedsl_select_vocab_beams(
+                leader_logits=tie_logits[:1],
+                leader_rows=[0],
+                tail_logits=tie_logits[1:],
+                tail_starts=[0],
+                beam_widths=[w_rank],
+                cum_logprobs=tie_cum,
+                first_step=False,
+                final=False,
+                stop_token_ids=stops,
+                req_to_token=tab_s2,
+                kv_rows=kv_rows,
+                kv_starts=[4],
+                kv_len=3,
+            )
+        torch.cuda.synchronize()
+
+        # Verify rank-1 (`s1`) and rank-2 (`s2`) produce bit-identical tokens, parents,
+        # finished/survivor counts, and `req_to_token` KV tables on > 256 ties + EOS!
+        self.assertTrue(torch.equal(r1.tokens, r2.tokens))
+        self.assertTrue(torch.equal(r1.parent_idx, r2.parent_idx))
+        self.assertTrue(torch.equal(r1.num_survivors, r2.num_survivors))
+        self.assertTrue(torch.equal(r1.num_finished, r2.num_finished))
+        self.assertTrue(torch.equal(r1.fin_tokens, r2.fin_tokens))
+        self.assertTrue(torch.equal(r1.fin_parent_idx, r2.fin_parent_idx))
+        self.assertTrue(torch.equal(tab_s1, tab_s2))
+
+        # Verify `s3` concurrent stream matches serial reference.
+        serial_ref = cutedsl_select_vocab_beams(
+            leader_logits=other_l[:1],
+            leader_rows=[0],
+            tail_logits=other_l[1:],
+            tail_starts=[0],
+            beam_widths=[16],
+            cum_logprobs=other_c,
+            first_step=False,
+            final=True,
+        )
+        self.assertTrue(torch.equal(other_got.tokens, serial_ref.tokens))
+        self.assertTrue(torch.equal(other_got.parent_idx, serial_ref.parent_idx))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=3)

@@ -139,7 +139,11 @@ def compute_beam_trie_logits(
         raise RuntimeError("Per-row beam trie depths must match the LM-head input rows")
     assert not processor.do_tensor_parallel_all_gather
 
-    if envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get() and not processor.use_fp32_lm_head:
+    if (
+        envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+        and not processor.use_fp32_lm_head
+        and not processor.use_fp32_lm_head_output
+    ):
         from sglang.kernels.ops.gemm.trie_head_projection import (
             fused_trie_head_project,
             fused_trie_head_projection_supported,

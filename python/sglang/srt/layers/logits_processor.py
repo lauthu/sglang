@@ -860,7 +860,10 @@ class LogitsProcessor(nn.Module):
             beam_normalizer = None
             if self.beam_trie_output_head is None:
                 fused_vocab = None
-                if logits_metadata.beam_logits_in_lm_head_dtype:
+                if (
+                    logits_metadata.logits_in_lm_head_dtype
+                    and envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+                ):
                     from sglang.srt.beam_search.mega_selection import (
                         beam_vocab_logits,
                     )

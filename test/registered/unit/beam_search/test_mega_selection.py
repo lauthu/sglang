@@ -26,7 +26,6 @@ from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.beam_search.mega_selection import (
     MegaBeamSelector,
     MegaVocabBeamSelector,
-    beam_vocab_logits,
 )
 from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint, _SparseLevel2
@@ -35,13 +34,17 @@ from sglang.srt.beam_search.trie_output_head import (
     compute_beam_trie_logits,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils.device import async_h2d
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
 
@@ -243,7 +246,10 @@ class TestMegaSelection(CustomTestCase):
                         processor,
                         decode_h[tick - 1],
                         lm_head,
-                        SimpleNamespace(beam_trie_levels=depths),
+                        LogitsMetadata(
+                            forward_mode=ForwardMode.DECODE,
+                            beam_trie_levels=depths,
+                        ),
                     )
                     logits_f = head_out.logits
                     norm_f = head_out.normalizer
@@ -311,13 +317,12 @@ class TestMegaSelection(CustomTestCase):
         for sparse_l2 in (False, True):
             trie = _make_trie(sparse_level2=sparse_l2)
             head = BeamTrieOutputHead(trie.config, VOCAB)
-            processor = SimpleNamespace(
-                beam_trie_output_head=head,
-                do_tensor_parallel_all_gather=False,
-                use_fp32_lm_head=False,
-                logit_scale=None,
-                final_logit_softcapping=None,
-            )
+            with published_topology():
+                processor = LogitsProcessor(
+                    SimpleNamespace(vocab_size=VOCAB, final_logit_softcapping=None),
+                    skip_all_gather=True,
+                )
+            processor.beam_trie_output_head = head
 
             total_decode_rows = sum(MIXED_WIDTHS)
             prefill_h = torch.randn(
@@ -402,13 +407,12 @@ class TestMegaSelection(CustomTestCase):
     def test_launch_half_never_syncs_host_with_mega_enabled(self):
         trie = _make_trie(sparse_level2=True)
         head = BeamTrieOutputHead(trie.config, VOCAB)
-        processor = SimpleNamespace(
-            beam_trie_output_head=head,
-            do_tensor_parallel_all_gather=False,
-            use_fp32_lm_head=False,
-            logit_scale=None,
-            final_logit_softcapping=None,
-        )
+        with published_topology():
+            processor = LogitsProcessor(
+                SimpleNamespace(vocab_size=VOCAB, final_logit_softcapping=None),
+                skip_all_gather=True,
+            )
+        processor.beam_trie_output_head = head
         gen = torch.Generator(device="cuda").manual_seed(7)
         weight = (
             torch.randn(
@@ -465,15 +469,11 @@ class TestMegaSelection(CustomTestCase):
             * 0.05
         )
         lm_head = _FakeLmHead(weight)
-        processor = SimpleNamespace(
-            vocab_size=VOCAB,
-            beam_trie_output_head=None,
-            do_tensor_parallel_all_gather=False,
-            use_fp32_lm_head=False,
-            rl_on_policy_target=None,
-            logit_scale=None,
-            final_logit_softcapping=None,
-        )
+        with published_topology():
+            processor = LogitsProcessor(
+                SimpleNamespace(vocab_size=VOCAB, final_logit_softcapping=None),
+                skip_all_gather=True,
+            )
         prefill_h = torch.randn(
             (len(MIXED_WIDTHS), HIDDEN),
             generator=gen,
@@ -565,22 +565,26 @@ class TestMegaSelection(CustomTestCase):
                         )
                         start += members
 
+                    dummy_ids = torch.zeros(
+                        total_decode_rows, dtype=torch.int64, device="cuda"
+                    )
                     if mega:
-                        logits_d, norm_d = beam_vocab_logits(
-                            processor,
+                        out_dec = processor(
+                            dummy_ids,
                             decode_h[tick - 1],
                             lm_head,
-                            SimpleNamespace(
-                                beam_logits_in_lm_head_dtype=True,
+                            LogitsMetadata(
+                                forward_mode=ForwardMode.DECODE,
+                                logits_in_lm_head_dtype=True,
                                 next_token_logits_buffer=None,
                             ),
                         )
+                        self.assertIsNotNone(out_dec.beam_normalizer)
                     else:
                         logits_d = _quack_project(decode_h[tick - 1], lm_head.weight)
-                        norm_d = None
-                    out_dec = LogitsProcessorOutput(
-                        next_token_logits=logits_d, beam_normalizer=norm_d
-                    )
+                        out_dec = LogitsProcessorOutput(
+                            next_token_logits=logits_d, beam_normalizer=None
+                        )
                     batch_dec = SimpleNamespace(
                         beam_tail=BeamTail(num_base_rows=len(reqs), entries=entries),
                         forward_mode=ForwardMode.DECODE,
@@ -621,6 +625,168 @@ class TestMegaSelection(CustomTestCase):
                 self.assertAlmostEqual(
                     b_ref.cum_logprob, b_mega.cum_logprob, delta=1e-5
                 )
+
+    def test_logits_processor_forward_default_and_fp32_output_semantics(self):
+        """LogitsProcessor.forward must handle real LogitsMetadata across default non-beam,
+        non-trie beam (mega off/on), and enable_lm_head_output_fp32 without losing FP32
+        sub-BF16 precision."""
+        rows, vocab, hidden = 4, 256, 64
+        dummy_ids = torch.zeros(rows, dtype=torch.int64, device="cuda")
+
+        # Construct BF16 hidden_states and weight whose exact FP32 dot products differ
+        # between token 11 (`1.0 + 2^-9`) and token 10 (`1.0`), which round to identical
+        # BF16 `1.0` (`round_bf16_f32` ties `10 == 11`, whereas FP32 ranks `11 > 10`).
+        hidden_states = torch.zeros((rows, hidden), dtype=torch.bfloat16, device="cuda")
+        hidden_states[:, 0] = 1.0
+        hidden_states[:, 1] = 2.0**-9
+
+        weight = torch.zeros((vocab, hidden), dtype=torch.bfloat16, device="cuda")
+        weight[10, 0] = 1.0
+        weight[11, 0] = 1.0
+        weight[11, 1] = 1.0
+        lm_head = _FakeLmHead(weight)
+
+        # 1. Default non-beam forward (`logits_in_lm_head_dtype=False`, mega off & on)
+        for mega in (False, True):
+            with (
+                envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega),
+                published_topology(),
+            ):
+                proc = LogitsProcessor(
+                    SimpleNamespace(vocab_size=vocab, final_logit_softcapping=None),
+                    skip_all_gather=True,
+                )
+                out = proc(
+                    dummy_ids,
+                    hidden_states,
+                    lm_head,
+                    LogitsMetadata(forward_mode=ForwardMode.DECODE),
+                )
+                self.assertEqual(out.next_token_logits.dtype, torch.float32)
+                self.assertIsNone(out.beam_normalizer)
+
+        # 2. Non-trie beam forward (`logits_in_lm_head_dtype=True`): mega off vs on
+        for mega in (False, True):
+            with (
+                envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega),
+                published_topology(),
+            ):
+                proc = LogitsProcessor(
+                    SimpleNamespace(vocab_size=vocab, final_logit_softcapping=None),
+                    skip_all_gather=True,
+                )
+                buf = torch.empty((rows, vocab), dtype=torch.float32, device="cuda")
+                out = proc(
+                    dummy_ids,
+                    hidden_states,
+                    lm_head,
+                    LogitsMetadata(
+                        forward_mode=ForwardMode.DECODE,
+                        logits_in_lm_head_dtype=True,
+                        next_token_logits_buffer=buf,
+                    ),
+                )
+                self.assertEqual(out.next_token_logits.dtype, torch.bfloat16)
+                if mega:
+                    self.assertIsNotNone(out.beam_normalizer)
+                else:
+                    self.assertIsNone(out.beam_normalizer)
+
+        # 3. `enable_lm_head_output_fp32=True`: must bypass BF16-rounding fused Stage-1
+        # and preserve exact FP32 dot-product ordering (`token 11 > token 10`) in beam selection!
+        def _run_fp32_out_step(mega: bool):
+            with (
+                envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega),
+                published_topology(),
+            ):
+                proc = LogitsProcessor(
+                    SimpleNamespace(
+                        vocab_size=vocab,
+                        final_logit_softcapping=None,
+                        enable_lm_head_output_fp32=True,
+                    ),
+                    skip_all_gather=True,
+                )
+                out = proc(
+                    dummy_ids,
+                    hidden_states,
+                    lm_head,
+                    LogitsMetadata(
+                        forward_mode=ForwardMode.DECODE,
+                        logits_in_lm_head_dtype=True,
+                    ),
+                )
+                self.assertEqual(out.next_token_logits.dtype, torch.float32)
+                self.assertIsNone(out.beam_normalizer)
+
+                pool = _ReqToTokenPool(1)
+
+                class _Fp32VocabCfg:
+                    hf_config = SimpleNamespace()
+                    model_path = ""
+                    vocab_size = vocab
+                    revision = None
+                    is_draft_model = False
+
+                cfg = _Fp32VocabCfg()
+                coord = BeamCoordinator(
+                    model_config=cfg,
+                    spec_algorithm=None,
+                    dllm_enabled=False,
+                    max_req_len=0,
+                    req_to_token_pool=pool,
+                    token_to_kv_pool_allocator=SimpleNamespace(storage=_Storage(pool)),
+                    tree_cache=None,
+                    future_map=_FutureMap(),
+                    trie_constraint=None,
+                )
+                group = BeamGroup(
+                    beam_width=rows,
+                    stop_token_ids=(),
+                    max_new_tokens=3,
+                    device="cuda",
+                    device_history=False,
+                )
+                group.prompt_len = PROMPT_LEN
+                group.num_generated = 1
+                group.frontier_cum_logprobs = torch.tensor(
+                    [-0.4, -0.3, -0.2, -0.1], dtype=torch.float32, device="cuda"
+                )
+                req = _Req(
+                    beam_group=group,
+                    kv=ReqKvInfo(
+                        req_pool_idx=0,
+                        kv_committed_len=PROMPT_LEN + 1,
+                        kv_allocated_len=PROMPT_LEN + 1,
+                    ),
+                    output_ids=[0],
+                    to_finish=None,
+                )
+                group.leader = req
+                coord._spawn_member_rows(group, req)
+                entries = [BeamTailEntry(group, 0, 0, rows - 1)]
+                batch_dec = SimpleNamespace(
+                    beam_tail=BeamTail(num_base_rows=1, entries=entries),
+                    forward_mode=ForwardMode.DECODE,
+                    reqs=[req],
+                    forward_iter=1,
+                )
+                fb_dec = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    positions=torch.zeros(rows, device="cuda"),
+                )
+                capture_pre_sample_logits(batch_dec, fb_dec, out)
+                coord.select_and_relay_decode(batch_dec, out)
+                _, sel = group._pending_steps[-1]
+                return sel.next_tokens, sel.parent_idx
+
+        tok_ref, par_ref = _run_fp32_out_step(mega=False)
+        tok_mega, par_mega = _run_fp32_out_step(mega=True)
+        # Parent 3 has highest cum_logprob (-0.1), and token 11 strictly beats token 10 in FP32.
+        self.assertEqual(int(tok_ref[0].item()), 11)
+        self.assertEqual(int(par_ref[0].item()), 3)
+        self.assertTrue(torch.equal(tok_ref, tok_mega))
+        self.assertTrue(torch.equal(par_ref, par_mega))
 
 
 if __name__ == "__main__":
