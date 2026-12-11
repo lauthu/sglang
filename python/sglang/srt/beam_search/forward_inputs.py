@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -24,6 +24,7 @@ from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.first_level_opt import FusedPrefillPlan
     from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -31,15 +32,27 @@ if TYPE_CHECKING:
 
 @dataclass
 class BeamForwardInputs:
-    # Per-row SID codebook depths for trie-conditioned decode batches.
+    # Per-row SID codebook depths for trie-conditioned decode or fused-prefill batches.
     trie_levels: Optional[torch.Tensor] = None
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
+    # Fused prompt + sibling-branch prefill plan (Arm C).
+    fused_prefill_plan: Optional[Any] = None
 
 
 def build_beam_forward_inputs(
     batch: ScheduleBatch, model_runner: ModelRunner
 ) -> Optional[BeamForwardInputs]:
+    fused_plan = getattr(batch, "qrp_fused_prefill_plan", None)
+    if fused_plan is not None:
+        trie_levels = (
+            fused_plan.trie_levels if model_runner.beam_trie_compact_enabled else None
+        )
+        return BeamForwardInputs(
+            trie_levels=trie_levels,
+            attention_metadata=None,
+            fused_prefill_plan=fused_plan,
+        )
     trie_levels = build_trie_row_levels(batch, model_runner)
     attention_metadata = shared_context_attention.build_metadata(batch, model_runner)
     if trie_levels is None and attention_metadata is None:

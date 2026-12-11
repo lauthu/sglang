@@ -735,10 +735,38 @@ class TpModelWorker(BaseTpWorker):
         )
 
         if self.pp_group.is_last_rank:
+            trace_diag = batch is not None and envs.SGLANG_BEAM_TRACE_DIAGNOSTICS.get()
+            if trace_diag:
+                rids_tag = ",".join(str(r.rid) for r in batch.reqs[:4])
+                if forward_batch.forward_mode.is_extend():
+                    f_plan = getattr(batch, "qrp_fused_prefill_plan", None)
+                    stage_tag = "prefill_fused" if f_plan is not None else "prefill"
+                    rows_or_toks = (
+                        len(forward_batch.input_ids)
+                        if forward_batch.input_ids is not None
+                        else 0
+                    )
+                else:
+                    depths = [
+                        r.beam_group.num_generated
+                        for r in batch.reqs
+                        if r.beam_group is not None
+                    ]
+                    stage_tag = f"decode_depths={depths}"
+                    rows_or_toks = int(forward_batch.batch_size)
+                torch.cuda.nvtx.range_push(
+                    f"qrp_fwd[{stage_tag}|n={rows_or_toks}|rids={rids_tag}]"
+                )
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_start.record()
             out = self.model_runner.forward(
                 forward_batch,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
+            if trace_diag:
+                ev_end.record()
+                torch.cuda.nvtx.range_pop()
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
@@ -784,6 +812,41 @@ class TpModelWorker(BaseTpWorker):
                     logits_output,
                     can_run_graph=can_run_cuda_graph,
                 )
+
+            if batch is not None:
+                from sglang.srt.beam_search.first_level_opt import TELEMETRY
+
+                if trace_diag:
+                    TELEMETRY.record_gpu_span(
+                        {
+                            "span": "model_forward",
+                            "stage": stage_tag,
+                            "rows_or_tokens": int(rows_or_toks),
+                            "can_run_cuda_graph": bool(can_run_cuda_graph),
+                            "rids": [str(r.rid) for r in batch.reqs],
+                        },
+                        ev_start,
+                        ev_end,
+                    )
+
+                if forward_batch.forward_mode.is_decode():
+                    TELEMETRY.counts["model.decode.batches"] += 1
+                    TELEMETRY.counts["model.decode.rows"] += int(forward_batch.batch_size)
+                    if can_run_cuda_graph:
+                        TELEMETRY.counts["model.decode.graph_hits"] += 1
+                    else:
+                        TELEMETRY.counts["model.decode.eager_fallbacks"] += 1
+                elif forward_batch.forward_mode.is_extend():
+                    TELEMETRY.counts["model.prefill.batches"] += 1
+                    TELEMETRY.counts["model.prefill.tokens"] += int(
+                        len(forward_batch.input_ids)
+                        if forward_batch.input_ids is not None
+                        else 0
+                    )
+                    if can_run_cuda_graph:
+                        TELEMETRY.counts["model.prefill.graph_hits"] += 1
+                    else:
+                        TELEMETRY.counts["model.prefill.eager_fallbacks"] += 1
 
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 

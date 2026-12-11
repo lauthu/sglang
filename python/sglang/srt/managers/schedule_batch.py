@@ -607,6 +607,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Member rows riding one forward; None whenever reqs and rows are 1:1.
     beam_tail: Optional[BeamTail] = None
+    # Fused prompt + sibling-branch prefill state (Arm C), valid for one extend forward.
+    qrp_fused_prefill_plan: Optional[Any] = None
+    qrp_fused_positions: Optional[torch.Tensor] = None
+    qrp_branch_cache_loc: Optional[torch.Tensor] = None
 
     # === Compound crossing to ForwardBatch (carry their own device tensors) ===
     # Sampling info

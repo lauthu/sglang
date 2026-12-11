@@ -1026,7 +1026,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         seq_lens_cpu = batch.seq_lens_cpu
 
         beam = None
-        if batch.beam_tail is not None:
+        if batch.beam_tail is not None or batch.qrp_fused_prefill_plan is not None:
             from sglang.srt.beam_search.forward_inputs import (
                 build_beam_forward_inputs,
             )
@@ -1294,12 +1294,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
             if extend_position_info is None:
-                positions, ret.extend_start_loc = compute_position(
-                    model_runner.prefill_attention_backend_str,
-                    ret.extend_prefix_lens,
-                    ret.extend_seq_lens,
-                    ret.extend_num_tokens,
-                )
+                if batch.qrp_fused_positions is not None:
+                    positions = batch.qrp_fused_positions
+                    ret.extend_start_loc = torch.zeros_like(ret.extend_seq_lens)
+                    if ret.extend_seq_lens.numel() > 1:
+                        ret.extend_start_loc[1:] = torch.cumsum(
+                            ret.extend_seq_lens[:-1], dim=0
+                        )
+                else:
+                    positions, ret.extend_start_loc = compute_position(
+                        model_runner.prefill_attention_backend_str,
+                        ret.extend_prefix_lens,
+                        ret.extend_seq_lens,
+                        ret.extend_num_tokens,
+                    )
             else:
                 positions, ret.extend_start_loc, _ = extend_position_info
             if ret.positions is None:

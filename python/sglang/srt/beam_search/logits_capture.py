@@ -46,6 +46,7 @@ class BeamLogitsCapture(msgspec.Struct):
     leader_rows: Optional[List[int]] = None  # leaders' batch indices (extend)
     leader_normalizer: Optional[torch.Tensor] = None
     tail_normalizer: Optional[torch.Tensor] = None
+    fused_prefill: bool = False
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:
@@ -115,6 +116,23 @@ def capture_pre_sample_logits(
             logits_output.hidden_states = logits_output.hidden_states[:n]
         forward_batch.positions = forward_batch.positions[:n]
     elif forward_batch.forward_mode.is_extend():
+        fused_plan = getattr(batch, "qrp_fused_prefill_plan", None)
+        if fused_plan is not None:
+            logits = logits_output.next_token_logits
+            normalizer = logits_output.beam_normalizer
+            stride = 1 + fused_plan.entries[0].num_branches
+            bs = len(batch.reqs)
+            assert logits.shape[0] == bs * stride, (
+                f"Fused prefill logits rows {logits.shape[0]} != {bs} * {stride}"
+            )
+            logits_output.beam = BeamLogitsCapture(
+                leader_logits=logits,
+                leader_rows=list(range(bs)),
+                leader_normalizer=normalizer,
+                fused_prefill=True,
+            )
+            logits_output.beam_normalizer = None
+            return
         # The leaders' first selection reads these prefill logits at the
         # relay point, after sampling -- clone before it clobbers them.
         leader_rows = [i for i, r in enumerate(batch.reqs) if r.beam_group is not None]

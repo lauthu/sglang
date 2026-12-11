@@ -807,6 +807,18 @@ class Envs:
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
     # Tokens per request the beam graphs hold; needed when the model has no trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
+    # First-level beam execution mode: "native" (Arm A), "compact_d2" (Arm B),
+    # or "fused_prefill" (Arm C).
+    SGLANG_BEAM_FIRST_LEVEL_MODE = EnvStr("native")
+    # Root code ordering for compact_d2 / fused_prefill ("sorted", "reverse", "perm:<seed>").
+    SGLANG_BEAM_ROOT_ORDER = EnvStr("sorted")
+    # Multi-width shared-context decode graph widths (comma-separated, e.g. "256,1800").
+    SGLANG_BEAM_DECODE_GRAPH_EXTRA_WIDTHS = EnvTuple(())
+    # Diagnostic trace and intermediate-layer dump path (empty = off).
+    SGLANG_BEAM_TRACE_DIAGNOSTICS = EnvBool(False)
+    SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR = EnvStr("")
+    # Reset QRP execution-path telemetry counters on /server_info read.
+    SGLANG_BEAM_RESET_TELEMETRY_ON_READ = EnvBool(False)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism

@@ -635,9 +635,41 @@ class _GenerationStreamAccumulator:
         self.reasoning_tokens.append(min(req.reasoning_tokens, len(output_ids_)))
         # Index-aligned with the batch items so mixed batches resolve per-item
         # on the tokenizer side; None for non-beam items and aborted groups.
-        beam_output = (
-            pack_beam_search_output(req) if req.beam_group is not None else None
-        )
+        if req.beam_group is not None:
+            from sglang.srt.environ import envs
+
+            if envs.SGLANG_BEAM_TRACE_DIAGNOSTICS.get():
+                import time as _time
+
+                from sglang.srt.beam_search.first_level_opt import TELEMETRY
+
+                t_pack0 = _time.perf_counter()
+                beam_output = pack_beam_search_output(req)
+                t_pack_ms = (_time.perf_counter() - t_pack0) * 1000.0
+                ts = req.time_stats
+                TELEMETRY.record_trace(
+                    {
+                        "span": "request_host_breakdown",
+                        "rid": str(req.rid),
+                        "prompt_len": len(req.origin_input_ids),
+                        "num_return": req.beam_group.num_return,
+                        "queue_wait_ms": round(
+                            max(
+                                0.0,
+                                (ts.forward_entry_time - ts.wait_queue_entry_time)
+                                * 1000.0,
+                            ),
+                            4,
+                        )
+                        if ts.forward_entry_time and ts.wait_queue_entry_time
+                        else None,
+                        "pack_beam_output_ms": round(t_pack_ms, 4),
+                    }
+                )
+            else:
+                beam_output = pack_beam_search_output(req)
+        else:
+            beam_output = None
         self.beam_search_output.append(beam_output)
 
         if self.output_sink is OutputSink.DETOKENIZER:
