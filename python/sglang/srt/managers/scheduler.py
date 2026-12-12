@@ -5605,6 +5605,7 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
+        self.beam_coordinator.maybe_prepare_fused_prefill(new_batch)
         self.sampling_params_pool.admit(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:

@@ -126,6 +126,7 @@ class TrieSelectionGraphCache:
 
     def select(self, coordinator, group, pieces, normalizers, tick):
         constraint = coordinator.trie_constraint
+        active_rows = group.trie_prefix_codes.shape[0]
         if (
             constraint is None
             or not group.device_history
@@ -134,9 +135,9 @@ class TrieSelectionGraphCache:
             or len(pieces) != 2
             or not all(part.is_cuda for part in pieces)
             or normalizers is None
+            or active_rows < 2
             or pieces[0].shape != (1, constraint.config.codebook_size)
-            or pieces[1].shape
-            != (group.beam_width - 1, constraint.config.codebook_size)
+            or pieces[1].shape != (active_rows - 1, constraint.config.codebook_size)
         ):
             return None
 

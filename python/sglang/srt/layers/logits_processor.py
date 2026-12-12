@@ -425,6 +425,8 @@ class LogitsMetadata:
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     beam_trie_levels: Optional[torch.Tensor] = None
+    beam_fused_select_index: Optional[torch.Tensor] = None
+    beam_fused_prefill_plan: Optional[Any] = None
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
@@ -494,6 +496,17 @@ class LogitsMetadata:
             attn_tp_sequence_sharded=forward_batch.attn_tp_sequence_sharded,
             beam_trie_levels=(
                 None if forward_batch.beam is None else forward_batch.beam.trie_levels
+            ),
+            beam_fused_select_index=(
+                None
+                if forward_batch.beam is None
+                or forward_batch.beam.fused_prefill_plan is None
+                else forward_batch.beam.fused_prefill_plan.logits_select_indices
+            ),
+            beam_fused_prefill_plan=(
+                None
+                if forward_batch.beam is None
+                else forward_batch.beam.fused_prefill_plan
             ),
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             dp_local_start_pos=forward_batch.dp_local_start_pos,
@@ -829,6 +842,31 @@ class LogitsProcessor(nn.Module):
             # Compute logits for both input and sampled tokens.
             beam_normalizer = None
             if self.beam_trie_output_head is None:
+                fused_plan = logits_metadata.beam_fused_prefill_plan
+                if fused_plan is not None and fused_plan.prune_before_lm_head:
+                    from sglang.srt.beam_search.first_level_opt import (
+                        preprune_fused_hidden_states_before_lm_head,
+                    )
+                    from sglang.srt.beam_search.trie_config import get_beam_trie_config
+                    from sglang.srt.beam_search.trie_output_head import (
+                        _project_lm_head,
+                        _transform_logits,
+                    )
+
+                    trie_cfg = get_beam_trie_config(self.config)
+                    if trie_cfg is not None:
+                        pruned_states, _, selected_branch_indices = (
+                            preprune_fused_hidden_states_before_lm_head(
+                                pruned_states=pruned_states,
+                                plan=fused_plan,
+                                weight=lm_head.weight,
+                                token_start=trie_cfg.token_start_for_depth(0),
+                                codebook_size=trie_cfg.codebook_size,
+                                project=lambda h, w: _project_lm_head(self, h, w),
+                                transform=lambda l: _transform_logits(self, l),
+                            )
+                        )
+                        fused_plan.selected_branch_indices = selected_branch_indices
                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
@@ -985,7 +1023,10 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if logits_metadata.beam_fused_select_index is not None:
+                last_index = logits_metadata.beam_fused_select_index
+            else:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]

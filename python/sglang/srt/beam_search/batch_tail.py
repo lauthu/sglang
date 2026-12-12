@@ -62,11 +62,12 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
             continue
         m = group.num_member_rows
         entries.append(BeamTailEntry(group, i, t, t + m))
-        tails.append(group.member_rows)
-        tails_cpu.append(group.member_rows_cpu)
+        tails.append(group.current_member_rows)
+        tails_cpu.append(group.current_member_rows_cpu)
         leader_idx.append(i)
         widths.append(m)
         t += m
+        group.slots_allocated += 1 + m
     if not entries:
         return
 
@@ -108,6 +109,9 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
 def strip_beam_tail(batch: ScheduleBatch) -> None:
     """Restore the 1:1 reqs<->rows layout. Called at the entry of every batch
     mutation (filter / merge / prepare), so the tail spans one forward."""
+    batch.qrp_fused_prefill_plan = None
+    batch.qrp_fused_positions = None
+    batch.qrp_branch_cache_loc = None
     tail = batch.beam_tail
     if tail is None:
         return
