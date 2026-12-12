@@ -46,6 +46,8 @@ class FusedPrefillRequestEntry(msgspec.Struct, frozen=True):
     branch_q_start: int
     branch_q_end: int
     num_branches: int
+    beam_width: int = 0
+    kept_branches: int = 0
 
 
 class FusedPrefillPlan(msgspec.Struct):
@@ -69,6 +71,9 @@ class FusedPrefillPlan(msgspec.Struct):
     branch_context_cu_seqlens: torch.Tensor
     branch_decode_slots: torch.Tensor
     branch_decode_lens: torch.Tensor
+    prune_before_lm_head: bool = False
+    projected_output_rows: int = 0
+    selected_branch_indices: Optional[List[torch.Tensor]] = None
 
 
 class QrpExperimentTelemetry:
@@ -148,10 +153,15 @@ TELEMETRY = QrpExperimentTelemetry()
 
 def first_level_mode() -> str:
     mode = (envs.SGLANG_BEAM_FIRST_LEVEL_MODE.get() or "native").strip().lower()
-    if mode not in ("native", "compact_d2", "fused_prefill"):
+    if mode not in (
+        "native",
+        "compact_d2",
+        "fused_prefill",
+        "fused_prefill_pruned",
+    ):
         raise ValueError(
             f"Unsupported SGLANG_BEAM_FIRST_LEVEL_MODE={mode!r}; "
-            "expected 'native', 'compact_d2', or 'fused_prefill'."
+            "expected 'native', 'compact_d2', 'fused_prefill', or 'fused_prefill_pruned'."
         )
     return mode
 
@@ -161,7 +171,70 @@ def is_compact_d2_enabled(trie_constraint: Optional[BeamTrieConstraint]) -> bool
 
 
 def is_fused_prefill_enabled(trie_constraint: Optional[BeamTrieConstraint]) -> bool:
-    return trie_constraint is not None and first_level_mode() == "fused_prefill"
+    return trie_constraint is not None and first_level_mode() in (
+        "fused_prefill",
+        "fused_prefill_pruned",
+    )
+
+
+def is_fused_prefill_pruned_enabled(
+    trie_constraint: Optional[BeamTrieConstraint],
+) -> bool:
+    return trie_constraint is not None and first_level_mode() == "fused_prefill_pruned"
+
+
+def preprune_fused_hidden_states_before_lm_head(
+    pruned_states: torch.Tensor,
+    plan: FusedPrefillPlan,
+    weight: torch.Tensor,
+    token_start: int,
+    codebook_size: int,
+    project: Any,
+    transform: Any,
+) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]:
+    # Full-vocab logsumexp is a per-request constant at P-1, so raw root logits
+    # preserve exact top-W root order while skipping (R - W) normalizer rows.
+    bs = len(plan.entries)
+    num_branches = plan.entries[0].num_branches
+    stride = 1 + num_branches
+    root_rows = torch.arange(
+        0, bs * stride, stride, dtype=torch.int64, device=pruned_states.device
+    )
+    root_hidden = pruned_states[root_rows]
+    root_weight = weight[token_start : token_start + codebook_size]
+    root_codebook_logits = transform(project(root_hidden, root_weight)).float()
+    cand_logits = root_codebook_logits[:, plan.root_codes]
+
+    keep_indices_parts: List[torch.Tensor] = []
+    levels_parts: List[torch.Tensor] = []
+    selected_branch_indices: List[torch.Tensor] = []
+    zero_one = torch.zeros(1, dtype=torch.int64, device=pruned_states.device)
+
+    for i, entry in enumerate(plan.entries):
+        row_base = i * stride
+        kept = entry.kept_branches
+        if kept < num_branches:
+            _, top_idx = torch.topk(cand_logits[i], kept, dim=-1, sorted=True)
+        else:
+            top_idx = torch.arange(
+                num_branches, dtype=torch.int64, device=pruned_states.device
+            )
+        selected_branch_indices.append(top_idx)
+        keep_indices_parts.append(
+            torch.cat([zero_one + row_base, (row_base + 1) + top_idx])
+        )
+        levels_parts.append(
+            torch.cat(
+                [
+                    zero_one,
+                    torch.ones(kept, dtype=torch.int64, device=pruned_states.device),
+                ]
+            )
+        )
+
+    keep_idx = torch.cat(keep_indices_parts)
+    new_levels = torch.cat(levels_parts)
+    return pruned_states[keep_idx], new_levels, selected_branch_indices
 
 
 def ordered_valid_root_codes(trie_constraint: BeamTrieConstraint) -> torch.Tensor:
@@ -281,6 +354,7 @@ def augment_schedule_batch_for_fused_prefill(
     batch.out_cache_loc = torch.cat([batch.out_cache_loc, branch_cache_loc])
     batch.extend_num_tokens = total_num_tokens
 
+    prune_before_lm_head = is_fused_prefill_pruned_enabled(trie_constraint)
     entries: List[FusedPrefillRequestEntry] = []
     p_cursor = 0
     b_cursor = prompt_num_tokens
@@ -288,11 +362,15 @@ def augment_schedule_batch_for_fused_prefill(
     select_indices_cpu: List[int] = []
     trie_levels_cpu: List[int] = []
     positions_parts: List[torch.Tensor] = []
+    projected_output_rows = 0
 
     for i in range(bs):
         ext_len = int(prompt_extend_lens[i])
         p_len = int(prompt_seq_lens[i])
         pre_len = int(prefix_lens[i])
+        bw = int(batch.reqs[i].beam_group.beam_width)
+        kept = min(num_branches, bw) if prune_before_lm_head else num_branches
+        projected_output_rows += 1 + kept
         entries.append(
             FusedPrefillRequestEntry(
                 req_idx=i,
@@ -304,6 +382,8 @@ def augment_schedule_batch_for_fused_prefill(
                 branch_q_start=b_cursor,
                 branch_q_end=b_cursor + num_branches,
                 num_branches=num_branches,
+                beam_width=bw,
+                kept_branches=kept,
             )
         )
         prompt_last = p_cursor + ext_len - 1
@@ -387,6 +467,8 @@ def augment_schedule_batch_for_fused_prefill(
         branch_context_cu_seqlens=branch_context_cu,
         branch_decode_slots=branch_decode_slots,
         branch_decode_lens=branch_decode_lens,
+        prune_before_lm_head=prune_before_lm_head,
+        projected_output_rows=projected_output_rows,
     )
     batch.qrp_fused_prefill_plan = plan
     batch.qrp_fused_positions = torch.cat(positions_parts)
@@ -396,7 +478,11 @@ def augment_schedule_batch_for_fused_prefill(
     TELEMETRY.counts["prefill.fused.reqs"] += bs
     TELEMETRY.counts["prefill.fused.prompt_tokens"] += prompt_num_tokens
     TELEMETRY.counts["prefill.fused.branch_tokens"] += branch_num_tokens
-    TELEMETRY.counts["prefill.fused.output_positions"] += bs * (1 + num_branches)
+    TELEMETRY.counts["prefill.fused.output_positions"] += projected_output_rows
+    if prune_before_lm_head:
+        TELEMETRY.counts["prefill.fused.pruned_normalizer_rows"] += (
+            bs * (1 + num_branches) - projected_output_rows
+        )
     TELEMETRY.max_prefill_batch_tokens = max(
         TELEMETRY.max_prefill_batch_tokens, total_num_tokens
     )

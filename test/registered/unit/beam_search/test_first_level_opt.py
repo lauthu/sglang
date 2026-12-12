@@ -27,7 +27,10 @@ from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
 )
 from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.beam_search.first_level_opt import (
+    FusedPrefillPlan,
+    FusedPrefillRequestEntry,
     ordered_valid_root_codes,
+    preprune_fused_hidden_states_before_lm_head,
     root_logprobs_for_codes,
 )
 from sglang.srt.beam_search.fork import collect_orphan_slots, remap_kv_mapping
@@ -285,6 +288,274 @@ class TestFirstLevelCompressionAndFork(CustomTestCase):
             meta = mw.prepare_capture_inputs(size)
             self.assertTrue(mw.can_replay(meta, graph_size=size))
             self.assertFalse(mw.can_replay(meta, graph_size=size + 256))
+
+    def test_r_gt_w_c2_exact_parity_and_c1_joint_recall_upgrade(self):
+        with tempfile.TemporaryDirectory() as td:
+            constraint = _build_small_trie(Path(td))
+            # R = 3 valid roots {1, 3, 5}, choose beam_width W = 2 (so R > W).
+            beam_width = 2
+            vocab_size = 160
+            hidden_dim = 16
+            torch.manual_seed(19)
+            weight = torch.randn(vocab_size, hidden_dim, dtype=torch.float32)
+
+            # Craft hidden states so root 1 = +4.0, root 3 = +3.5, root 5 = +3.0 at D1,
+            # while root 5's child b=0 has a huge conditional logprob (+10.0) that beats
+            # roots 1 and 3 on two-level joint score!
+            # Standard W=2 beam search (and C2) prunes root 5 at D1; C1 rescues (a=5, b=0).
+            root_hidden = torch.randn(1, hidden_dim, dtype=torch.float32)
+            # Adjust weight rows 101, 103, 105 so dot(root_hidden, weight[100+c]) = desired
+            norm_sq = float((root_hidden[0] @ root_hidden[0]).item())
+            for code, target in ((1, 4.0), (3, 3.5), (5, 3.0)):
+                weight[100 + code] = (target / norm_sq) * root_hidden[0]
+
+            branch_hiddens = torch.randn(3, hidden_dim, dtype=torch.float32)
+            # Boost child code b=0 (token 108 = 100 + 8 + 0) strongly along branch 2 (root 5)
+            b2_norm_sq = float((branch_hiddens[2] @ branch_hiddens[2]).item())
+            weight[108] = (12.0 / b2_norm_sq) * branch_hiddens[2]
+
+            d3_by_ab = {
+                (a, b): torch.randn(vocab_size, dtype=torch.float32)
+                for a in (1, 3, 5)
+                for b in range(8)
+                if constraint.level1_masks[a, b].item()
+            }
+
+            root_logits = root_hidden @ weight.T
+            branch_logits_all = branch_hiddens @ weight.T
+
+            # 1) Native W=2 search (prunes R=3 -> W=2 at D1)
+            g_nat = BeamGroup(
+                beam_width=beam_width,
+                max_new_tokens=3,
+                device="cpu",
+                device_history=True,
+            )
+            g_nat.trie_prefix_codes = torch.empty((1, 0), dtype=torch.int64)
+            v1, t1 = constraint.topk_logprobs(
+                [root_logits], g_nat.trie_prefix_codes, 0, beam_width
+            )
+            sel1 = joint_select(
+                g_nat.frontier_cum_logprobs,
+                v1,
+                t1,
+                g_nat.stop_token_ids,
+                beam_width,
+                num_output_candidates=beam_width,
+            )
+            g_nat.advance_frontier(sel1, tick=1)
+            g_nat.trie_prefix_codes = constraint.advance_prefixes(
+                g_nat.trie_prefix_codes, sel1.parent_idx, sel1.next_tokens, 0
+            )
+            self.assertEqual(g_nat.trie_prefix_codes[:, 0].tolist(), [1, 3])
+            code_to_row = {1: 0, 3: 1, 5: 2}
+            d2_nat = torch.stack(
+                [
+                    branch_logits_all[code_to_row[a]]
+                    for a in g_nat.trie_prefix_codes[:, 0].tolist()
+                ]
+            )
+            v2, t2 = constraint.topk_logprobs(
+                [d2_nat], g_nat.trie_prefix_codes, 1, beam_width
+            )
+            sel2 = joint_select(
+                g_nat.frontier_cum_logprobs,
+                v2,
+                t2,
+                g_nat.stop_token_ids,
+                beam_width,
+                num_output_candidates=beam_width,
+            )
+            g_nat.advance_frontier(sel2, tick=2)
+            g_nat.trie_prefix_codes = constraint.advance_prefixes(
+                g_nat.trie_prefix_codes, sel2.parent_idx, sel2.next_tokens, 1
+            )
+            d3_nat = torch.stack(
+                [d3_by_ab[tuple(r)] for r in g_nat.trie_prefix_codes.tolist()]
+            )
+            v3, t3 = constraint.topk_logprobs(
+                [d3_nat], g_nat.trie_prefix_codes, 2, beam_width
+            )
+            fsel_nat = select_final_topk(
+                g_nat.frontier_cum_logprobs, v3, t3, beam_width
+            )
+            g_nat.advance_final_frontier(fsel_nat, tick=3)
+            self.assertTrue(g_nat.commit_pending())
+            res_nat = g_nat.finalize()
+
+            # 2) Arm C2 (fused_prefill_pruned): pre-LM-head prune R=3 -> W=2 under any root order
+            for order in ("sorted", "reverse", "perm:99"):
+                with envs.SGLANG_BEAM_ROOT_ORDER.override(order):
+                    rcodes = ordered_valid_root_codes(constraint)
+                order_map = [code_to_row[c] for c in rcodes.tolist()]
+                pruned_in = torch.cat([root_hidden, branch_hiddens[order_map]], dim=0)
+                z = torch.zeros(1, dtype=torch.int32)
+                plan = FusedPrefillPlan(
+                    entries=[
+                        FusedPrefillRequestEntry(
+                            req_idx=0,
+                            prompt_len=4,
+                            prefix_len=0,
+                            prompt_extend_len=4,
+                            prompt_q_start=0,
+                            prompt_q_end=4,
+                            branch_q_start=4,
+                            branch_q_end=7,
+                            num_branches=3,
+                            beam_width=beam_width,
+                            kept_branches=beam_width,
+                        )
+                    ],
+                    prompt_num_tokens=4,
+                    branch_num_tokens=3,
+                    total_num_tokens=7,
+                    root_codes=rcodes,
+                    root_tokens=rcodes + 100,
+                    prompt_last_indices=z.long(),
+                    logits_select_indices=torch.arange(4, dtype=torch.int64),
+                    trie_levels=torch.tensor([0, 1, 1, 1], dtype=torch.int64),
+                    prompt_cache_seqlens_int32=z,
+                    prompt_cu_seqlens_q=z,
+                    prompt_cu_seqlens_k=z,
+                    prompt_max_seqlen_q=4,
+                    prompt_max_seqlen_k=4,
+                    prompt_page_table=z.view(1, 1),
+                    branch_row_indices=z.view(1, 1),
+                    branch_context_slots=z,
+                    branch_context_cu_seqlens=z,
+                    branch_decode_slots=z.view(1, 1),
+                    branch_decode_lens=z,
+                    prune_before_lm_head=True,
+                    projected_output_rows=1 + beam_width,
+                )
+                kept_h, kept_lvl, sel_b_idx = preprune_fused_hidden_states_before_lm_head(
+                    pruned_states=pruned_in,
+                    plan=plan,
+                    weight=weight,
+                    token_start=100,
+                    codebook_size=8,
+                    project=lambda h, w: h @ w.T,
+                    transform=lambda l: l,
+                )
+                self.assertEqual(kept_h.shape[0], 1 + beam_width)
+                self.assertEqual(kept_lvl.tolist(), [0, 1, 1])
+                kept_logits = kept_h @ weight.T
+                active_rcodes = rcodes[sel_b_idx[0]]
+                rlp, rtok = root_logprobs_for_codes(
+                    constraint, kept_logits[:1], active_rcodes, None
+                )
+                g_c2 = BeamGroup(
+                    beam_width=beam_width,
+                    max_new_tokens=3,
+                    device="cpu",
+                    device_history=True,
+                )
+                g_c2.advance_frontier(
+                    SelectResult(
+                        next_tokens=rtok,
+                        parent_idx=torch.zeros_like(rtok),
+                        new_cum_logprobs=rlp,
+                        num_survivors=torch.tensor(beam_width, dtype=torch.int64),
+                        fin_tokens=torch.zeros_like(rtok),
+                        fin_parent_idx=torch.zeros_like(rtok),
+                        fin_cum_logprobs=torch.zeros_like(rlp),
+                        num_finished=torch.tensor(0, dtype=torch.int64),
+                    ),
+                    tick=1,
+                )
+                g_c2.trie_prefix_codes = active_rcodes.unsqueeze(1)
+                v2_c2, t2_c2 = constraint.topk_logprobs(
+                    [kept_logits[1:]], g_c2.trie_prefix_codes, 1, beam_width
+                )
+                sel2_c2 = joint_select(
+                    g_c2.frontier_cum_logprobs,
+                    v2_c2,
+                    t2_c2,
+                    g_c2.stop_token_ids,
+                    beam_width,
+                    num_output_candidates=beam_width,
+                )
+                g_c2.advance_frontier(sel2_c2, tick=1)
+                g_c2.trie_prefix_codes = constraint.advance_prefixes(
+                    g_c2.trie_prefix_codes, sel2_c2.parent_idx, sel2_c2.next_tokens, 1
+                )
+                d3_c2 = torch.stack(
+                    [d3_by_ab[tuple(r)] for r in g_c2.trie_prefix_codes.tolist()]
+                )
+                v3_c2, t3_c2 = constraint.topk_logprobs(
+                    [d3_c2], g_c2.trie_prefix_codes, 2, beam_width
+                )
+                fsel_c2 = select_final_topk(
+                    g_c2.frontier_cum_logprobs, v3_c2, t3_c2, beam_width
+                )
+                g_c2.advance_final_frontier(fsel_c2, tick=2)
+                self.assertTrue(g_c2.commit_pending())
+                res_c2 = g_c2.finalize()
+                self.assertEqual(
+                    [r.tokens for r in res_c2], [r.tokens for r in res_nat]
+                )
+                for rc, rn in zip(res_c2, res_nat):
+                    self.assertAlmostEqual(rc.cum_logprob, rn.cum_logprob, places=5)
+
+            # 3) Arm C1 (fused_prefill unpruned): evaluates all R=3 > W=2 roots in
+            # device_history without corrupting _device_tokens[:beam_width] and
+            # rescues root 5's high-scoring child (105, 108)!
+            rcodes_all = ordered_valid_root_codes(constraint)
+            rlp_all, rtok_all = root_logprobs_for_codes(
+                constraint, root_logits, rcodes_all, None
+            )
+            g_c1 = BeamGroup(
+                beam_width=beam_width,
+                max_new_tokens=3,
+                device="cpu",
+                device_history=True,
+            )
+            g_c1.advance_frontier(
+                SelectResult(
+                    next_tokens=rtok_all,
+                    parent_idx=torch.zeros_like(rtok_all),
+                    new_cum_logprobs=rlp_all,
+                    num_survivors=torch.tensor(3, dtype=torch.int64),
+                    fin_tokens=torch.zeros_like(rtok_all),
+                    fin_parent_idx=torch.zeros_like(rtok_all),
+                    fin_cum_logprobs=torch.zeros_like(rlp_all),
+                    num_finished=torch.tensor(0, dtype=torch.int64),
+                ),
+                tick=1,
+            )
+            g_c1.trie_prefix_codes = rcodes_all.unsqueeze(1)
+            v2_c1, t2_c1 = constraint.topk_logprobs(
+                [branch_logits_all], g_c1.trie_prefix_codes, 1, beam_width
+            )
+            sel2_c1 = joint_select(
+                g_c1.frontier_cum_logprobs,
+                v2_c1,
+                t2_c1,
+                g_c1.stop_token_ids,
+                beam_width,
+                num_output_candidates=beam_width,
+            )
+            g_c1.advance_frontier(sel2_c1, tick=1)
+            g_c1.trie_prefix_codes = constraint.advance_prefixes(
+                g_c1.trie_prefix_codes, sel2_c1.parent_idx, sel2_c1.next_tokens, 1
+            )
+            # Root 5 (code 5, token 105) was rank-3 at D1 (> W=2), yet C1 rescues (5, 0)!
+            self.assertIn([5, 0], g_c1.trie_prefix_codes.tolist())
+            d3_c1 = torch.stack(
+                [d3_by_ab[tuple(r)] for r in g_c1.trie_prefix_codes.tolist()]
+            )
+            v3_c1, t3_c1 = constraint.topk_logprobs(
+                [d3_c1], g_c1.trie_prefix_codes, 2, beam_width
+            )
+            fsel_c1 = select_final_topk(
+                g_c1.frontier_cum_logprobs, v3_c1, t3_c1, beam_width
+            )
+            g_c1.advance_final_frontier(fsel_c1, tick=2)
+            self.assertTrue(g_c1.commit_pending())
+            res_c1 = g_c1.finalize()
+            # Verify first token of rescued beam is strictly 105 (proving _commit_step
+            # kept all R=3 D1 tokens rather than truncating to beam_width=2!)
+            self.assertTrue(any(r.tokens[:2] == [105, 108] for r in res_c1))
 
 
 if __name__ == "__main__":

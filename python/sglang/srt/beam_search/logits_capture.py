@@ -120,10 +120,14 @@ def capture_pre_sample_logits(
         if fused_plan is not None:
             logits = logits_output.next_token_logits
             normalizer = logits_output.beam_normalizer
-            stride = 1 + fused_plan.entries[0].num_branches
+            expected_rows = (
+                fused_plan.projected_output_rows
+                if fused_plan.projected_output_rows > 0
+                else sum(1 + e.num_branches for e in fused_plan.entries)
+            )
             bs = len(batch.reqs)
-            assert logits.shape[0] == bs * stride, (
-                f"Fused prefill logits rows {logits.shape[0]} != {bs} * {stride}"
+            assert logits.shape[0] == expected_rows, (
+                f"Fused prefill logits rows {logits.shape[0]} != {expected_rows}"
             )
             logits_output.beam = BeamLogitsCapture(
                 leader_logits=logits,

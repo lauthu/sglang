@@ -48,6 +48,7 @@ from sglang.srt.beam_search.first_level_opt import (
     TELEMETRY,
     augment_schedule_batch_for_fused_prefill,
     is_compact_d2_enabled,
+    is_fused_prefill_enabled,
     ordered_valid_root_codes,
     root_logprobs_for_codes,
     should_fuse_prefill_batch,
@@ -247,9 +248,16 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     f"{config.num_codebooks}; got {max_new_tokens}."
                 )
             # Trie groups always decode max_new_tokens steps, so this bound is exact.
+            num_valid_roots = self.trie_constraint.level_cardinalities[0]
+            fused_extra = (
+                max(0, num_valid_roots - beam_width)
+                if is_fused_prefill_enabled(self.trie_constraint) and max_new_tokens >= 2
+                else 0
+            )
             required_kv_slots = (
                 prompt_len
                 + beam_width * max(max_new_tokens - 1, 0)
+                + fused_extra
                 + self.token_to_kv_pool_allocator.page_size
             )
             if required_kv_slots >= self.token_to_kv_pool_allocator.size:
@@ -289,6 +297,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 dtype=torch.int64,
                 device=self.req_to_token_pool.device,
             )
+            if is_fused_prefill_enabled(self.trie_constraint) and max_new_tokens >= 2:
+                group.transient_fused_extra_slots = max(
+                    0, self.trie_constraint.level_cardinalities[0] - beam_width
+                )
         group.leader = req
         group.prompt_len = prompt_len
 
@@ -587,19 +599,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         *,
         tick: int,
     ) -> None:
-        """Arm C: consume the 1 + R logits rows from the single fused prefill
-        forward, perform exact two-level selection (D1 roots + D2 global top-k),
-        bind the selected branch KV slots at position P, and advance straight to D3."""
+        # Consumes fused prefill logits over all R roots (C1) or top-W roots (C2),
+        # binds surviving position-P KV slots, and advances straight to D3.
         assert self.trie_constraint is not None
         group: BeamGroup = req.beam_group
         entry = fused_plan.entries[req_idx]
         num_roots = entry.num_branches
-        stride = 1 + num_roots
-        row_base = req_idx * stride
+        kept_roots = (
+            entry.kept_branches if entry.kept_branches > 0 else num_roots
+        )
+        row_base = sum(
+            1 + (e.kept_branches if e.kept_branches > 0 else e.num_branches)
+            for e in fused_plan.entries[:req_idx]
+        )
+        row_end = row_base + 1 + kept_roots
 
         capture = logits_output.beam
         root_piece = capture.leader_logits[row_base : row_base + 1]
-        branch_piece = capture.leader_logits[row_base + 1 : row_base + stride]
+        branch_piece = capture.leader_logits[row_base + 1 : row_end]
         root_norm = (
             None
             if capture.leader_normalizer is None
@@ -608,12 +625,21 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         branch_norm = (
             None
             if capture.leader_normalizer is None
-            else [capture.leader_normalizer[row_base + 1 : row_base + stride]]
+            else [capture.leader_normalizer[row_base + 1 : row_end]]
         )
 
-        root_codes = fused_plan.root_codes
+        if (
+            fused_plan.prune_before_lm_head
+            and fused_plan.selected_branch_indices is not None
+        ):
+            sel_branch_idx = fused_plan.selected_branch_indices[req_idx]
+            active_root_codes = fused_plan.root_codes[sel_branch_idx]
+        else:
+            sel_branch_idx = None
+            active_root_codes = fused_plan.root_codes
+
         root_logprobs, root_tokens = root_logprobs_for_codes(
-            self.trie_constraint, root_piece, root_codes, root_norm
+            self.trie_constraint, root_piece, active_root_codes, root_norm
         )
         zero_parent = torch.zeros_like(root_tokens)
         sel_d1 = SelectResult(
@@ -621,7 +647,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             parent_idx=zero_parent,
             new_cum_logprobs=root_logprobs,
             num_survivors=torch.full(
-                (), num_roots, dtype=torch.int64, device=root_tokens.device
+                (), kept_roots, dtype=torch.int64, device=root_tokens.device
             ),
             fin_tokens=torch.zeros_like(root_tokens),
             fin_parent_idx=torch.zeros_like(zero_parent),
@@ -629,7 +655,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             num_finished=torch.zeros((), dtype=torch.int64, device=root_tokens.device),
         )
         group.advance_frontier(sel_d1, tick)
-        group.trie_prefix_codes = root_codes.unsqueeze(1)
+        group.trie_prefix_codes = active_root_codes.unsqueeze(1)
         self._maybe_dump_diagnostic_d1(
             req, group, root_logprobs.unsqueeze(0), root_tokens.unsqueeze(0)
         )
@@ -649,14 +675,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         self._spawn_member_rows(group, req)
         group.set_active_width(group.beam_width)
 
-        # Bind the 1,800 surviving beams' position-P KV slots from the R branch slots,
-        # and stage unreferenced branch slots as orphans for deferred reclaim.
+        # Bind the W surviving beams' position-P KV slots from the R branch slots,
+        # and stage all unreferenced branch slots (including the R - W pre-pruned
+        # branches in C2) as orphans for deferred reclaim.
         req_branch_slots = branch_cache_loc[
             req_idx * num_roots : (req_idx + 1) * num_roots
         ].to(torch.int32)
         old_map = req_branch_slots.unsqueeze(1)
         assert parent_idx_d2 is not None
-        new_map = old_map[parent_idx_d2]
+        phys_parent_idx = (
+            parent_idx_d2
+            if sel_branch_idx is None
+            else sel_branch_idx[parent_idx_d2]
+        )
+        new_map = old_map[phys_parent_idx]
         p_len = group.prompt_len
         self.req_to_token_pool.req_to_token[group.all_rows, p_len : p_len + 1] = new_map
         group.slots_allocated += num_roots
@@ -664,13 +696,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
         # Advance leader lengths for the fused D1+D2 token step: prompt KV [0, P)
         # stays untouched for checkpoint_kv_cache (which reads req.extend_end == P),
-        # while position P is now committed across all 1,800 beam rows for D3.
+        # while position P is now committed across all W beam rows for D3.
         req.kv.allocate_decode(1)
         req.output_ids.append(0)
         req.output_ids.append(0)
 
         self._stash_next_tokens(group.all_rows, next_tokens_d2)
-        TELEMETRY.counts["d1.finite_rows"] += num_roots
+        TELEMETRY.counts["d1.finite_rows"] += kept_roots
         TELEMETRY.counts["d2.fused_in_prefill.reqs"] += 1
 
     def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:

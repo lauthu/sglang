@@ -144,6 +144,25 @@ def compute_beam_trie_logits(
     def transform(logits: torch.Tensor) -> torch.Tensor:
         return _transform_logits(processor, logits)
 
+    fused_plan = logits_metadata.beam_fused_prefill_plan
+    if fused_plan is not None and fused_plan.prune_before_lm_head:
+        from sglang.srt.beam_search.first_level_opt import (
+            preprune_fused_hidden_states_before_lm_head,
+        )
+
+        hidden_states, depths, selected_branch_indices = (
+            preprune_fused_hidden_states_before_lm_head(
+                pruned_states=hidden_states,
+                plan=fused_plan,
+                weight=lm_head.weight,
+                token_start=output_head.config.token_start_for_depth(0),
+                codebook_size=output_head.config.codebook_size,
+                project=project,
+                transform=transform,
+            )
+        )
+        fused_plan.selected_branch_indices = selected_branch_indices
+
     head_output = output_head.project_mixed(
         hidden_states,
         lm_head.weight,

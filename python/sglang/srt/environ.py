@@ -808,7 +808,7 @@ class Envs:
     # Tokens per request the beam graphs hold; needed when the model has no trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
     # First-level beam execution mode: "native" (Arm A), "compact_d2" (Arm B),
-    # or "fused_prefill" (Arm C).
+    # "fused_prefill" (Arm C / C1), or "fused_prefill_pruned" (Arm C2).
     SGLANG_BEAM_FIRST_LEVEL_MODE = EnvStr("native")
     # Root code ordering for compact_d2 / fused_prefill ("sorted", "reverse", "perm:<seed>").
     SGLANG_BEAM_ROOT_ORDER = EnvStr("sorted")
