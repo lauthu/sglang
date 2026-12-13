@@ -58,6 +58,7 @@ from sglang.srt.beam_search.joint_select import (
     joint_select,
     select_final_topk,
 )
+from sglang.srt.beam_search.mega_selection import mega_selection_enabled
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
@@ -150,12 +151,16 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def __post_init__(self) -> None:
         self._use_fast_vocab_selection = envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        use_mega = (
+            mega_selection_enabled()
+            and torch.device(self.req_to_token_pool.device).type == "cuda"
+        )
         config = get_beam_trie_config(self.model_config)
         if config is not None:
             self.trie_constraint = BeamTrieConstraint.load(
                 config, self.req_to_token_pool.device
             )
-            if envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get():
+            if use_mega:
                 from sglang.srt.beam_search.mega_selection import MegaBeamSelector
 
                 self._mega_selector = MegaBeamSelector(self.trie_constraint)
@@ -165,10 +170,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
 
                 self._trie_selection_graph_cache = TrieSelectionGraphCache()
-        elif (
-            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
-            and self.model_config.vocab_size > 0
-        ):
+        elif use_mega and self.model_config.vocab_size > 0:
             from sglang.srt.beam_search.mega_selection import MegaVocabBeamSelector
 
             self._mega_selector = MegaVocabBeamSelector(self.model_config.vocab_size)
@@ -571,6 +573,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             ):
                 continue
             entries_by_step.setdefault(selector.next_step(group), []).append(gi)
+        leader_logits, leader_norm = capture.leader_logits, capture.leader_normalizer
+        tail_logits, tail_norm = capture.tail_logits, capture.tail_normalizer
+        if not selector.is_trie and len(entries_by_step) > 1:
+            from sglang.kernels.ops.sampling.mega_vocab_select import (
+                prepare_vocab_logits_and_stats,
+            )
+
+            # A fallback projection supplies no per-tile maxima. Compute them once
+            # for the whole capture, even if different KV lengths need separate launches.
+            leader_logits, leader_norm, tail_logits, tail_norm = (
+                prepare_vocab_logits_and_stats(
+                    leader_logits, leader_norm, tail_logits, tail_norm
+                )
+            )
         for step, entry_ids in entries_by_step.items():
             groups = [tail.entries[gi].group for gi in entry_ids]
             all_rows = (
@@ -581,11 +597,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             results, next_tokens = selector.select(
                 step,
                 groups,
-                leader_logits=capture.leader_logits,
-                leader_normalizer=capture.leader_normalizer,
+                leader_logits=leader_logits,
+                leader_normalizer=leader_norm,
                 leader_rows=entry_ids,
-                tail_logits=capture.tail_logits,
-                tail_normalizer=capture.tail_normalizer,
+                tail_logits=tail_logits,
+                tail_normalizer=tail_norm,
                 tail_starts=[tail.entries[gi].start for gi in entry_ids],
                 req_to_token=self.req_to_token_pool.req_to_token,
                 all_rows=all_rows,

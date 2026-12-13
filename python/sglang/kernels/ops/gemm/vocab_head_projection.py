@@ -29,7 +29,6 @@ import math
 from typing import Optional, Tuple
 
 import torch
-from quack.epilogue.ops import ColVecReduce, OnlineLSEReduce
 
 from sglang.kernels.ops.gemm.trie_head_projection import (
     LM_HEAD_TILE_N,
@@ -41,15 +40,13 @@ from sglang.kernels.ops.gemm.trie_head_projection import (
 
 
 @functools.cache
-def _build_vocab_stage1_mod(has_scale: bool, has_softcap: bool):
+def _build_vocab_stage1_mod(has_scale: bool, has_softcap: bool, check_oob: bool):
     return build_lm_head_epilogue_mod(
-        outs={
-            "lse": OnlineLSEReduce("lse"),
-            "tile_max": ColVecReduce("tile_max", combine="max"),
-        },
-        out_keys=("D", "lse", "tile_max"),
+        outs={},
+        out_keys=("D",),
         has_scale=has_scale,
         has_softcap=has_softcap,
+        check_oob=check_oob,
     )
 
 
@@ -93,19 +90,18 @@ def fused_vocab_head_project(
         )
 
     n_tiles = math.ceil(vocab_size / LM_HEAD_TILE_N)
-    lse_partials = torch.empty(
-        (num_rows, n_tiles), dtype=torch.float32, device=hidden_states.device
+    tile_stats = torch.empty(
+        (num_rows, n_tiles), dtype=torch.int64, device=hidden_states.device
     )
-    tile_max = torch.empty(
-        (num_rows, n_tiles), dtype=torch.float32, device=hidden_states.device
+    mod = _build_vocab_stage1_mod(
+        has_scale, has_softcap, check_oob=vocab_size % LM_HEAD_TILE_N != 0
     )
-    mod = _build_vocab_stage1_mod(has_scale, has_softcap)
     launch_lm_head_gemm(
         mod,
         hidden_states,
         weight[:vocab_size],
         logits,
-        {"lse": lse_partials, "tile_max": tile_max},
+        {"tile_stats": tile_stats},
         logit_scale=logit_scale,
         softcap=softcap,
     )
@@ -113,5 +109,5 @@ def fused_vocab_head_project(
     norm_and_tmax = torch.empty(
         (num_rows, 2 + n_tiles), dtype=torch.float32, device=hidden_states.device
     )
-    compiled_merge_lse(n_tiles, True)(lse_partials, tile_max, norm_and_tmax)
+    compiled_merge_lse(n_tiles, True)(tile_stats, norm_and_tmax)
     return logits, norm_and_tmax

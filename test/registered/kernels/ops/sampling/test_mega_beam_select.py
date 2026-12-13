@@ -26,7 +26,6 @@ from sglang.kernels.ops.gemm.vocab_head_projection import (
     fused_vocab_head_projection_supported,
 )
 from sglang.kernels.ops.sampling.mega_beam_select import (
-    _compile_trie_bookends,
     cutedsl_select_trie_beams,
 )
 from sglang.kernels.ops.sampling.mega_vocab_select import (
@@ -48,7 +47,7 @@ TOKEN_START = 1000
 
 class TestMegaBeamSelect(CustomTestCase):
     def setUp(self):
-        if not torch.cuda.is_available():
+        if not torch.cuda.is_available() or torch.version.hip is not None:
             self.skipTest("CUDA is required")
 
     def test_stage1_projection_and_transforms(self):
@@ -127,6 +126,47 @@ class TestMegaBeamSelect(CustomTestCase):
             self.assertTrue(
                 torch.allclose(norm[:, 0] + norm[:, 1], ref_c_lse, atol=2e-3, rtol=1e-3)
             )
+
+    def test_stage1_concurrent_projections_use_independent_counters(self):
+        if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
+            self.skipTest("CuTe-DSL Stage-1 targets SM90, SM100, and SM120")
+
+        # On SM90 the dynamic scheduler advances a mutable tile counter. A
+        # shared counter lets streams consume each other's work assignments.
+        torch.manual_seed(18)
+        x = torch.randn((384, 1024), dtype=torch.bfloat16, device="cuda")
+        w = torch.randn((32768, 1024), dtype=torch.bfloat16, device="cuda")
+        depths = torch.zeros(256, dtype=torch.int64, device="cuda")
+
+        def project_trie():
+            return fused_trie_head_project(
+                x[:256],
+                w,
+                depths,
+                vocab_size=16384,
+                token_start=TOKEN_START,
+                codebook_size=256,
+                num_codebooks=3,
+            )
+
+        def project_vocab():
+            out = torch.full((384, 32768), torch.nan, dtype=x.dtype, device=x.device)
+            return fused_vocab_head_project(x, w, vocab_size=32768, out_logits=out)
+
+        expected = [project_trie(), project_vocab()]
+        streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+        for stream in streams:
+            stream.wait_stream(torch.cuda.current_stream())
+        for _ in range(4):
+            with torch.cuda.stream(streams[0]):
+                trie = project_trie()
+            with torch.cuda.stream(streams[1]):
+                vocab = project_vocab()
+            for stream in streams:
+                torch.cuda.current_stream().wait_stream(stream)
+            for got, ref in zip((trie, vocab), expected, strict=True):
+                self.assertTrue(torch.equal(got[0], ref[0]))
+                self.assertTrue(torch.equal(got[1], ref[1]))
 
     def test_stage2_dense_mixed_widths_and_kv_remap(self):
         torch.manual_seed(1)
@@ -247,9 +287,10 @@ class TestMegaBeamSelect(CustomTestCase):
     def test_ties_and_fewer_valid_candidates_than_width(self):
         torch.manual_seed(2)
         size, width = 256, 256
-        # Only 6 valid children total across all 256 parent rows -> 250 must be -inf fallback!
+        # Six finite children. One additional on-trie token is masked by the model.
         masks = torch.zeros((size, size), dtype=torch.bool, device="cuda")
         masks[0, 17] = True
+        masks[0, 18] = True
         masks[1, 42] = True
         pref = torch.full((width, 1), 2, dtype=torch.int64, device="cuda")
         pref[:3, 0] = 0
@@ -257,6 +298,8 @@ class TestMegaBeamSelect(CustomTestCase):
 
         lead_logits = torch.zeros((1, size), dtype=torch.float32, device="cuda")
         tail_logits = torch.zeros((width - 1, size), dtype=torch.float32, device="cuda")
+        lead_logits[0, 18] = -torch.inf
+        tail_logits[:2, 18] = -torch.inf
         lead_norm = torch.zeros((1, 2), dtype=torch.float32, device="cuda")
         tail_norm = torch.zeros((width - 1, 2), dtype=torch.float32, device="cuda")
         cum = torch.zeros(width, dtype=torch.float32, device="cuda")
@@ -594,6 +637,138 @@ class TestMegaBeamSelect(CustomTestCase):
         ref_lse = -torch.log(torch.tensor(float(vocab), device="cuda"))
         self.assertTrue(torch.allclose(got_tie.cum_logprobs, ref_lse, atol=5e-6))
 
+    def test_trie_prefill_ranks_raw_logits_before_normalizing(self):
+        # The lower row has three distinct BF16 logits that tie after normalization.
+        # Group order differs from leader row order and the second width exceeds C.
+        logits = torch.tensor(
+            [[1.0, 0.0, 2.0, 6.0], [0.0, 2**-24, 2**-23, 6.0]],
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        norm = torch.tensor([[1.0, 7.0], [0.0, 9.0]], device="cuda")
+        mask = torch.tensor([[True, True, True, False]], device="cuda")
+        got = cutedsl_select_trie_beams(
+            leader_logits=logits,
+            leader_normalizer=norm,
+            leader_rows=[1, 0],
+            beam_widths=[2, 5],
+            cum_logprobs=torch.tensor([0.0, -1.0], device="cuda"),
+            prefix_codes=torch.empty((2, 0), dtype=torch.int64, device="cuda"),
+            depth=0,
+            codebook_size=4,
+            token_start=TOKEN_START,
+            final=False,
+            child_masks=mask,
+        )
+        self.assertEqual((got.tokens - TOKEN_START).tolist(), [2, 1, 2, 0, 1, 0, 2])
+        self.assertTrue(torch.equal(got.prefix_codes[:, 0], got.tokens - TOKEN_START))
+        self.assertEqual(
+            got.cum_logprobs.tolist(),
+            [-9.0, -9.0, -7.0, -8.0, -9.0, -torch.inf, -torch.inf],
+        )
+
+    def test_decode_leader_outside_tail_rows(self):
+        # Only the last leader in a mixed batch has a beam tail.
+        logits = torch.zeros((129, 256), dtype=torch.float32, device="cuda")
+        logits[-1, 10] = 5
+        tail = torch.zeros((1, 256), dtype=torch.float32, device="cuda")
+        tail[0, 21] = 5
+        kwargs = dict(
+            leader_logits=logits,
+            leader_rows=[128],
+            tail_logits=tail,
+            tail_starts=[0],
+            beam_widths=[2],
+            cum_logprobs=torch.tensor([0.0, -0.25], device="cuda"),
+            final=True,
+        )
+        vocab = cutedsl_select_vocab_beams(**kwargs)
+        trie = cutedsl_select_trie_beams(
+            **kwargs,
+            leader_normalizer=compute_vocab_row_stats(logits)[:, :2],
+            tail_normalizer=compute_vocab_row_stats(tail)[:, :2],
+            prefix_codes=torch.zeros((2, 1), dtype=torch.int64, device="cuda"),
+            depth=1,
+            codebook_size=256,
+            token_start=TOKEN_START,
+            child_masks=torch.ones((256, 256), dtype=torch.bool, device="cuda"),
+        )
+        self.assertEqual(vocab.tokens.tolist(), [10, 21])
+        self.assertEqual((trie.tokens - TOKEN_START).tolist(), [10, 21])
+        for result in (vocab, trie):
+            self.assertEqual(result.parent_idx.tolist(), [0, 1])
+
+    def test_vocab_cutoff_ties_respect_token_ids_across_tiles(self):
+        # Tile 2 has the largest maximum and expands first. Its zero scores
+        # must not displace lower token IDs from the two earlier tiles.
+        logits = torch.zeros((4, 384), dtype=torch.float32, device="cuda")
+        logits[0, 256] = 1
+        cum = torch.tensor([0.0, -100.0, -100.0, -100.0], device="cuda")
+        for first_step in (True, False):
+            with self.subTest(first_step=first_step):
+                got = cutedsl_select_vocab_beams(
+                    leader_logits=logits[:1],
+                    leader_rows=[0],
+                    tail_logits=None if first_step else logits[1:],
+                    tail_starts=None if first_step else [0],
+                    beam_widths=[4],
+                    cum_logprobs=cum[:1] if first_step else cum,
+                    first_step=first_step,
+                    final=False,
+                    stop_token_ids=[torch.tensor([0], device="cuda")],
+                )
+                self.assertEqual(got.tokens.tolist(), [256, 1, 2, 3])
+                self.assertEqual(got.parent_idx.tolist(), [0] * 4)
+                self.assertEqual(got.num_finished.tolist(), [1])
+                self.assertEqual(got.fin_tokens[0].item(), 0)
+
+    def test_vocab_prefill_ranks_before_normalization(self):
+        # The 128 raw logits are distinct but round to one log probability.
+        logits = torch.arange(128, dtype=torch.float32, device="cuda") * 2**-30
+        got = cutedsl_select_vocab_beams(
+            leader_logits=torch.stack([torch.zeros_like(logits), logits]),
+            leader_rows=[1],
+            beam_widths=[2],
+            cum_logprobs=torch.zeros(1, device="cuda"),
+            first_step=True,
+            final=False,
+            stop_token_ids=[torch.arange(4, device="cuda")],
+        )
+        self.assertEqual(got.num_survivors.tolist(), [2])
+        self.assertEqual(got.num_finished.tolist(), [0])
+        self.assertEqual(got.tokens.tolist(), [127, 126])
+        torch.testing.assert_close(
+            got.cum_logprobs, logits.log_softmax(0)[got.tokens], rtol=0, atol=1e-6
+        )
+
+    def test_stage1_common_logit_shift_preserves_parent_order(self):
+        if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
+            self.skipTest("CuTe-DSL Stage-1 targets SM90, SM100, and SM120")
+
+        # Row 1 is row 0 plus 256. Rounding absolute LSE to FP32 before
+        # subtracting the max reverses the ranking of these two parents.
+        x = torch.eye(128, 1024, dtype=torch.bfloat16, device="cuda")
+        w = torch.zeros_like(x)
+        w[:, 0], w[0, 0] = -4, 0
+        w[:, 1], w[1, 1] = 252, 256
+        logits, vocab_stats = fused_vocab_head_project(x, w, vocab_size=128)
+        _, trie_stats = fused_trie_head_project(
+            x,
+            w,
+            torch.zeros(128, dtype=torch.int64, device="cuda"),
+            vocab_size=128,
+            token_start=0,
+            codebook_size=32,
+            num_codebooks=3,
+        )
+        maxima = logits[:2].float().amax(1)
+        cum = torch.tensor([-1.0, -1.000008], device="cuda")
+        ref = cum - torch.logsumexp(logits[:2].float() - maxima[:, None], dim=1)
+        for stats in (vocab_stats, trie_stats):
+            got = cum + ((maxima - stats[:2, 0]) - stats[:2, 1])
+            self.assertEqual(got.argmax().item(), ref.argmax().item())
+            torch.testing.assert_close(got, ref, atol=1e-6, rtol=0)
+
     def test_vocab_compile_cache_stays_constant_across_128_kv_steps(self):
         """Advancing `kv_len` across 128 decode steps must reuse a single compiled bookend
         pair rather than triggering O(max_new_tokens) CuTe-DSL JIT recompilations."""
@@ -606,8 +781,8 @@ class TestMegaBeamSelect(CustomTestCase):
         kv_rows = torch.arange(width, dtype=torch.int64, device="cuda")
 
         _compile_vocab_bookends.cache_clear()
-        for kv_len in (1, 2, 3, 4, 32, 64, 127):
-            cutedsl_select_vocab_beams(
+        for kv_len in range(1, max_steps + 1):
+            got = cutedsl_select_vocab_beams(
                 leader_logits=logits[:1],
                 leader_rows=[0],
                 tail_logits=logits[1:],
@@ -622,7 +797,12 @@ class TestMegaBeamSelect(CustomTestCase):
                 kv_len=kv_len,
             )
         self.assertEqual(_compile_vocab_bookends.cache_info().currsize, 1)
-        _ = _compile_trie_bookends.cache_info()
+        self.assertEqual(_compile_vocab_bookends.cache_info().misses, 1)
+        # Earlier iterations did not touch this column. Check that the cached
+        # kernel uses the runtime length for the last copy.
+        last = 8 + max_steps - 1
+        expected = got.parent_idx * table.shape[1] + last
+        self.assertTrue(torch.equal(table[:, last], expected))
 
     def test_unaligned_dense_codebook_c129_cross_tile_winner(self):
         """Dense codebook_size not divisible by 16 (`C=129, W=32, depth=1`) must not drop
@@ -746,6 +926,8 @@ class TestMegaBeamSelect(CustomTestCase):
         s1 = torch.cuda.Stream()
         s2 = torch.cuda.Stream()
         s3 = torch.cuda.Stream()
+        for stream in (s1, s2, s3):
+            stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s1):
             r1 = cutedsl_select_vocab_beams(
                 leader_logits=tie_logits[:1],
@@ -793,6 +975,11 @@ class TestMegaBeamSelect(CustomTestCase):
 
         # Verify rank-1 (`s1`) and rank-2 (`s2`) produce bit-identical tokens, parents,
         # finished/survivor counts, and `req_to_token` KV tables on > 256 ties + EOS!
+        expected_stops = stops[0].tolist()
+        live = [i for i in range(2 * w_rank) if i not in expected_stops]
+        self.assertEqual(r1.tokens.tolist(), live[:w_rank])
+        self.assertEqual(r1.num_finished.tolist(), [len(expected_stops)])
+        self.assertEqual(r1.fin_tokens[: len(expected_stops)].tolist(), expected_stops)
         self.assertTrue(torch.equal(r1.tokens, r2.tokens))
         self.assertTrue(torch.equal(r1.parent_idx, r2.parent_idx))
         self.assertTrue(torch.equal(r1.num_survivors, r2.num_survivors))

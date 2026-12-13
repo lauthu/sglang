@@ -22,11 +22,11 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
+from sglang.srt.beam_search.mega_selection import mega_selection_enabled
 from sglang.srt.beam_search.trie_config import (
     TrieOutputHeadConfig,
     get_beam_trie_config,
 )
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_cpu, is_npu
 from sglang.srt.utils.device import async_h2d
 
@@ -123,7 +123,10 @@ def compute_beam_trie_logits(
     logits_metadata: LogitsMetadata,
 ) -> Optional[BeamTrieHeadOutput]:
     """Compact SID logits for trie decode rows; None runs the dense path."""
-    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+    from sglang.srt.layers.logits_processor import (
+        LogitsProcessor,
+        should_apply_lm_head_quant_method,
+    )
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     output_head = processor.beam_trie_output_head
@@ -139,11 +142,15 @@ def compute_beam_trie_logits(
         raise RuntimeError("Per-row beam trie depths must match the LM-head input rows")
     assert not processor.do_tensor_parallel_all_gather
 
-    if (
-        envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
-        and not processor.use_fp32_lm_head
-        and not processor.use_fp32_lm_head_output
+    use_mega = mega_selection_enabled() and hidden_states.is_cuda
+    if use_mega and (
+        type(processor) is not LogitsProcessor
+        or processor.use_fp32_lm_head_output
+        or (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
     ):
+        # Only the model's dense path can apply custom transforms and output dtypes.
+        return None
+    if use_mega and not processor.use_fp32_lm_head:
         from sglang.kernels.ops.gemm.trie_head_projection import (
             fused_trie_head_project,
             fused_trie_head_projection_supported,

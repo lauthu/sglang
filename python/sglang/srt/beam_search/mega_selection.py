@@ -25,19 +25,11 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, Union
 import msgspec
 import torch
 
-from sglang.kernels.ops.sampling.mega_beam_select import (
-    MAX_DENSE_CODEBOOK_SIZE,
-    MAX_SPARSE_CODEBOOK_SIZE,
-    cutedsl_select_trie_beams,
-)
-from sglang.kernels.ops.sampling.mega_vocab_select import (
-    MAX_VOCAB_BEAM_WIDTH,
-    cutedsl_select_vocab_beams,
-)
 from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
+from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
@@ -46,13 +38,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def mega_selection_enabled() -> bool:
+    """Check the backend before importing CuTe DSL. HIP tensors also report is_cuda."""
+    return (
+        envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+        and torch.version.hip is None
+        and is_cuda()
+    )
+
+
 def can_fuse_beam_vocab_logits(
     processor: LogitsProcessor, logits_metadata: LogitsMetadata
 ) -> bool:
     """Lightweight pre-dispatch check for fused non-trie Stage-1 LM-head projection."""
+    from sglang.srt.layers.logits_processor import LogitsProcessor
+
     return (
         logits_metadata.logits_in_lm_head_dtype
-        and envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
+        and mega_selection_enabled()
+        # Subclasses may mask padding, rescale logits, or override the projection.
+        and type(processor) is LogitsProcessor
         and not logits_metadata.forward_mode.is_target_verify()
         and processor.beam_trie_output_head is None
         and not processor.do_tensor_parallel_all_gather
@@ -74,8 +79,10 @@ def beam_vocab_logits(
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     if (
-        not can_fuse_beam_vocab_logits(processor, logits_metadata)
+        not hidden_states.is_cuda
+        or not can_fuse_beam_vocab_logits(processor, logits_metadata)
         or not isinstance(lm_head, VocabParallelEmbedding)
+        or (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
         or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
     ):
         return None
@@ -187,6 +194,8 @@ class MegaBeamSelector:
     is_trie: bool = True
 
     def __init__(self, trie: BeamTrieConstraint) -> None:
+        from sglang.kernels.ops.sampling.mega_beam_select import trie_decode_width_limit
+
         self._trie = trie
         codebook_size = trie.config.codebook_size
         self._child_masks = [
@@ -204,16 +213,21 @@ class MegaBeamSelector:
             if trie.level2_sparse is not None
             else None
         )
-        self._dense_fits = codebook_size <= MAX_DENSE_CODEBOOK_SIZE
-        self._sparse_fits = codebook_size <= MAX_SPARSE_CODEBOOK_SIZE
+        self._dense_width_limit = trie_decode_width_limit(codebook_size)
+        self._sparse_width_limit = (
+            trie_decode_width_limit(codebook_size, trie.level2_sparse.max_children)
+            if trie.level2_sparse is not None
+            else 0
+        )
         self._no_finish = _NoFinishFieldsCache()
 
     def can_select(self, group: BeamGroup) -> bool:
         depth = group.num_generated
         if self._child_masks[depth] is not None:
-            return self._dense_fits
+            # Prefill expands only the leader row, regardless of output width.
+            return (1 if depth == 0 else group.beam_width) <= self._dense_width_limit
         if depth == 2 and self._sparse_level2 is not None:
-            return self._sparse_fits
+            return group.beam_width <= self._sparse_width_limit
         return False
 
     def next_step(self, group: BeamGroup) -> MegaSelectStep:
@@ -254,6 +268,10 @@ class MegaBeamSelector:
         req_to_token: Optional[torch.Tensor] = None,
         all_rows: Optional[torch.Tensor] = None,
     ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
+        from sglang.kernels.ops.sampling.mega_beam_select import (
+            cutedsl_select_trie_beams,
+        )
+
         assert leader_normalizer is not None
         if len(groups) == 1:
             (group,) = groups
@@ -330,12 +348,18 @@ class MegaVocabBeamSelector:
     is_trie: bool = False
 
     def __init__(self, vocab_size: int) -> None:
+        from sglang.kernels.ops.sampling.mega_vocab_select import (
+            MAX_VOCAB_BEAM_WIDTH,
+        )
+
         self._vocab_size = int(vocab_size)
+        # Token IDs are encoded as parent * vocab_size + token in int32.
+        self._width_limit = min(MAX_VOCAB_BEAM_WIDTH, (2**31 - 1) // vocab_size)
         self._no_finish = _NoFinishFieldsCache()
 
     def can_select(self, group: BeamGroup) -> bool:
         return (
-            group.beam_width <= MAX_VOCAB_BEAM_WIDTH
+            group.beam_width <= self._width_limit
             and 2 * group.beam_width <= self._vocab_size
         )
 
@@ -380,6 +404,10 @@ class MegaVocabBeamSelector:
         req_to_token: Optional[torch.Tensor] = None,
         all_rows: Optional[torch.Tensor] = None,
     ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
+        from sglang.kernels.ops.sampling.mega_vocab_select import (
+            cutedsl_select_vocab_beams,
+        )
+
         cum_logprobs = (
             groups[0].frontier_cum_logprobs
             if len(groups) == 1

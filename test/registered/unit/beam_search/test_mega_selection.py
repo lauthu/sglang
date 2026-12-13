@@ -15,14 +15,19 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.beam_search.batch_tail import BeamTail, BeamTailEntry
 from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.beam_search.forward_inputs import asks_logits_in_lm_head_dtype
 from sglang.srt.beam_search.joint_select import FinalSelect
-from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
+from sglang.srt.beam_search.logits_capture import (
+    BeamLogitsCapture,
+    capture_pre_sample_logits,
+)
 from sglang.srt.beam_search.mega_selection import (
     MegaBeamSelector,
     MegaVocabBeamSelector,
@@ -177,10 +182,125 @@ class _FakeLmHead(VocabParallelEmbedding):
         self.quant_method = None
 
 
+class TestMegaDispatch(CustomTestCase):
+    def test_hip_uses_default_selection_and_dtype(self):
+        # ROCm exposes "cuda" device names as well, but cannot launch PTX.
+        class Config(_DenseModelConfig):
+            vocab_size = 256
+
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+            envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.override(False),
+            patch.object(torch.version, "hip", "6.3"),
+        ):
+            coordinator = BeamCoordinator(
+                model_config=Config,
+                spec_algorithm=None,
+                dllm_enabled=False,
+                max_req_len=0,
+                req_to_token_pool=SimpleNamespace(device="cuda"),
+                token_to_kv_pool_allocator=None,
+                tree_cache=None,
+                future_map=None,
+            )
+            self.assertIsNone(coordinator._mega_selector)
+            self.assertFalse(
+                asks_logits_in_lm_head_dtype(Config, runs_shared_context_attention=True)
+            )
+
+
 class TestMegaSelection(CustomTestCase):
     def setUp(self):
-        if not torch.cuda.is_available():
+        if not torch.cuda.is_available() or torch.version.hip is not None:
             self.skipTest("CUDA is required")
+
+    def test_selector_shape_boundaries(self):
+        # One high-degree AB prefix expands the stride for every parent.
+        trie = _make_trie(sparse_level2=True)
+        trie.level2_sparse = _SparseLevel2(
+            keys=trie.level2_sparse.keys,
+            offsets=trie.level2_sparse.offsets,
+            values=trie.level2_sparse.values,
+            max_children=65536,
+        )
+        selector = MegaBeamSelector(trie)
+        group = SimpleNamespace(num_generated=2, beam_width=2047)
+        self.assertTrue(selector.can_select(group))
+        group.beam_width = 2048  # 65536 flat tiles exceed CUDA grid.y
+        self.assertFalse(selector.can_select(group))
+        group.num_generated = 1
+        self.assertTrue(selector.can_select(group))
+        self.assertFalse(MegaVocabBeamSelector(2**20).can_select(group))
+        self.assertTrue(MegaVocabBeamSelector(2**20 - 1).can_select(group))
+
+    def test_custom_logits_processor_keeps_model_transforms(self):
+        class MaskedProcessor(LogitsProcessor):
+            def _get_logits(self, *args, **kwargs):
+                logits = super()._get_logits(*args, **kwargs)
+                logits[:, -1] = -torch.inf
+                return logits
+
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+            published_topology(),
+        ):
+            processor = MaskedProcessor(
+                SimpleNamespace(vocab_size=VOCAB), skip_all_gather=True
+            )
+            hidden = torch.zeros((2, 64), dtype=torch.bfloat16, device="cuda")
+            lm_head = _FakeLmHead(hidden.new_zeros((VOCAB, 64)))
+            ids = torch.zeros(2, dtype=torch.long, device="cuda")
+            for trie in (False, True):
+                if trie:
+                    processor.beam_trie_output_head = BeamTrieOutputHead(
+                        _make_trie().config, VOCAB
+                    )
+                out = processor(
+                    ids,
+                    hidden,
+                    lm_head,
+                    LogitsMetadata(
+                        forward_mode=ForwardMode.DECODE,
+                        logits_in_lm_head_dtype=not trie,
+                        beam_trie_levels=ids if trie else None,
+                    ),
+                )
+                self.assertIsNone(out.beam_normalizer)
+                self.assertEqual(out.next_token_logits.shape, (2, VOCAB))
+                self.assertTrue(torch.isneginf(out.next_token_logits[:, -1]).all())
+
+    def test_staggered_decode_shares_fallback_stats(self):
+        from sglang.kernels.ops.sampling import mega_vocab_select
+
+        coordinator, reqs = _setup(None, (2, 2), mega_enabled=False)
+        coordinator._mega_selector = MegaVocabBeamSelector(256)
+        entries = []
+        for i, req in enumerate(reqs):
+            group = req.beam_group
+            group.num_generated = i + 1
+            group.max_new_tokens = 4
+            group.frontier_cum_logprobs = torch.tensor([0.0, -20.0], device="cuda")
+            req.kv.kv_committed_len = PROMPT_LEN + group.num_generated
+            coordinator._spawn_member_rows(group, req)
+            entries.append(BeamTailEntry(group, i, i, i + 1))
+
+        logits = torch.zeros((4, 256), device="cuda")
+        logits[0, 10:12] = torch.tensor([10.0, 9.0], device="cuda")
+        logits[1, 20:22] = torch.tensor([10.0, 9.0], device="cuda")
+        capture = BeamLogitsCapture(leader_logits=logits[:2], tail_logits=logits[2:])
+        with patch.object(
+            mega_vocab_select,
+            "compute_vocab_row_stats",
+            wraps=mega_vocab_select.compute_vocab_row_stats,
+        ) as stats:
+            selected = coordinator._mega_select_decode(BeamTail(2, entries), capture, 3)
+        self.assertEqual(selected, {0, 1})
+        self.assertEqual(stats.call_count, 2)  # One leader and one tail pass.
+        self.assertEqual(coordinator.future_map.tokens[:4].tolist(), [10, 20, 11, 21])
+        for i, req in enumerate(reqs):
+            self.assertEqual(
+                req.beam_group.pending_orphans[0].old_mapping.shape, (2, i + 1)
+            )
 
     def _run_pipeline(
         self,
@@ -281,12 +401,18 @@ class TestMegaSelection(CustomTestCase):
         scr_mega: torch.Tensor,
     ) -> None:
         self.assertTrue(torch.allclose(scr_ref, scr_mega, atol=1e-5, rtol=0))
+
         # torch.topk has architecture-dependent tie order on equal BF16 logits, whereas
         # CuTe-DSL breaks equal scores deterministically by lowest (parent, token).
-        key_ref = scr_ref.double() * 1e6 - par_ref.double() - tok_ref.double() * 1e-4
-        key_mega = scr_ref.double() * 1e6 - par_mega.double() - tok_mega.double() * 1e-4
-        ord_ref = key_ref.argsort(descending=True)
-        ord_mega = key_mega.argsort(descending=True)
+        def by_parent_token(parents, tokens):
+            by_token = tokens.argsort(stable=True)
+            return by_token[parents[by_token].argsort(stable=True)]
+
+        ord_ref = by_parent_token(par_ref, tok_ref)
+        ord_mega = by_parent_token(par_mega, tok_mega)
+        torch.testing.assert_close(
+            scr_ref[ord_ref], scr_mega[ord_mega], rtol=0, atol=1e-5
+        )
         self.assertTrue(torch.equal(tok_ref[ord_ref], tok_mega[ord_mega]))
         self.assertTrue(torch.equal(par_ref[ord_ref], par_mega[ord_mega]))
 
@@ -541,7 +667,14 @@ class TestMegaSelection(CustomTestCase):
                     group.leader = req
                     reqs.append(req)
 
-                pre_logits = _quack_project(prefill_h, lm_head.weight)
+                # Later hidden states are indexed by beam position. Give the
+                # prefill frontier distinct scores so arbitrary BF16 tie order
+                # cannot assign different token histories to the same row.
+                pre_logits = _quack_project(prefill_h, lm_head.weight).float()
+                k = 2 * max(MIXED_WIDTHS)
+                top = pre_logits.topk(k, dim=1)
+                bonus = torch.arange(k, 0, -1, device="cuda") * 1e-3
+                pre_logits.scatter_(1, top.indices, top.values + bonus)
                 batch_pre = SimpleNamespace(
                     beam_tail=None, forward_mode=ForwardMode.EXTEND, reqs=reqs
                 )
@@ -621,7 +754,13 @@ class TestMegaSelection(CustomTestCase):
             self.assertEqual(
                 [b.matched_token for b in res_ref], [b.matched_token for b in res_mega]
             )
-            for b_ref, b_mega in zip(res_ref, res_mega):
+            for i, (b_ref, b_mega) in enumerate(zip(res_ref, res_mega, strict=True)):
+                if all(
+                    abs(b_ref.cum_logprob - res_ref[j].cum_logprob) > 2e-5
+                    for j in (i - 1, i + 1)
+                    if 0 <= j < len(res_ref)
+                ):
+                    self.assertEqual(b_ref.tokens, b_mega.tokens)
                 self.assertAlmostEqual(
                     b_ref.cum_logprob, b_mega.cum_logprob, delta=1e-5
                 )

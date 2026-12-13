@@ -280,6 +280,44 @@ def compute_vocab_row_stats(logits: torch.Tensor) -> torch.Tensor:
 # ===== Stage-2 Vocab Kernels =====
 
 
+@cute.jit
+def _cumulative_score(z, row_max, row_log_sum, cum):
+    return Float32(
+        cutlass.select_(
+            (cum == Float32(-math.inf)) | (z == Float32(-math.inf)),
+            Float32(-math.inf),
+            cum + ((z - row_max) - row_log_sum),
+        )
+    )
+
+
+@cute.jit
+def _rank_score(
+    z,
+    mLeadNorm,
+    mTailNorm,
+    mCum,
+    lead_r,
+    src_idx,
+    row0,
+    r_my,
+    first_step: cutlass.Constexpr[bool],
+):
+    # Prefill has one parent. Normalize only after selection so FP32 rounding
+    # cannot turn distinct logits into ties at the tile or token cutoff.
+    score = z
+    if const_expr(not first_step):
+        is_leader = r_my == Int32(0)
+        row_max = Float32(
+            cutlass.select_(is_leader, mLeadNorm[lead_r, 0], mTailNorm[src_idx, 0])
+        )
+        row_log_sum = Float32(
+            cutlass.select_(is_leader, mLeadNorm[lead_r, 1], mTailNorm[src_idx, 1])
+        )
+        score = _cumulative_score(z, row_max, row_log_sum, mCum[row0 + r_my])
+    return score
+
+
 class _TileKeysHist1Kernel:
     def __init__(self, first_step: bool, has_kv_remap: bool):
         self.first_step = bool(first_step)
@@ -345,18 +383,10 @@ class _TileKeysHist1Kernel:
                 r_my = idx // n_tiles
                 nt = idx % n_tiles
                 is_leader = r_my == Int32(0)
+                # Both select operands can be loaded. A leader index can exceed
+                # the shorter tail buffer when non-beam requests share the batch.
                 src_idx = Int32(
-                    cutlass.select_(is_leader, lead_r, tail_s + r_my - Int32(1))
-                )
-                rmax = Float32(
-                    cutlass.select_(
-                        is_leader, mLeadNorm[lead_r, 0], mTailNorm[src_idx, 0]
-                    )
-                )
-                rlse = Float32(
-                    cutlass.select_(
-                        is_leader, mLeadNorm[lead_r, 1], mTailNorm[src_idx, 1]
-                    )
+                    cutlass.select_(is_leader, Int32(0), tail_s + r_my - Int32(1))
                 )
                 tmax = Float32(
                     cutlass.select_(
@@ -365,16 +395,16 @@ class _TileKeysHist1Kernel:
                         mTailNorm[src_idx, Int32(2) + nt],
                     )
                 )
-                cum_r = mCum[row0 + r_my]
-                is_neg_inf = (cum_r == Float32(-math.inf)) | (
-                    tmax == Float32(-math.inf)
-                )
-                sc = Float32(
-                    cutlass.select_(
-                        is_neg_inf,
-                        Float32(-math.inf),
-                        cum_r + ((tmax - rmax) - rlse),
-                    )
+                sc = _rank_score(
+                    tmax,
+                    mLeadNorm,
+                    mTailNorm,
+                    mCum,
+                    lead_r,
+                    src_idx,
+                    row0,
+                    r_my,
+                    self.first_step,
                 )
                 uk = fp32_to_sortable_u32(sc)
                 mTileKeys[tkey_base + Int64(idx)] = Int32(uk)
@@ -488,17 +518,7 @@ class _TokExpandAndHist1Kernel:
                 if col < vocab_size:
                     is_leader = r_my == Int32(0)
                     src_idx = Int32(
-                        cutlass.select_(is_leader, lead_r, tail_s + r_my - Int32(1))
-                    )
-                    rmax = Float32(
-                        cutlass.select_(
-                            is_leader, mLeadNorm[lead_r, 0], mTailNorm[src_idx, 0]
-                        )
-                    )
-                    rlse = Float32(
-                        cutlass.select_(
-                            is_leader, mLeadNorm[lead_r, 1], mTailNorm[src_idx, 1]
-                        )
+                        cutlass.select_(is_leader, Int32(0), tail_s + r_my - Int32(1))
                     )
                     z_val = Float32(
                         cutlass.select_(
@@ -507,19 +527,18 @@ class _TokExpandAndHist1Kernel:
                             Float32(mTailLogits[src_idx, col]),
                         )
                     )
-                    cum_r = mCum[row0 + r_my]
-                    is_neg_inf = (cum_r == Float32(-math.inf)) | (
-                        z_val == Float32(-math.inf)
+                    sc = _rank_score(
+                        z_val,
+                        mLeadNorm,
+                        mTailNorm,
+                        mCum,
+                        lead_r,
+                        src_idx,
+                        row0,
+                        r_my,
+                        self.first_step,
                     )
-                    sc = Float32(
-                        cutlass.select_(
-                            is_neg_inf,
-                            Float32(-math.inf),
-                            cum_r + ((z_val - rmax) - rlse),
-                        )
-                    )
-                    # Clamp exact `-inf` (`uk == 0`) to smallest non-zero key `1`
-                    # so `uk == 0` marks OOB padding (`col >= vocab_size`).
+                    # Reserve zero for padding (col >= vocab_size).
                     raw_uk = fp32_to_sortable_u32(sc)
                     uk = Uint32(cutlass.select_(raw_uk == Uint32(0), Uint32(1), raw_uk))
                     mTokKeys[out_off] = Int32(uk)
@@ -586,20 +605,28 @@ class _VocabRouteWinnersKernel:
         self.has_stop = bool(has_stop)
 
     @cute.jit
-    def _decode_score(self, w_uk: Uint32) -> Float32:
-        return Float32(
+    def _decode_score(self, w_uk: Uint32, mLeadNorm, mCum, mDesc, g, row0) -> Float32:
+        score = Float32(
             cutlass.select_(
                 w_uk <= Uint32(1),
                 Float32(-math.inf),
                 sortable_u32_to_fp32(w_uk),
             )
         )
+        if const_expr(self.first_step):
+            lead_r = Int32(mDesc[g, _DESC_LEAD_ROW])
+            score = _cumulative_score(
+                score, mLeadNorm[lead_r, 0], mLeadNorm[lead_r, 1], mCum[row0]
+            )
+        return score
 
     @cute.kernel
     def kernel(
         self,
         mRanked: cute.Tensor,
         mDesc: cute.Tensor,
+        mLeadNorm: cute.Tensor,
+        mCum: cute.Tensor,
         mStopIds: cute.Tensor,
         mOutTok: cute.Tensor,
         mOutPar: cute.Tensor,
@@ -641,7 +668,9 @@ class _VocabRouteWinnersKernel:
                 out_idx = out0 + pos
                 mOutTok[out_idx] = w_tok
                 mOutPar[out_idx] = Int64(w_par)
-                mOutScr[out_idx] = self._decode_score(w_uk)
+                mOutScr[out_idx] = self._decode_score(
+                    w_uk, mLeadNorm, mCum, mDesc, g, row0
+                )
                 if const_expr(self.has_kv_remap):
                     slot_row = mKvRows[row0 + pos]
                     g_row = row0 + w_par
@@ -681,7 +710,7 @@ class _VocabRouteWinnersKernel:
                     w_fl = unpack_cand_flat(sk)
                     w_par = w_fl // vocab_size
                     w_tok = Int64(w_fl % vocab_size)
-                    w_scr = self._decode_score(w_uk)
+                    w_scr = self._decode_score(w_uk, mLeadNorm, mCum, mDesc, g, row0)
 
                     if stop_len > Int64(0):
                         lo = Int64(0)
@@ -793,6 +822,8 @@ class _VocabRouteWinnersKernel:
         self,
         mRanked,
         mDesc,
+        mLeadNorm,
+        mCum,
         mStopIds,
         mOutTok,
         mOutPar,
@@ -814,6 +845,8 @@ class _VocabRouteWinnersKernel:
         self.kernel(
             mRanked,
             mDesc,
+            mLeadNorm,
+            mCum,
             mStopIds,
             mOutTok,
             mOutPar,
@@ -901,6 +934,8 @@ def _compile_vocab_bookends(
         _VocabRouteWinnersKernel(first_step, has_kv_remap, has_stop),
         sym1d(Int64),
         f_desc,
+        sym2d(Float32),
+        sym1d(Float32),
         sym1d(Int64),
         sym1d(Int64),
         sym1d(Int64),
@@ -949,13 +984,16 @@ def _get_vocab_pool(device: torch.device) -> VocabWorkspacePool:
     return pool
 
 
-def _normalize_logits_and_stats(
+def prepare_vocab_logits_and_stats(
     leader_logits: torch.Tensor,
     leader_normalizer: Optional[torch.Tensor],
     tail_logits: Optional[torch.Tensor],
     tail_normalizer: Optional[torch.Tensor],
-    expect_norm_cols: int,
+    expect_norm_cols: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Prepare row statistics once for a capture shared by several selection groups."""
+    if expect_norm_cols is None:
+        expect_norm_cols = 2 + math.ceil(leader_logits.shape[1] / VOCAB_TILE_N)
     if leader_logits.stride(-1) != 1:
         leader_logits = leader_logits.contiguous()
     if leader_normalizer is None or leader_normalizer.shape[1] != expect_norm_cols:
@@ -1158,7 +1196,7 @@ def cutedsl_select_vocab_beams(
     device = leader_logits.device
     vocab_size = leader_logits.shape[1]
     n_tiles = math.ceil(vocab_size / VOCAB_TILE_N)
-    leader_logits, leader_normalizer, t_logits, t_norm = _normalize_logits_and_stats(
+    leader_logits, leader_normalizer, t_logits, t_norm = prepare_vocab_logits_and_stats(
         leader_logits, leader_normalizer, tail_logits, tail_normalizer, 2 + n_tiles
     )
 
@@ -1278,6 +1316,8 @@ def cutedsl_select_vocab_beams(
     k_route(
         ranked_toks,
         plan.desc,
+        leader_normalizer,
+        cum_flat,
         plan.stop_ids_flat,
         out_tokens,
         out_parents,

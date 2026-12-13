@@ -45,7 +45,8 @@ Architecture (non-blocking, deadlock-free across SM90, SM100, and SM120):
 - Returns descending-sorted packed `int64` keys `(ukey, payload)` per group. Both the
   `<= 256` 22-bit threshold bucket fast path and the `> 256` 10-bit bucket overflow slow
   path break ties deterministically by lowest `payload` (lowest candidate index / `(row,
-  token)` pair) without multi-pass global index histograms.
+  token)` pair). Only an overflowing exact tie with out-of-order payloads needs
+  extra radix passes in shared memory.
 """
 
 from __future__ import annotations
@@ -409,6 +410,8 @@ def shfl_up_add_scan_i32(val: Int32, *, loc=None, ip=None) -> Int32:
 
 @dsl_user_op
 def shfl_up_add_scan_16_i32(val: Int32, *, loc=None, ip=None) -> Int32:
+    # shfl.up packs the segment mask in c[12:8] and the lower clamp in c[4:0].
+    # 0x1000 gives lanes 0..15 and 16..31 independent lower bounds of 0 and 16.
     return Int32(
         _asm(
             T.i32(),
@@ -416,10 +419,10 @@ def shfl_up_add_scan_16_i32(val: Int32, *, loc=None, ip=None) -> Int32:
             "  .reg .s32 acc, tmp;\n"
             "  .reg .pred p;\n"
             "  mov.s32 acc, $1;\n"
-            "  shfl.sync.up.b32 tmp|p, acc, 1, 16, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
-            "  shfl.sync.up.b32 tmp|p, acc, 2, 16, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
-            "  shfl.sync.up.b32 tmp|p, acc, 4, 16, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
-            "  shfl.sync.up.b32 tmp|p, acc, 8, 16, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 1, 0x1000, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 2, 0x1000, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 4, 0x1000, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 8, 0x1000, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
             "  mov.s32 $0, acc;\n"
             "}",
             "=r,r",
@@ -953,6 +956,42 @@ class _RadixCollectKernel:
         )
 
 
+@cute.jit
+def _tie_payload_cutoff(
+    mKeys, mPayload, sHist, cand_base, total, thresh, ties_need, tid, warp_id, lane
+):
+    # Expanded vocab tiles are in score order. The first ties in this buffer
+    # can have larger (row, token) IDs than ties found later. Refine the exact
+    # score tie on the inverted, nonnegative int32 IDs so pick_bin_smem's
+    # descending order selects the smallest IDs. Each valid ID is unique.
+    prefix = Int32(0)
+    remaining = ties_need
+    shift = Int32(22)
+    while shift >= Int32(0):
+        for z in cutlass.range_constexpr(8):
+            sHist[z * 256 + tid] = Int32(0)
+        cute.arch.sync_threads()
+
+        idx = tid
+        while idx < total:
+            off = cand_base + Int64(idx)
+            if Uint32(mKeys[off]) == thresh:
+                digits = (Int32(0x7FFFFFFF) - mPayload[off]) >> shift
+                smem_red_inc_u32(
+                    sHist.iterator,
+                    digits & Int32(0x7FF),
+                    (digits >> Int32(11)) == prefix,
+                )
+            idx = idx + Int32(256)
+        cute.arch.sync_threads()
+
+        pick_bin_smem(sHist, tid, warp_id, lane, remaining, 8)
+        prefix = (prefix << Int32(11)) | sHist[_SHIST_OUT_BIN]
+        remaining = remaining - sHist[_SHIST_OUT_ABOVE]
+        shift = shift - Int32(11)
+    return Int32(0x7FFFFFFF) - prefix
+
+
 class _RadixFinalizeKernel:
     def __init__(self, skip_zero_key: bool, has_payload: bool, sorted_output: bool):
         self.skip_zero_key = bool(skip_zero_key)
@@ -992,20 +1031,23 @@ class _RadixFinalizeKernel:
             if const_expr(self.sorted_output):
                 item_i = pid * Int32(RADIX_RANK_SLICE) + (tid // 8)
                 sub_l = tid % 8
+                my_sk = Int64(0)
+                cnt_gt = Int32(0)
                 if item_i < n_sure:
                     my_sk = mSure[out0 + item_i]
-                    cnt_gt = Int32(0)
                     j = sub_l
                     while j < n_sure:
                         if mSure[out0 + j] > my_sk:
                             cnt_gt = cnt_gt + Int32(1)
                         j = j + Int32(8)
-                    for sh_r in cutlass.range_constexpr(3):
-                        cnt_gt = cnt_gt + cute.arch.shuffle_sync_bfly(
-                            cnt_gt, offset=1 << sh_r
-                        )
-                    if sub_l == 0:
-                        mRankedOut[out0 + cnt_gt] = my_sk
+                # FULL_MASK shuffles require participation from the entire warp,
+                # even when only one of its four 8-lane groups has work.
+                for sh_r in cutlass.range_constexpr(3):
+                    cnt_gt = cnt_gt + cute.arch.shuffle_sync_bfly(
+                        cnt_gt, offset=1 << sh_r
+                    )
+                if (item_i < n_sure) & (sub_l == 0):
+                    mRankedOut[out0 + cnt_gt] = my_sk
             else:
                 idx_u = pid * Int32(256) + tid
                 if idx_u < n_sure:
@@ -1047,12 +1089,30 @@ class _RadixFinalizeKernel:
                     thresh = (pref22 << Uint32(10)) | Uint32(sHist[_SHIST_OUT_BIN])
                     above32 = sHist[_SHIST_OUT_ABOVE]
                     ties_need = need - above32
+                    max_payload = Int32(0x7FFFFFFF)
+                    if const_expr(self.has_payload):
+                        tie_count = sHist[sHist[_SHIST_OUT_BIN]]
+                        # All threads must read the count before reusing sHist.
+                        cute.arch.sync_threads()
+                        if tie_count > ties_need:
+                            max_payload = _tie_payload_cutoff(
+                                mKeys,
+                                mPayload,
+                                sHist,
+                                cand_base,
+                                total,
+                                thresh,
+                                ties_need,
+                                tid,
+                                warp_id,
+                                lane,
+                            )
                     if tid == 0:
                         sHist[_SHIST_SPILL_GT_CNT] = Int32(0)
                     cute.arch.sync_threads()
 
-                    # Lockstep 256-wide chunks with ordered prefix scan on `uk == thresh`
-                    # guarantee deterministic tie selection across threads and TP ranks.
+                    # The scan picks the first matching slots for implicit IDs,
+                    # or compacts the selected IDs for explicit payloads.
                     eq_so_far = Int32(0)
                     base_c = Int32(0)
                     while base_c < total:
@@ -1070,6 +1130,11 @@ class _RadixFinalizeKernel:
                         in_p22 = v_ok & (shr_u32(uk, Int32(10)) == pref22)
                         is_gt = in_p22 & gt_u32(uk, thresh)
                         is_eq = in_p22 & (uk == thresh)
+                        pay = idx_c
+                        if const_expr(self.has_payload):
+                            if is_gt | is_eq:
+                                pay = mPayload[cand_base + Int64(idx_c)]
+                            is_eq = is_eq & (pay <= max_payload)
 
                         if is_gt:
                             pos = smem_atomic_add_i32(
@@ -1078,11 +1143,6 @@ class _RadixFinalizeKernel:
                                 Int32(1),
                             )
                             if pos < above32:
-                                pay = (
-                                    mPayload[cand_base + Int64(idx_c)]
-                                    if const_expr(self.has_payload)
-                                    else idx_c
-                                )
                                 if const_expr(self.sorted_output):
                                     mSpill[out0 + pos] = pack_cand_i64(uk, pay)
                                 else:
@@ -1106,11 +1166,6 @@ class _RadixFinalizeKernel:
                                 chunk_eq_tot = chunk_eq_tot + wv
                             t_pos = eq_so_far + eq_before_w + (eq_w_inc - eq_i)
                             if is_eq & (t_pos < ties_need):
-                                pay = (
-                                    mPayload[cand_base + Int64(idx_c)]
-                                    if const_expr(self.has_payload)
-                                    else idx_c
-                                )
                                 if const_expr(self.sorted_output):
                                     mSpill[out0 + above32 + t_pos] = pack_cand_i64(
                                         uk, pay
@@ -1129,20 +1184,21 @@ class _RadixFinalizeKernel:
                         while s0 < need:
                             it = s0 + (tid // 8)
                             sl = tid % 8
+                            msk = Int64(0)
+                            cgt = Int32(0)
                             if it < need:
                                 msk = mSpill[out0 + it]
-                                cgt = Int32(0)
                                 jj = sl
                                 while jj < need:
                                     if mSpill[out0 + jj] > msk:
                                         cgt = cgt + Int32(1)
                                     jj = jj + Int32(8)
-                                for shr in cutlass.range_constexpr(3):
-                                    cgt = cgt + cute.arch.shuffle_sync_bfly(
-                                        cgt, offset=1 << shr
-                                    )
-                                if sl == 0:
-                                    mRankedOut[out0 + n_sure + cgt] = msk
+                            for shr in cutlass.range_constexpr(3):
+                                cgt = cgt + cute.arch.shuffle_sync_bfly(
+                                    cgt, offset=1 << shr
+                                )
+                            if (it < need) & (sl == 0):
+                                mRankedOut[out0 + n_sure + cgt] = msk
                             s0 = s0 + Int32(RADIX_RANK_SLICE)
 
     @cute.jit

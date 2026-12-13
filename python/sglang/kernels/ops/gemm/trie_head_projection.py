@@ -34,7 +34,7 @@ import cutlass
 import cutlass.cute as cute
 import quack.layout_utils as layout_utils
 import torch
-from cutlass import Boolean, Float32, Int32, const_expr
+from cutlass import Boolean, Float32, Int32, Int64, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.activation import tanh as quack_tanh
@@ -48,6 +48,7 @@ from quack.epilogue.ops import (
     Scalar,
     assume_stride_divisibility,
 )
+from quack.utils import f32x2_to_i64, i64_to_f32x2
 
 # quack-kernels 0.6.4 launches SM120 GEMMs with PDL without waiting on the prior
 # grid (0.6.5 adds the wait); disable PDL until quack >= 0.6.5 is pinned.
@@ -112,15 +113,34 @@ def softcap_f32(z, inv_softcap: Float32, softcap: Float32, *, loc=None, ip=None)
     return t * softcap
 
 
+class _TileLsePair(OnlineLSEReduce):
+    """Store Quack's online (max, shifted exp sum) as two FP32s in one word.
+
+    An absolute FP32 tile LSE would round away part of the log-sum when
+    logits have a large common offset. Merge the shifted sums before taking
+    the only logarithm, keeping the same row-max contract as log-softmax.
+    """
+
+    host_finalize = None
+
+    @cute.jit
+    def _finalize(self, vals):
+        # A bitcast preserves both FP32 values and avoids a separate max reduction.
+        return f32x2_to_i64(vals[0], vals[1])
+
+
 def build_lm_head_epilogue_mod(
     *,
     outs: dict,
     out_keys: Tuple[str, ...],
     has_scale: bool,
     has_softcap: bool,
+    check_oob: bool,
     extra_ops: Tuple[object, ...] = (),
 ):
     """Builds a `@gemm_epilogue` module applying BF16 rounding + optional scale/softcap."""
+    outs = {"tile_stats": _TileLsePair("tile_stats", check_oob=check_oob), **outs}
+    out_keys = (*out_keys, "tile_stats")
     ops = {}
     if has_scale:
         ops["logit_scale"] = Scalar("logit_scale", Float32)
@@ -164,7 +184,7 @@ def build_lm_head_epilogue_mod(
 
 
 class _MergeLseKernel:
-    """Merges `[rows, n_tiles]` LSE partials (and optional `tile_max`) into `mNormOut`."""
+    """Merge (tile_max, shifted exp sum) pairs into (row_max, row_log_sum)."""
 
     def __init__(self, n_tiles: int, pack_tile_max: bool):
         self.n_tiles = int(n_tiles)
@@ -173,8 +193,7 @@ class _MergeLseKernel:
     @cute.kernel
     def kernel(
         self,
-        mLsePart: cute.Tensor,
-        mTileMax: cute.Tensor,
+        mTileStats: cute.Tensor,
         mNormOut: cute.Tensor,
     ):
         tid, _, _ = cute.arch.thread_idx()
@@ -191,14 +210,14 @@ class _MergeLseKernel:
         s_acc = Float32(0.0)
         idx = tid
         while idx < Int32(N_TILES):
-            v = mLsePart[row, idx]
+            tile_max, tile_sum = i64_to_f32x2(mTileStats[row, idx])
             if const_expr(self.pack_tile_max):
-                mNormOut[row, Int32(2) + idx] = mTileMax[row, idx]
-            nm = cute.arch.fmax(m_acc, v)
+                mNormOut[row, Int32(2) + idx] = tile_max
+            nm = cute.arch.fmax(m_acc, tile_max)
             ms = Float32(cutlass.select_(nm == Float32(-math.inf), Float32(0.0), nm))
-            s_acc = s_acc * cute.math.exp(m_acc - ms, fastmath=True) + cute.math.exp(
-                v - ms, fastmath=True
-            )
+            s_acc = s_acc * cute.math.exp(
+                m_acc - ms, fastmath=True
+            ) + tile_sum * cute.math.exp(tile_max - ms, fastmath=True)
             m_acc = nm
             idx = idx + Int32(256)
 
@@ -244,13 +263,12 @@ class _MergeLseKernel:
     @cute.jit
     def __call__(
         self,
-        mLsePart: cute.Tensor,
-        mTileMax: cute.Tensor,
+        mTileStats: cute.Tensor,
         mNormOut: cute.Tensor,
         stream: cuda.CUstream,
     ):
         M = mNormOut.shape[0]
-        self.kernel(mLsePart, mTileMax, mNormOut).launch(
+        self.kernel(mTileStats, mNormOut).launch(
             grid=[M, 1, 1],
             block=[256, 1, 1],
             smem=128,
@@ -261,45 +279,16 @@ class _MergeLseKernel:
 @functools.cache
 def compiled_merge_lse(n_tiles: int, pack_tile_max: bool):
     m_sym = cute.sym_int()
-    f_part = make_fake_tensor(Float32, (m_sym, n_tiles), leading_dim=1, divisibility=1)
-    f_tmax = make_fake_tensor(
-        Float32,
-        (m_sym, n_tiles) if pack_tile_max else (1, 1),
-        leading_dim=1,
-        divisibility=1,
-    )
+    f_stats = make_fake_tensor(Int64, (m_sym, n_tiles), leading_dim=1, divisibility=1)
     out_cols = (2 + n_tiles) if pack_tile_max else 2
     f_norm = make_fake_tensor(Float32, (m_sym, out_cols), leading_dim=1, divisibility=1)
     return cute.compile(
         _MergeLseKernel(n_tiles, pack_tile_max),
-        f_part,
-        f_tmax,
+        f_stats,
         f_norm,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
-
-
-_SM90_SEMAPHORES: dict[int, torch.Tensor] = {}
-_DUMMY_F32_2D: dict[int, torch.Tensor] = {}
-
-
-def _sm90_semaphore(device: torch.device) -> torch.Tensor:
-    idx = device.index or 0
-    sem = _SM90_SEMAPHORES.get(idx)
-    if sem is None:
-        sem = torch.zeros((1,), dtype=torch.int32, device=device)
-        _SM90_SEMAPHORES[idx] = sem
-    return sem
-
-
-def dummy_f32_2d(device: torch.device) -> torch.Tensor:
-    idx = device.index or 0
-    buf = _DUMMY_F32_2D.get(idx)
-    if buf is None:
-        buf = torch.zeros((1, 1), dtype=torch.float32, device=device)
-        _DUMMY_F32_2D[idx] = buf
-    return buf
 
 
 def lm_head_gemm_supported_base(
@@ -346,7 +335,14 @@ def launch_lm_head_gemm(
         epi_args["softcap"] = float(softcap)
 
     major, _ = torch.cuda.get_device_capability(hidden_states.device)
-    sem = _sm90_semaphore(hidden_states.device) if major == 9 else None
+    # The SM90 dynamic scheduler mutates this work counter. A launch-local
+    # allocation keeps overlapping streams and separately captured graphs
+    # independent, with the zero initialization captured alongside the GEMM.
+    sem = (
+        torch.zeros(1, dtype=torch.int32, device=hidden_states.device)
+        if major == 9
+        else None
+    )
     post_attrs = _SM120_POST_INIT_ATTRS if major == 12 else ()
     # SM10x 2-CTA tcgen05 splits tile_M=256 across cluster_M=2 (128 CTA-local rows).
     tile_m = 256 if major == 10 else LM_HEAD_TILE_M
@@ -511,6 +507,7 @@ def _build_trie_stage1_mod(
     num_codebooks: int,
     has_scale: bool,
     has_softcap: bool,
+    check_oob: bool,
 ):
     depths_op = ColVecLoad("depths")
     sid_extract_op = ActiveSidExtract(
@@ -522,10 +519,11 @@ def _build_trie_stage1_mod(
         token_start + num_codebooks * codebook_size,
     )
     return build_lm_head_epilogue_mod(
-        outs={"lse": OnlineLSEReduce("lse"), "sid_out": sid_extract_op},
-        out_keys=("lse", "sid_out"),
+        outs={"sid_out": sid_extract_op},
+        out_keys=("sid_out",),
         has_scale=has_scale,
         has_softcap=has_softcap,
+        check_oob=check_oob,
         extra_ops=(depths_op,),
     )
 
@@ -564,21 +562,26 @@ def fused_trie_head_project(
     has_softcap = softcap is not None and softcap > 0.0
 
     n_tiles = math.ceil(vocab_size / LM_HEAD_TILE_N)
-    lse_partials = torch.empty(
-        (num_rows, n_tiles), dtype=torch.float32, device=hidden_states.device
+    tile_stats = torch.empty(
+        (num_rows, n_tiles), dtype=torch.int64, device=hidden_states.device
     )
     sid_logits = torch.empty(
         (num_rows, codebook_size), dtype=torch.float32, device=hidden_states.device
     )
     mod = _build_trie_stage1_mod(
-        codebook_size, token_start, num_codebooks, has_scale, has_softcap
+        codebook_size,
+        token_start,
+        num_codebooks,
+        has_scale,
+        has_softcap,
+        check_oob=vocab_size % LM_HEAD_TILE_N != 0,
     )
     launch_lm_head_gemm(
         mod,
         hidden_states,
         weight[:vocab_size],
         None,
-        {"lse": lse_partials, "sid_out": sid_logits, "depths": depths},
+        {"tile_stats": tile_stats, "sid_out": sid_logits, "depths": depths},
         logit_scale=logit_scale,
         softcap=softcap,
     )
@@ -586,7 +589,5 @@ def fused_trie_head_project(
     normalizer = torch.empty(
         (num_rows, 2), dtype=torch.float32, device=hidden_states.device
     )
-    compiled_merge_lse(n_tiles, False)(
-        lse_partials, dummy_f32_2d(hidden_states.device), normalizer
-    )
+    compiled_merge_lse(n_tiles, False)(tile_stats, normalizer)
     return sid_logits, normalizer

@@ -32,9 +32,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
-from sglang.kernels.ops.activation.softcap import (
-    softcap_to_float32_logits,
-)
+from sglang.kernels.ops.activation.softcap import softcap_to_float32_logits
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
@@ -866,13 +864,11 @@ class LogitsProcessor(nn.Module):
                 ):
                     from sglang.srt.beam_search.mega_selection import (
                         beam_vocab_logits,
-                        can_fuse_beam_vocab_logits,
                     )
 
-                    if can_fuse_beam_vocab_logits(self, logits_metadata):
-                        fused_vocab = beam_vocab_logits(
-                            self, pruned_states, lm_head, logits_metadata
-                        )
+                    fused_vocab = beam_vocab_logits(
+                        self, pruned_states, lm_head, logits_metadata
+                    )
                 if fused_vocab is not None:
                     logits, beam_normalizer = fused_vocab
                 else:

@@ -194,7 +194,9 @@ class _TrieKeysAndHist1Kernel:
                     kv_i = kv_i + Int32(1)
 
         is_leader = r_my == Int32(0)
-        src_idx = Int32(cutlass.select_(is_leader, lead_r, tail_s + r_my - Int32(1)))
+        # Both select operands can be loaded. A leader index can exceed
+        # the shorter tail buffer when non-beam requests share the batch.
+        src_idx = Int32(cutlass.select_(is_leader, Int32(0), tail_s + r_my - Int32(1)))
         rmax = Float32(0.0)
         row_lse = Float32(0.0)
         cum_r = Float32(0.0)
@@ -291,8 +293,11 @@ class _TrieKeysAndHist1Kernel:
                             )
                         )
                         uk = fp32_to_sortable_u32(sc)
+                        if z_val == Float32(-math.inf):
+                            ch_code = first_ch
                     elif dead_rank < dead_need:
                         uk = Uint32(_NEG_INF_FALLBACK_UKEY)
+                        ch_code = first_ch
                     uk_step = uk
                     out_off = cand_base + Int64(r_my) * Int64(S_STRIDE) + Int64(slot_p)
                     mKeys[out_off] = Int32(uk)
@@ -360,13 +365,17 @@ class _TrieKeysAndHist1Kernel:
                                 Float32(mTailLogits[src_idx, col]),
                             )
                         )
-                        sc = Float32(
-                            cutlass.select_(
-                                cum_r == Float32(-math.inf),
-                                Float32(-math.inf),
-                                cum_r + ((z_val - rmax) - row_lse),
+                        # The root has one parent. Rank raw logits first, as
+                        # normalizing can round distinct logits to the same score.
+                        sc = z_val
+                        if const_expr(self.depth > 0):
+                            sc = Float32(
+                                cutlass.select_(
+                                    cum_r == Float32(-math.inf),
+                                    Float32(-math.inf),
+                                    cum_r + ((z_val - rmax) - row_lse),
+                                )
                             )
-                        )
                         uk = fp32_to_sortable_u32(sc)
                     elif dead_rank < dead_need:
                         uk = Uint32(_NEG_INF_FALLBACK_UKEY)
@@ -478,6 +487,8 @@ class _TrieDecodeWinnersKernel:
         mRanked: cute.Tensor,
         mCandCode: cute.Tensor,
         mDesc: cute.Tensor,
+        mLeadNorm: cute.Tensor,
+        mCum: cute.Tensor,
         mPref: cute.Tensor,
         mMasks: cute.Tensor,
         mFb: cute.Tensor,
@@ -523,13 +534,29 @@ class _TrieDecodeWinnersKernel:
                 w_pref = Int64(0)
                 for d_i in cutlass.range_constexpr(self.depth):
                     w_pref = w_pref * Int64(codebook_size) + mPref[g_row, d_i]
-                if mMasks[w_pref, w_col] == Uint8(0):
+                # A model can mask a valid child to -inf. Match the reference
+                # fallback for that child as well as for trie padding. A dead
+                # parent's cumulative score alone must not mask a valid child.
+                if (mCum[g_row] != Float32(-math.inf)) | (
+                    mMasks[w_pref, w_col] == Uint8(0)
+                ):
                     final_code = mFb[g_row]
 
             out_idx = out0 + pos
             mOutTok[out_idx] = Int64(final_code + token_start)
             mOutPar[out_idx] = Int64(w_row)
-            mOutScr[out_idx] = sortable_u32_to_fp32(w_uk)
+            score = sortable_u32_to_fp32(w_uk)
+            if const_expr(self.depth == 0):
+                lead_r = Int32(mDesc[g, _DESC_LEAD_ROW])
+                cum = mCum[row0]
+                score = Float32(
+                    cutlass.select_(
+                        (cum == Float32(-math.inf)) | (score == Float32(-math.inf)),
+                        Float32(-math.inf),
+                        cum + ((score - mLeadNorm[lead_r, 0]) - mLeadNorm[lead_r, 1]),
+                    )
+                )
+            mOutScr[out_idx] = score
             if const_expr(not self.is_final):
                 for d_i in cutlass.range_constexpr(self.depth):
                     mOutPrf[out_idx, d_i] = mPref[g_row, d_i]
@@ -564,6 +591,8 @@ class _TrieDecodeWinnersKernel:
         mRanked,
         mCandCode,
         mDesc,
+        mLeadNorm,
+        mCum,
         mPref,
         mMasks,
         mFb,
@@ -586,6 +615,8 @@ class _TrieDecodeWinnersKernel:
             mRanked,
             mCandCode,
             mDesc,
+            mLeadNorm,
+            mCum,
             mPref,
             mMasks,
             mFb,
@@ -680,6 +711,8 @@ def _compile_trie_bookends(
         sym1d(Int64),
         sym1d(Int32),
         f_desc,
+        make_fake_tensor(Float32, (cute.sym_int(), 2), leading_dim=1, divisibility=1),
+        sym1d(Float32),
         make_fake_tensor(
             Int64, (cute.sym_int(), prf_in_cols), leading_dim=1, divisibility=1
         ),
@@ -732,8 +765,24 @@ def _get_pool(device: torch.device) -> TrieWorkspacePool:
     return pool
 
 
-def _next_pow2(x: int) -> int:
-    return 1 if x <= 1 else 1 << (x - 1).bit_length()
+def _trie_row_stride(codebook_size: int, max_children: Optional[int]) -> int:
+    if max_children is None:
+        return codebook_size
+    # The CSR stores repeated codes. Its largest row can exceed the codebook.
+    return max(32, 1 << max_children.bit_length())
+
+
+def trie_decode_width_limit(
+    codebook_size: int, max_children: Optional[int] = None
+) -> int:
+    """Largest width that fits both the row and flat candidate grids."""
+    cap = MAX_DENSE_CODEBOOK_SIZE if max_children is None else MAX_SPARSE_CODEBOOK_SIZE
+    if not 0 < codebook_size <= cap:
+        return 0
+    stride = _trie_row_stride(codebook_size, max_children)
+    # grid.y is at most 65535. These bounds also keep local flat indices
+    # within int32 and the smaller radix rank grid within its launch limits.
+    return min(65535 * 16, (65535 * RADIX_FLAT_TILE_SIZE) // stride)
 
 
 def _build_trie_plan(
@@ -756,15 +805,19 @@ def _build_trie_plan(
     is_sparse = sparse_csr is not None and depth == 2
     if is_sparse:
         csr_keys, csr_offsets, csr_values, max_children = sparse_csr
-        row_stride = max(32, _next_pow2(max_children + 1))
         masks_u8 = pool.dummy_u8
     else:
         assert child_masks is not None
-        row_stride = codebook_size
+        max_children = None
         masks_u8 = child_masks.view(torch.uint8)
         csr_keys = pool.radix.dummy_i32_1d
         csr_offsets = pool.radix.dummy_i32_1d
         csr_values = pool.radix.dummy_i32_1d
+
+    row_stride = _trie_row_stride(codebook_size, max_children)
+    limit = trie_decode_width_limit(codebook_size, max_children)
+    if limit == 0 or (depth > 0 and max(beam_widths) > limit):
+        raise ValueError("Trie selection exceeds the supported CUDA grid or codebook")
 
     # Half-warp 16-lane `mFlatTileMax` reduction stays within one 4096-candidate tile
     # iff `row_stride` is a multiple of 16; unaligned strides scan without tile skip.
@@ -902,8 +955,13 @@ def cutedsl_select_trie_beams(
             (plan.total_beams, plan.eff_kv_len), dtype=torch.int32, device=device
         )
 
-    t_logits = tail_logits if tail_logits is not None else leader_logits
-    t_norm = tail_normalizer if tail_normalizer is not None else leader_normalizer
+    has_tail = tail_logits is not None and tail_logits.shape[0] > 0
+    t_logits = tail_logits if has_tail else leader_logits
+    t_norm = (
+        tail_normalizer
+        if has_tail and tail_normalizer is not None
+        else leader_normalizer
+    )
     pref_in = prefix_codes.contiguous() if depth > 0 else pool.dummy_i64_2d
     pref_out = out_prefix if out_prefix is not None else pool.dummy_i64_2d
     old_kv_arg = old_kv if old_kv is not None else pool.dummy_i32_2d
@@ -933,13 +991,15 @@ def cutedsl_select_trie_beams(
         if plan.use_tile_max
         else pool.radix.dummy_i32_1d
     )
+    leader_norm = leader_normalizer.float().contiguous()
+    cum_flat = cum_logprobs.contiguous().view(-1)
     k1(
         leader_logits.contiguous() if leader_logits.stride(-1) != 1 else leader_logits,
         t_logits.contiguous() if t_logits.stride(-1) != 1 else t_logits,
-        leader_normalizer.float().contiguous(),
+        leader_norm,
         t_norm.float().contiguous(),
         plan.desc,
-        cum_logprobs.contiguous().view(-1),
+        cum_flat,
         pref_in,
         plan.masks_u8,
         plan.csr_keys,
@@ -975,6 +1035,8 @@ def cutedsl_select_trie_beams(
         ranked,
         cand_code,
         plan.desc,
+        leader_norm,
+        cum_flat,
         pref_in,
         plan.masks_u8,
         fallback,
