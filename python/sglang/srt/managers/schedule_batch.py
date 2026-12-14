@@ -98,6 +98,7 @@ from sglang.srt.sampling.sampling_params_pool import SamplingRows
 if TYPE_CHECKING:
     from typing import Any
 
+    from sglang.srt.beam_search.first_level_opt import FusedPrefillPlan
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.layers.engram_staging import StagedRows
@@ -608,9 +609,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Member rows riding one forward; None whenever reqs and rows are 1:1.
     beam_tail: Optional[BeamTail] = None
     # Fused prompt + sibling-branch prefill state (Arm C), valid for one extend forward.
-    qrp_fused_prefill_plan: Optional[Any] = None
-    qrp_fused_positions: Optional[torch.Tensor] = None
-    qrp_branch_cache_loc: Optional[torch.Tensor] = None
+    qrp_fused_prefill_plan: Optional[FusedPrefillPlan] = None
 
     # === Compound crossing to ForwardBatch (carry their own device tensors) ===
     # Sampling info

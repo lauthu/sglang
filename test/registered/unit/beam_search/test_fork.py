@@ -126,6 +126,7 @@ class TestFreeMemberRows(CustomTestCase):
             member_rows=torch.tensor([1, 2], dtype=torch.int64),
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
             all_rows=torch.tensor([0, 1, 2], dtype=torch.int64),
+            current_all_rows=torch.tensor([0, 1, 2], dtype=torch.int64),
         )
 
     def test_frees_suffix_slots_and_rows(self):
@@ -211,6 +212,8 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
             member_rows=torch.tensor([1, 2], dtype=torch.int64),
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
             all_rows=rows,
+            current_all_rows=rows,
+            unbound_prefill_slots=None,
             pending_orphans=[StagedOrphans(7, old_map, new_map)],
             slots_freed=0,
             retired=False,

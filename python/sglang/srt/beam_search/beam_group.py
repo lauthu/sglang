@@ -77,6 +77,8 @@ class BeamGroup:
         device_history: bool = False,
     ):
         self.beam_width = beam_width
+        # Joint search may need R > W physical D2 rows without fusion.
+        self.reserved_width = beam_width
         self.num_candidates = 2 * beam_width
         self.length_penalty = length_penalty
         self.max_new_tokens = max_new_tokens
@@ -113,10 +115,9 @@ class BeamGroup:
         # row-slot free). None until the post-prefill spawn / after free.
         self.member_rows: Optional[torch.Tensor] = None
         self.member_rows_cpu: Optional[torch.Tensor] = None
-        # Device [k]: leader row first, then member_rows (frontier-row order).
+        # All reserved rows, leader first.
         self.all_rows: Optional[torch.Tensor] = None
-        # Active rows participating in the upcoming decode forward (<= beam_width).
-        # None means all_rows (full beam_width).
+        # Active rows form a prefix of the reservation. None means all rows.
         self.active_member_rows: Optional[torch.Tensor] = None
         self.active_member_rows_cpu: Optional[torch.Tensor] = None
         self.active_all_rows: Optional[torch.Tensor] = None
@@ -127,6 +128,9 @@ class BeamGroup:
         # Staged by the launch half; the deferred half frees them, gated on the
         # tick whose copy_done sync already happened.
         self.pending_orphans: List[StagedOrphans] = []
+        # The batch owns these slots until relay binds them. Teardown can
+        # still recover the allocation if the forward never reaches relay.
+        self.unbound_prefill_slots: Optional[torch.Tensor] = None
         # Running total the GC has returned, so held KV is a host-side
         # arithmetic (allocated - freed) rather than a tensor read.
         self.slots_freed = 0
@@ -166,8 +170,8 @@ class BeamGroup:
         return self.all_rows
 
     def set_active_width(self, width: int) -> None:
-        assert self.all_rows is not None and 1 <= width <= self.beam_width
-        if width == self.beam_width:
+        assert self.all_rows is not None and 1 <= width <= len(self.all_rows)
+        if width == len(self.all_rows):
             self.active_member_rows = None
             self.active_member_rows_cpu = None
             self.active_all_rows = None
@@ -200,7 +204,8 @@ class BeamGroup:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
-        extra = self.transient_fused_extra_slots if self.num_committed == 0 else 0
+        # Two-step joint search still needs R input slots after committing D1.
+        extra = self.transient_fused_extra_slots if self.num_generated < 2 else 0
         return self.beam_width * remaining_steps + extra
 
     def next_step_is_final(self) -> bool:

@@ -47,6 +47,7 @@ class BeamLogitsCapture(msgspec.Struct):
     leader_normalizer: Optional[torch.Tensor] = None
     tail_normalizer: Optional[torch.Tensor] = None
     fused_prefill: bool = False
+    selected_branch_indices: Optional[List[torch.Tensor]] = None
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:
@@ -120,12 +121,17 @@ def capture_pre_sample_logits(
         if fused_plan is not None:
             logits = logits_output.next_token_logits
             normalizer = logits_output.beam_normalizer
-            expected_rows = (
-                fused_plan.projected_output_rows
-                if fused_plan.projected_output_rows > 0
-                else sum(1 + e.num_branches for e in fused_plan.entries)
-            )
+            expected_rows = fused_plan.projected_output_rows
             bs = len(batch.reqs)
+            assert len(fused_plan.entries) == bs
+            assert normalizer is None or normalizer.shape == (expected_rows, 2)
+            selected = logits_output.beam_selected_branch_indices
+            if expected_rows < bs + fused_plan.branch_num_tokens:
+                assert selected is not None and len(selected) == bs
+                assert all(
+                    len(idx) == e.kept_branches
+                    for e, idx in zip(fused_plan.entries, selected)
+                )
             assert logits.shape[0] == expected_rows, (
                 f"Fused prefill logits rows {logits.shape[0]} != {expected_rows}"
             )
@@ -134,6 +140,7 @@ def capture_pre_sample_logits(
                 leader_rows=list(range(bs)),
                 leader_normalizer=normalizer,
                 fused_prefill=True,
+                selected_branch_indices=selected,
             )
             logits_output.beam_normalizer = None
             return

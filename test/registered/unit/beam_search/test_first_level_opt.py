@@ -100,20 +100,18 @@ class TestFirstLevelCompressionAndFork(CustomTestCase):
         orphans = collect_orphan_slots(old_map, new_map)
 
         self.assertEqual(orphans.tolist(), [201])
-        self.assertEqual(
-            req_to_token[:, 4].tolist(), [200, 202, 200, 202, 202, 200]
-        )
+        self.assertEqual(req_to_token[:, 4].tolist(), [200, 202, 200, 202, 202, 200])
 
     def test_beam_group_active_width_and_extra_uncached_accounting(self):
         class _DummyLeader:
             def __init__(self, kv):
                 self.kv = kv
 
-        group = BeamGroup(beam_width=6, max_new_tokens=3, device="cpu", device_history=True)
-        group.prompt_len = 10
-        leader = _DummyLeader(
-            kv=ReqKvInfo(kv_allocated_len=11, kv_committed_len=11)
+        group = BeamGroup(
+            beam_width=6, max_new_tokens=3, device="cpu", device_history=True
         )
+        group.prompt_len = 10
+        leader = _DummyLeader(kv=ReqKvInfo(kv_allocated_len=11, kv_committed_len=11))
         group.leader = leader
         group.member_rows = torch.arange(1, 6, dtype=torch.int64)
         group.member_rows_cpu = group.member_rows.clone()
@@ -163,7 +161,10 @@ class TestFirstLevelCompressionAndFork(CustomTestCase):
 
             # Native 5-row D2 (2 rows -inf)
             g_native = BeamGroup(
-                beam_width=beam_width, max_new_tokens=3, device="cpu", device_history=True
+                beam_width=beam_width,
+                max_new_tokens=3,
+                device="cpu",
+                device_history=True,
             )
             g_native.trie_prefix_codes = torch.empty((1, 0), dtype=torch.int64)
             v1, t1 = constraint.topk_logprobs(
@@ -207,9 +208,7 @@ class TestFirstLevelCompressionAndFork(CustomTestCase):
             v3, t3 = constraint.topk_logprobs(
                 [d3_native], g_native.trie_prefix_codes, 2, beam_width
             )
-            fsel = select_final_topk(
-                g_native.frontier_cum_logprobs, v3, t3, beam_width
-            )
+            fsel = select_final_topk(g_native.frontier_cum_logprobs, v3, t3, beam_width)
             g_native.advance_final(fsel)
             res_native = g_native.finalize()
 
@@ -267,11 +266,95 @@ class TestFirstLevelCompressionAndFork(CustomTestCase):
                 g_opt.advance_final(fsel_o)
                 res_opt = g_opt.finalize()
 
-                map_nat = {tuple(r.tokens): r.cum_logprob for r in res_native}
-                map_opt = {tuple(r.tokens): r.cum_logprob for r in res_opt}
-                self.assertEqual(set(map_nat.keys()), set(map_opt.keys()))
-                for k_tok in map_nat:
-                    self.assertAlmostEqual(map_nat[k_tok], map_opt[k_tok], places=5)
+                self.assertEqual(len(res_opt), beam_width)
+                self.assertEqual(len({tuple(r.tokens) for r in res_opt}), beam_width)
+                self.assertEqual(
+                    [r.tokens for r in res_opt], [r.tokens for r in res_native]
+                )
+                for actual, expected in zip(res_opt, res_native, strict=True):
+                    self.assertAlmostEqual(
+                        actual.cum_logprob, expected.cum_logprob, places=5
+                    )
+
+    def test_d1_root_tie_under_permutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            trie = _build_small_trie(Path(td))
+            roots = torch.zeros(1, 160)
+            _, tokens = trie.topk_logprobs(
+                [roots], torch.empty(1, 0, dtype=torch.long), 0, 2
+            )
+            for order in ("sorted", "reverse", "perm:7"):
+                with envs.SGLANG_BEAM_ROOT_ORDER.override(order):
+                    codes = ordered_valid_root_codes(trie)
+                plan = SimpleNamespace(
+                    entries=[SimpleNamespace(num_branches=3, kept_branches=2)],
+                    config=trie.config,
+                    root_codes=codes,
+                    projected_output_rows=3,
+                    trie_levels=torch.tensor([0, 1, 1, 1]),
+                )
+                states = torch.cat((torch.zeros(1), codes.float())).reshape(-1, 1)
+                kept, _, indices, _ = preprune_fused_hidden_states_before_lm_head(
+                    states,
+                    plan,
+                    torch.zeros(160, 1),
+                    100,
+                    8,
+                    lambda h, w: h @ w.T,
+                    lambda x: x,
+                )
+                expected = tokens[0] - 100
+                self.assertEqual(kept[1:, 0].tolist(), expected.tolist())
+                self.assertEqual(codes[indices[0]].tolist(), expected.tolist())
+
+    def test_pruning_outputs_are_owned_by_each_forward(self):
+        with tempfile.TemporaryDirectory() as td:
+            trie = _build_small_trie(Path(td))
+            codes = torch.tensor([5, 3, 1])
+            plan = SimpleNamespace(
+                entries=[
+                    SimpleNamespace(num_branches=3, kept_branches=k) for k in (2, 3)
+                ],
+                config=trie.config,
+                root_codes=codes,
+                projected_output_rows=7,
+                trie_levels=torch.tensor([0, 1, 1, 1] * 2),
+            )
+            states = torch.arange(8).float().view(-1, 1)
+
+            def run(scores):
+                return preprune_fused_hidden_states_before_lm_head(
+                    states,
+                    plan,
+                    torch.zeros(160, 1),
+                    100,
+                    8,
+                    lambda h, w: scores,
+                    lambda x: x,
+                )
+
+            first = torch.zeros(2, 8)
+            first[0, codes] = torch.tensor([1.0, 2.0, 3.0])
+            prev = run(first)
+            cur = run(-first)
+            self.assertEqual(prev[0].flatten().tolist(), [0, 3, 2, 4, 5, 6, 7])
+            self.assertEqual(cur[0].flatten().tolist(), [0, 1, 2, 4, 5, 6, 7])
+            self.assertEqual(prev[2][0].tolist(), [2, 1])
+            self.assertEqual(cur[2][0].tolist(), [0, 1])
+            self.assertEqual(cur[2][1].tolist(), [0, 1, 2])
+            self.assertIs(prev[3], first)
+            dead = torch.full_like(first, -torch.inf)
+            dead[0, 5] = 1
+            self.assertTrue(all(0 <= i < 3 for i in run(dead)[2][0].tolist()))
+
+            plan.projected_output_rows = 8
+            plan.entries[0].kept_branches = 3
+            # No root can be pruned, so even the projection itself is skipped.
+            kept, levels, selected, scores = run(None)
+            self.assertIs(kept, states)
+            self.assertIs(levels, plan.trie_levels)
+            self.assertIsNone(selected)
+            self.assertIsNone(scores)
 
     def test_multi_width_shared_context_graph_decompositions(self):
         mw = MultiWidthSharedContextInput(
@@ -410,8 +493,8 @@ class TestFirstLevelCompressionAndFork(CustomTestCase):
                     branch_num_tokens=3,
                     total_num_tokens=7,
                     root_codes=rcodes,
-                    root_tokens=rcodes + 100,
-                    prompt_last_indices=z.long(),
+                    config=constraint.config,
+                    positions=z.long(),
                     logits_select_indices=torch.arange(4, dtype=torch.int64),
                     trie_levels=torch.tensor([0, 1, 1, 1], dtype=torch.int64),
                     prompt_cache_seqlens_int32=z,
@@ -428,14 +511,16 @@ class TestFirstLevelCompressionAndFork(CustomTestCase):
                     prune_before_lm_head=True,
                     projected_output_rows=1 + beam_width,
                 )
-                kept_h, kept_lvl, sel_b_idx = preprune_fused_hidden_states_before_lm_head(
-                    pruned_states=pruned_in,
-                    plan=plan,
-                    weight=weight,
-                    token_start=100,
-                    codebook_size=8,
-                    project=lambda h, w: h @ w.T,
-                    transform=lambda l: l,
+                kept_h, kept_lvl, sel_b_idx, _ = (
+                    preprune_fused_hidden_states_before_lm_head(
+                        pruned_states=pruned_in,
+                        plan=plan,
+                        weight=weight,
+                        token_start=100,
+                        codebook_size=8,
+                        project=lambda h, w: h @ w.T,
+                        transform=lambda l: l,
+                    )
                 )
                 self.assertEqual(kept_h.shape[0], 1 + beam_width)
                 self.assertEqual(kept_lvl.tolist(), [0, 1, 1])

@@ -3320,6 +3320,8 @@ class Scheduler(
             future_map=self.future_map,
         )
 
+        self.beam_coordinator.configure_fused_prefill(self.tp_worker.model_runner)
+
     def init_request_retirer(self) -> None:
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,
@@ -5037,12 +5039,42 @@ class Scheduler(
             - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
             0,
         )
-        res = min(pp_budget, row_budget)
         if beam_width is not None:
-            # A beam candidate owns beam_width rows once decoding.
-            res = min(res, row_budget // beam_width)
+            # Members of admitted leaders were already subtracted above.
+            # Reserve the candidate's members once, then count leader rows.
+            row_budget = max(0, row_budget - (beam_width - 1))
+        return min(pp_budget, row_budget)
 
-        return res
+    def _can_admit_prefill_rows(
+        self, req: Req, running_batch: ScheduleBatch, adder: PrefillAdder
+    ) -> bool:
+        width = req.beam_group.reserved_width if req.beam_group is not None else None
+        admitted = adder.can_run_list
+        held = sum(r.kv.holds_kv for r in admitted)
+        if len(admitted) >= self.get_num_allocatable_reqs(
+            len(running_batch.reqs),
+            width,
+            running_batch=running_batch,
+            num_held_rows=held,
+            admitted_reqs=admitted,
+        ):
+            running_batch.batch_is_full = True
+
+        if not running_batch.batch_is_full:
+            return True
+        if not self.enable_priority_preemption or not adder.preempt_to_schedule(
+            req, self.request_retirer
+        ):
+            return False
+        # Preemption counts KV tokens. One victim may free enough tokens
+        # but too few request rows for a joint search over all roots.
+        return width is None or len(admitted) < self.get_num_allocatable_reqs(
+            len(running_batch.reqs),
+            width,
+            running_batch=running_batch,
+            num_held_rows=held,
+            admitted_reqs=admitted,
+        )
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
@@ -5413,25 +5445,8 @@ class Scheduler(
                     self.policy.mark_admission_skipped(req)
                 continue
 
-            running_bs = len(running_batch.reqs)
-            candidate_beam_width = (
-                req.beam_group.beam_width if req.beam_group is not None else None
-            )
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs,
-                candidate_beam_width,
-                running_batch=running_batch,
-                num_held_rows=num_held_rows,
-                admitted_reqs=adder.can_run_list,
-            ):
-                running_batch.batch_is_full = True
-
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
-                ):
-                    break
+            if not self._can_admit_prefill_rows(req, running_batch, adder):
+                break
 
             if (
                 self.enable_hicache_storage
@@ -5605,13 +5620,14 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
-        self.beam_coordinator.maybe_prepare_fused_prefill(new_batch)
         self.sampling_params_pool.admit(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
                 req.kv.shield_window_prefill(req.extend_end)
 
+        # Siblings replace any reserved mixed decode work on this step.
+        self.beam_coordinator.maybe_prepare_fused_prefill(new_batch, adder)
         # Record prefill stats for logging after forward.
         new_batch.prefill_stats = PrefillStats.from_adder(
             adder,
@@ -5624,9 +5640,16 @@ class Scheduler(
             ),
         )
 
-        # Mixed-style chunked prefill
+        return self._maybe_mix_with_running(new_batch, running_batch)
+
+    def _maybe_mix_with_running(
+        self, new_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> tuple[ScheduleBatch, ScheduleBatch]:
+        # Fused input rows and private KV are already committed to their
+        # leaders. A merge would discard the row map before capture.
         if (
             self.is_mixed_chunk
+            and new_batch.qrp_fused_prefill_plan is None
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch

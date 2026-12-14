@@ -42,7 +42,8 @@ logger = logging.getLogger(__name__)
 
 class BeamTrieHeadOutput(msgspec.Struct, frozen=True):
     logits: torch.Tensor
-    normalizer: torch.Tensor
+    normalizer: Optional[torch.Tensor]
+    selected_branch_indices: Optional[list[torch.Tensor]] = None
 
 
 def configure_model_trie_output_heads(
@@ -100,7 +101,7 @@ def beam_trie_logits(
     hidden_states: torch.Tensor,
     lm_head: VocabParallelEmbedding,
     logits_metadata: LogitsMetadata,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> BeamTrieHeadOutput:
     """Logits and full-vocabulary normalizer of a processor with a trie head.
     Dense rows keep LM-head rounding like the compact head, so they bypass the
     logits buffer."""
@@ -111,8 +112,31 @@ def beam_trie_logits(
         logits = processor._get_logits(
             hidden_states, lm_head, logits_metadata, use_logits_buffer=False
         )
-        return logits, None
-    return head_output.logits, head_output.normalizer
+        plan = logits_metadata.beam_fused_prefill_plan
+        selected = None
+        if plan is not None and plan.projected_output_rows < logits.shape[0]:
+            from sglang.srt.beam_search.first_level_opt import select_fused_rows
+
+            # The dense path has already gathered and transformed the full
+            # vocabulary. Never index a rank-local weight with global IDs.
+            start = plan.config.token_start
+            stride = 1 + len(plan.root_codes)
+            rows, selected = select_fused_rows(
+                plan,
+                logits[::stride, start : start + plan.config.codebook_size].float(),
+            )
+            logits = logits[rows]
+        return BeamTrieHeadOutput(logits, None, selected)
+    return head_output
+
+
+def supports_beam_trie_projection(lm_head) -> bool:
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+    return isinstance(
+        lm_head, VocabParallelEmbedding
+    ) and not should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
 
 
 def compute_beam_trie_logits(
@@ -122,16 +146,12 @@ def compute_beam_trie_logits(
     logits_metadata: LogitsMetadata,
 ) -> Optional[BeamTrieHeadOutput]:
     """Compact SID logits for trie decode rows; None runs the dense path."""
-    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
-    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-
     output_head = processor.beam_trie_output_head
     depths = logits_metadata.beam_trie_levels
     if (
         output_head is None
         or depths is None
-        or not isinstance(lm_head, VocabParallelEmbedding)
-        or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+        or not supports_beam_trie_projection(lm_head)
     ):
         return None
     if depths.ndim != 1 or depths.shape[0] != hidden_states.shape[0]:
@@ -144,13 +164,14 @@ def compute_beam_trie_logits(
     def transform(logits: torch.Tensor) -> torch.Tensor:
         return _transform_logits(processor, logits)
 
+    selected_branch_indices = root_logits = None
     fused_plan = logits_metadata.beam_fused_prefill_plan
     if fused_plan is not None and fused_plan.prune_before_lm_head:
         from sglang.srt.beam_search.first_level_opt import (
             preprune_fused_hidden_states_before_lm_head,
         )
 
-        hidden_states, depths, selected_branch_indices = (
+        hidden_states, depths, selected_branch_indices, root_logits = (
             preprune_fused_hidden_states_before_lm_head(
                 pruned_states=hidden_states,
                 plan=fused_plan,
@@ -161,7 +182,6 @@ def compute_beam_trie_logits(
                 transform=transform,
             )
         )
-        fused_plan.selected_branch_indices = selected_branch_indices
 
     head_output = output_head.project_mixed(
         hidden_states,
@@ -174,7 +194,12 @@ def compute_beam_trie_logits(
     # Match the dense path: logit_scale runs in the LM-head dtype, then
     # scoring and softcapping consume FP32 logits.
     logits = transform(head_output.logits).float()
-    return BeamTrieHeadOutput(logits=logits, normalizer=head_output.normalizer)
+    if root_logits is not None:
+        # A grouped projection can round differently near the cutoff. Score
+        # each root with the exact transformed logits used to choose it.
+        for i, entry in enumerate(fused_plan.entries):
+            logits[entry.output_start].copy_(root_logits[i])
+    return BeamTrieHeadOutput(logits, head_output.normalizer, selected_branch_indices)
 
 
 def _project_lm_head(

@@ -1294,8 +1294,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
             if extend_position_info is None:
-                if batch.qrp_fused_positions is not None:
-                    positions = batch.qrp_fused_positions
+                if batch.qrp_fused_prefill_plan is not None:
+                    positions = batch.qrp_fused_prefill_plan.positions
                     ret.extend_start_loc = torch.zeros_like(ret.extend_seq_lens)
                     if ret.extend_seq_lens.numel() > 1:
                         ret.extend_start_loc[1:] = torch.cumsum(

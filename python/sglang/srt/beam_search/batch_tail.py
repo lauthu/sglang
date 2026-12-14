@@ -110,8 +110,6 @@ def strip_beam_tail(batch: ScheduleBatch) -> None:
     """Restore the 1:1 reqs<->rows layout. Called at the entry of every batch
     mutation (filter / merge / prepare), so the tail spans one forward."""
     batch.qrp_fused_prefill_plan = None
-    batch.qrp_fused_positions = None
-    batch.qrp_branch_cache_loc = None
     tail = batch.beam_tail
     if tail is None:
         return

@@ -1198,6 +1198,7 @@ class PrefillAdder:
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
+        self.num_mixed_decode_tokens = num_mixed_decode_tokens
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
@@ -1489,6 +1490,24 @@ class PrefillAdder:
                 return AddReqResult.OTHER
 
         return AddReqResult.CONTINUE
+
+    def try_reserve_fused_prefill(self, sibling_rows: int) -> bool:
+        """Charge physical work once the prompt batch is final.
+
+        Siblings replace the optional decode rows in this forward. Their KV
+        was already reserved by beam_decode_budget. Prompt lengths and cache
+        hit statistics count only user input.
+        """
+        delta = sibling_rows - self.num_mixed_decode_tokens
+        if delta > self.rem_input_tokens or (
+            self.rem_chunk_tokens is not None and delta > self.rem_chunk_tokens
+        ):
+            return False
+        self.rem_input_tokens -= delta
+        if self.rem_chunk_tokens is not None:
+            self.rem_chunk_tokens -= delta
+        self.num_mixed_decode_tokens = 0
+        return True
 
     def _update_prefill_budget(
         self,
@@ -2233,7 +2252,14 @@ class PrefillAdder:
         if self.chunked_req_waits:
             return AddReqResult.NO_TOKEN
 
-        if req.sampling_params.ignore_eos and self.tree_cache.disable:
+        # Trie leaders have neutral sampling parameters. The ignore-EOS
+        # heuristic prices one row per token and misses the D2 sibling slots.
+        # Keep the fixed-length beam budget even with prefix caching disabled.
+        if (
+            req.sampling_params.ignore_eos
+            and self.tree_cache.disable
+            and (req.beam_group is None or not req.beam_group.device_history)
+        ):
             return self.add_one_req_ignore_eos(req, truncation_align_size)
 
         max_new = self._swa_new_tokens(req)

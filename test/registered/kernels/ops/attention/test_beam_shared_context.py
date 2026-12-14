@@ -18,6 +18,7 @@ import itertools
 import math
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -167,7 +168,147 @@ def _run(kernel, case, *, poison_partials=False, **kwargs):
     return output
 
 
+def _fused_prefill_batch(table, slots):
+    from sglang.srt.beam_search.first_level_opt import (
+        augment_schedule_batch_for_fused_prefill,
+        ordered_roots,
+    )
+    from sglang.srt.beam_search.forward_inputs import build_beam_forward_inputs
+    from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
+    from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    device = table.device
+    trie = BeamTrieConstraint(
+        TrieOutputHeadConfig("", 10, 3, 3),
+        torch.ones(3, device=device, dtype=torch.bool),
+        torch.ones((3, 3), device=device, dtype=torch.bool),
+        torch.ones((9, 3), device=device, dtype=torch.bool),
+        None,
+        (3, 9, 27),
+    )
+    ordered_roots(trie, "reverse")
+    rows = torch.tensor([3, 1], device=device)
+    req_to_token = table.new_zeros((4, 8))
+    req_to_token[rows] = table
+    batch = SimpleNamespace(
+        reqs=[
+            SimpleNamespace(beam_group=SimpleNamespace(beam_width=w)) for w in (2, 4)
+        ],
+        device=device,
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+        req_pool_indices=rows,
+        tree_cache=None,
+        seq_lens_cpu=torch.tensor([4, 8]),
+        extend_lens=[4, 3],
+        prefix_lens=[0, 5],
+        extend_num_tokens=7,
+        input_ids=torch.arange(7, device=device),
+        prefill_input_ids_cpu=None,
+        out_cache_loc=torch.cat([table[0, :4], table[1, 5:]]),
+    )
+    with patch("sglang.srt.mem_cache.allocation.alloc_token_slots", return_value=slots):
+        previous = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            augment_schedule_batch_for_fused_prefill(
+                batch, trie, order="reverse", prune_before_lm_head=True
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+    return SimpleNamespace(
+        batch_size=2,
+        forward_mode=ForwardMode.EXTEND,
+        beam=build_beam_forward_inputs(
+            batch, SimpleNamespace(beam_trie_compact_enabled=True)
+        ),
+    )
+
+
 class TestBeamSharedContextAttention(CustomTestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9,
+        "FA4 requires SM90 or newer",
+    )
+    def test_fused_prefill_sibling_isolation(self):
+        """Each sibling sees exactly its own K/V and the complete prompt,
+        including a cached prefix. Changing one sibling cannot affect others.
+        """
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+            FlashAttentionMetadata,
+        )
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        capability = torch.cuda.get_device_capability()
+        if capability[0] == 12:
+            from sglang.kernels.ops.attention.flash_attention_v4_sm120 import (
+                flash_attn_with_kvcache,
+            )
+        else:
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                flash_attn_with_kvcache,
+            )
+
+        fa = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        fa.fa_impl_ver = 4
+        fa._fa_kernels = {4: (None, flash_attn_with_kvcache)}
+        fa.device_capability = capability
+        fa.forward_metadata = FlashAttentionMetadata()
+        fa.page_size = fa.num_splits = fa.decode_num_splits = 1
+        fa.use_mla = fa.fa_skip_kv_cache = False
+        fa.kv_cache_dtype_str = "auto"
+        fa.kv_cache_is_mxfp8 = fa.mxfp8_via_bf16 = False
+        fa.local_attn_builder = None
+        layer = RadixAttention(4, 128, 128**-0.5, 2, layer_id=0)
+        # Four uncached tokens in the first prompt and the last three of eight
+        # in the second. The six sibling queries follow both prompts.
+        for name, kernel in KERNELS.items():
+            with self.subTest(kernel=name):
+                case = _case({3: ([4, 8], [1, 1])}, head_dim=128, decode_capacity=1)
+                bucket = case.buckets[0]
+                kv = SimpleNamespace(kv=lambda: (case.k_buffer, case.v_buffer))
+                fa.token_to_kv_pool = SimpleNamespace(
+                    layer_router=SimpleNamespace(read=lambda layer_id: kv)
+                )
+                fa._fused_prefill_branch_kernel = kernel
+                prompt = torch.randn_like(case.q[:1].expand(7, -1, -1))
+                rows = bucket.row_indices.flatten().long()
+                q = torch.cat([prompt, case.q[rows]])
+                table = torch.zeros(2, 8, dtype=torch.int32, device="cuda")
+                table[0, :4] = bucket.context_slots[:4]
+                table[1] = bucket.context_slots[4:]
+                batch = _fused_prefill_batch(table, bucket.decode_slots.flatten())
+
+                def forward():
+                    return fa.forward_extend(q, None, None, layer, batch).view_as(q)
+
+                output = forward()
+                for i, end in enumerate((1, 2, 3, 4, 6, 7, 8)):
+                    slots = table[int(i >= 4), :end]
+                    keys = case.k_buffer[slots].float().repeat_interleave(2, dim=1)
+                    values = case.v_buffer[slots].float().repeat_interleave(2, dim=1)
+                    scores = torch.einsum("hd,lhd->hl", q[i].float(), keys)
+                    ref = torch.einsum(
+                        "hl,lhd->hd", (scores * layer.scaling).softmax(-1), values
+                    )
+                    torch.testing.assert_close(
+                        output[i].float(), ref, rtol=1e-2, atol=1e-2
+                    )
+                torch.testing.assert_close(
+                    output[7:].float(), case.reference[rows], rtol=1e-2, atol=1e-2
+                )
+                row = 7 + 3
+                slot = int(bucket.decode_slots[1, 0])
+                case.k_buffer[slot] = q[row, ::2] * 8
+                case.v_buffer[slot].fill_(8)
+                changed = forward()
+                self.assertGreater((changed[row] - output[row]).abs().max().item(), 1)
+                other = torch.arange(len(q), device="cuda") != row
+                torch.testing.assert_close(
+                    changed[other], output[other], atol=0, rtol=0
+                )
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_kernels_match_fp32_reference(self):
         """Each kernel writes only its buckets' rows. Split-KV also with empty

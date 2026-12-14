@@ -92,7 +92,7 @@ def free_member_rows(group, storage) -> None:
     if end > start:
         # The rewind below is required: without it the leader's own per-Req
         # release frees this decode region a second time.
-        slots = storage.requests.req_to_token[group.all_rows, start:end]
+        slots = storage.requests.req_to_token[group.current_all_rows, start:end]
         storage.free_tokens(slots.flatten().unique())
         leader.kv.set_row_len(start)
     storage.release_rows(group.member_rows_cpu.tolist())
@@ -118,7 +118,7 @@ def remap_kv_mapping(
     # Gather active parent slots first so expanding from R < beam_width parents
     # into beam_width destination rows never reads uninitialized tail rows.
     source = rows if src_rows is None else src_rows
-    old_mapping = req_to_token[source, prefix_len:seq_len].clone()
+    old_mapping = req_to_token[source, prefix_len:seq_len]
     new_mapping = old_mapping[parent_idx]
     req_to_token[rows, prefix_len:seq_len] = new_mapping
     return old_mapping, new_mapping

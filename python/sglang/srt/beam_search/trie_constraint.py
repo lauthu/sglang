@@ -106,9 +106,18 @@ class BeamTrieConstraint:
         level2_masks: Optional[torch.Tensor],
         level2_sparse: Optional[_SparseLevel2],
         level_cardinalities: tuple[int, int, int],
+        root_codes_cpu: Optional[torch.Tensor] = None,
     ):
         self.config = config
         self.root_mask = root_mask
+        # Manually constructed constraints may derive the keys once at init.
+        self.root_codes_cpu = (
+            root_codes_cpu
+            if root_codes_cpu is not None
+            else root_mask.cpu().nonzero().flatten()
+        )
+        self.root_order = None
+        self.ordered_roots = None
         self.level1_masks = level1_masks
         self.level2_masks = level2_masks
         self.level2_sparse = level2_sparse
@@ -228,6 +237,7 @@ class BeamTrieConstraint:
         return cls(
             config=config,
             root_mask=torch.from_numpy(root_mask).to(device),
+            root_codes_cpu=torch.from_numpy(a_keys.astype(np.int64)),
             level1_masks=torch.from_numpy(level1_masks).to(device),
             level2_masks=(
                 torch.from_numpy(level2_masks).to(device)

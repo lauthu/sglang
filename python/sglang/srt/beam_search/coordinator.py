@@ -45,12 +45,12 @@ import torch
 
 from sglang.srt.beam_search.beam_group import BeamGroup, BeamGroupState
 from sglang.srt.beam_search.first_level_opt import (
-    TELEMETRY,
+    FusedPrefillPlan,
     augment_schedule_batch_for_fused_prefill,
-    is_compact_d2_enabled,
-    is_fused_prefill_enabled,
-    ordered_valid_root_codes,
+    first_level_mode,
+    ordered_roots,
     root_logprobs_for_codes,
+    root_order,
     should_fuse_prefill_batch,
 )
 from sglang.srt.beam_search.fork import (
@@ -130,6 +130,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     trie_constraint: Optional[BeamTrieConstraint] = None
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
+    mode: str = msgspec.field(default_factory=first_level_mode)
+    fusion_enabled: bool = False
+    order: str = msgspec.field(default_factory=root_order)
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
 
     def __post_init__(self) -> None:
@@ -144,6 +147,25 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
 
                 self._trie_selection_graph_cache = TrieSelectionGraphCache()
+
+        if self.trie_constraint is not None:
+            if self.mode != "native":
+                ordered_roots(self.trie_constraint, self.order)
+
+    def configure_fused_prefill(self, model_runner) -> None:
+        if self.trie_constraint is None or self.mode not in (
+            "fused_prefill",
+            "fused_prefill_pruned",
+        ):
+            return
+        from sglang.srt.beam_search.fused_prefill_capability import (
+            fused_prefill_unsupported_reason,
+        )
+
+        reason = fused_prefill_unsupported_reason(model_runner, self.mode)
+        self.fusion_enabled = reason is None
+        if reason is not None:
+            logger.warning("%s using two-step search: %s", self.mode, reason)
 
     def _storage(self):
         """Where member rows and their token ids are taken and given back."""
@@ -249,9 +271,18 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
             # Trie groups always decode max_new_tokens steps, so this bound is exact.
             num_valid_roots = self.trie_constraint.level_cardinalities[0]
+            if (
+                self.mode == "fused_prefill"
+                and num_valid_roots > self.req_to_token_pool.size
+            ):
+                return (
+                    f"Joint search needs {num_valid_roots} request rows "
+                    f"for two-step D2, but the pool holds {self.req_to_token_pool.size}. "
+                    "Raise --max-running-requests."
+                )
             fused_extra = (
                 max(0, num_valid_roots - beam_width)
-                if is_fused_prefill_enabled(self.trie_constraint) and max_new_tokens >= 2
+                if self.mode == "fused_prefill" or self.fusion_enabled
                 else 0
             )
             required_kv_slots = (
@@ -297,10 +328,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 dtype=torch.int64,
                 device=self.req_to_token_pool.device,
             )
-            if is_fused_prefill_enabled(self.trie_constraint) and max_new_tokens >= 2:
-                group.transient_fused_extra_slots = max(
-                    0, self.trie_constraint.level_cardinalities[0] - beam_width
-                )
+            group.transient_fused_extra_slots = fused_extra
+            if self.mode == "fused_prefill":
+                group.reserved_width = max(beam_width, num_valid_roots)
         group.leader = req
         group.prompt_len = prompt_len
 
@@ -327,7 +357,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if self._num_live_groups == 0:
             return 0
         return sum(
-            r.beam_group.beam_width - 1
+            r.beam_group.reserved_width - 1
             for r in reqs
             if r.beam_group is not None
             and r.beam_group.member_rows is None
@@ -349,12 +379,27 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         # Out-of-vocab ids never match; past int64 they would break BeamGroup's tensor.
         return sorted(t for t in stop_ids if 0 <= t < vocab_size)
 
-    def maybe_prepare_fused_prefill(self, batch: ScheduleBatch) -> None:
+    def maybe_prepare_fused_prefill(self, batch: ScheduleBatch, adder) -> None:
         if self._num_live_groups == 0:
             return
-        if should_fuse_prefill_batch(batch, self.trie_constraint):
-            assert self.trie_constraint is not None
-            augment_schedule_batch_for_fused_prefill(batch, self.trie_constraint)
+        trie = self.trie_constraint
+        if (
+            trie is not None
+            and self.fusion_enabled
+            and should_fuse_prefill_batch(batch)
+            and adder.try_reserve_fused_prefill(
+                len(batch.reqs) * trie.level_cardinalities[0]
+            )
+        ):
+            augment_schedule_batch_for_fused_prefill(
+                batch,
+                trie,
+                order=self.order,
+                prune_before_lm_head=self.mode == "fused_prefill_pruned",
+            )
+            slots = batch.qrp_fused_prefill_plan.branch_decode_slots
+            for i, req in enumerate(batch.reqs):
+                req.beam_group.unbound_prefill_slots = slots[i]
             # Rebind batch lengths out of place (schedule-batch mutation rule)
             # so record_batch_in_overlap snapshots the post-D2 sequence length
             # (P + 1) while fused_plan preserves exact prompt lengths (P).
@@ -377,40 +422,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if logits_output is None or logits_output.next_token_logits is None:
             return
         if batch.forward_mode.is_decode():
-            trace_diag = envs.SGLANG_BEAM_TRACE_DIAGNOSTICS.get()
-            if trace_diag:
-                sel_s = torch.cuda.Event(enable_timing=True)
-                sel_e = torch.cuda.Event(enable_timing=True)
-                depths = [
-                    r.beam_group.num_generated
-                    for r in batch.reqs
-                    if r.beam_group is not None
-                ]
-                torch.cuda.nvtx.range_push(f"qrp_select_decode[depths={depths}]")
-                sel_s.record()
             self.select_and_relay_decode(batch, logits_output)
-            if trace_diag:
-                sel_e.record()
-                torch.cuda.nvtx.range_pop()
-                TELEMETRY.record_gpu_span(
-                    {
-                        "span": "beam_selection_decode",
-                        "depths": depths,
-                        "rids": [str(r.rid) for r in batch.reqs],
-                    },
-                    sel_s,
-                    sel_e,
-                )
         elif batch.forward_mode.is_extend():
-            trace_diag = envs.SGLANG_BEAM_TRACE_DIAGNOSTICS.get()
-            if trace_diag:
-                sel_s = torch.cuda.Event(enable_timing=True)
-                sel_e = torch.cuda.Event(enable_timing=True)
-                torch.cuda.nvtx.range_push("qrp_select_prefill")
-                sel_s.record()
             capture = logits_output.beam
             fused_plan = getattr(batch, "qrp_fused_prefill_plan", None)
-            if fused_plan is not None and capture is not None and capture.fused_prefill:
+            if fused_plan is not None:
+                assert capture is not None and capture.fused_prefill
                 for i, req in enumerate(batch.reqs):
                     group = req.beam_group
                     if (
@@ -421,25 +438,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                         or req.is_retracted
                         or req.finished()
                     ):
+                        self._release_unbound_prefill(group)
                         continue
                     self.select_leader_fused_prefill(
                         req,
                         i,
                         fused_plan,
-                        batch.qrp_branch_cache_loc,
                         logits_output,
                         tick=batch.forward_iter,
-                    )
-                if trace_diag:
-                    sel_e.record()
-                    torch.cuda.nvtx.range_pop()
-                    TELEMETRY.record_gpu_span(
-                        {
-                            "span": "beam_selection_fused_d1_d2",
-                            "rids": [str(r.rid) for r in batch.reqs],
-                        },
-                        sel_s,
-                        sel_e,
                     )
                 return
             leader_pos = {
@@ -466,17 +472,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 self.select_leader_prefill(
                     req, leader_pos[i], logits_output, tick=batch.forward_iter
                 )
-            if trace_diag:
-                sel_e.record()
-                torch.cuda.nvtx.range_pop()
-                TELEMETRY.record_gpu_span(
-                    {
-                        "span": "beam_selection_d1_root",
-                        "rids": [str(r.rid) for r in batch.reqs],
-                    },
-                    sel_s,
-                    sel_e,
-                )
 
     def select_leader_prefill(
         self,
@@ -488,7 +483,18 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """Launch half of the leader's prefill tick: first selection, member-row
         spawn, and the relay overwrite (the sampled token is void)."""
         group: BeamGroup = req.beam_group
-        if is_compact_d2_enabled(self.trie_constraint) and not group.next_step_is_final():
+        # C1 expands every root even in mixed batches or if the last
+        # chunk has no room for siblings. C2 and compact use native D1
+        # pruning whenever R >= W.
+        if (
+            self.trie_constraint is not None
+            and self.mode != "native"
+            and not group.next_step_is_final()
+            and (
+                self.mode == "fused_prefill"
+                or self.trie_constraint.level_cardinalities[0] < group.beam_width
+            )
+        ):
             self._select_leader_prefill_compact(req, pos, logits_output, tick=tick)
             return
         top_logprobs, top_tokens = self.group_topk_logprobs(
@@ -501,12 +507,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         )
         final = group.next_step_is_final()
         next_tokens, _ = self.select_group(group, top_logprobs, top_tokens, tick)
-        TELEMETRY.counts["prefill.native.reqs"] += 1
-        if self.trie_constraint is not None:
-            r_valid = self.trie_constraint.level_cardinalities[0]
-            TELEMETRY.counts["d1.finite_rows"] += min(r_valid, group.beam_width)
-            TELEMETRY.counts["d1.neginf_pad_rows"] += max(0, group.beam_width - r_valid)
-        self._maybe_dump_diagnostic_d1(req, group, top_logprobs, top_tokens)
         if final:
             # Prefill-terminated (max_new_tokens == 1): no spawn, but the relay
             # slot still needs a token so an overshoot step has a valid input.
@@ -521,6 +521,25 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         req.output_ids.append(0)  # length placeholder; DAG owns history
         self._stash_next_tokens(group.all_rows, next_tokens)
 
+    def _advance_root_rows(self, group, root_piece, root_codes, normalizer, tick):
+        """Stage the D1 roots for D2 selection."""
+        logprobs, tokens = root_logprobs_for_codes(
+            self.trie_constraint, root_piece, root_codes, normalizer
+        )
+        sel = SelectResult(
+            next_tokens=tokens,
+            parent_idx=torch.zeros_like(tokens),
+            new_cum_logprobs=logprobs,
+            num_survivors=tokens.new_full((), len(tokens)),
+            fin_tokens=torch.zeros_like(tokens),
+            fin_parent_idx=torch.zeros_like(tokens),
+            fin_cum_logprobs=torch.zeros_like(logprobs),
+            num_finished=tokens.new_zeros(()),
+        )
+        group.advance_frontier(sel, tick)
+        group.trie_prefix_codes = root_codes.unsqueeze(1)
+        return tokens
+
     def _select_leader_prefill_compact(
         self,
         req: Req,
@@ -529,72 +548,32 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         *,
         tick: int = 0,
     ) -> None:
-        """Arm B: map valid trie roots deterministically without sorting or -inf
-        padding, spawn full member slot reservation, and mark only R rows active
-        for D2."""
+        """Expand all valid roots on R rows, then return to W rows at D3."""
         assert self.trie_constraint is not None
         group: BeamGroup = req.beam_group
-        root_codes = ordered_valid_root_codes(self.trie_constraint)
+        root_codes, _ = ordered_roots(self.trie_constraint, self.order)
         num_roots = int(root_codes.numel())
-        if num_roots >= group.beam_width:
-            # No compression possible when valid roots >= beam_width.
-            top_logprobs, top_tokens = self.group_topk_logprobs(
-                group,
-                [logits_output.beam.leader_logits[pos : pos + 1]],
-                self._capture_normalizers(
-                    logits_output.beam,
-                    leader_slice=slice(pos, pos + 1),
-                ),
-            )
-            next_tokens, _ = self.select_group(group, top_logprobs, top_tokens, tick)
-            self._spawn_member_rows(group, req)
-            req.output_ids.append(0)
-            self._stash_next_tokens(group.all_rows, next_tokens)
-            return
-
         norm_list = self._capture_normalizers(
             logits_output.beam, leader_slice=slice(pos, pos + 1)
         )
         norm = None if norm_list is None else norm_list[0]
-        root_logprobs, root_tokens = root_logprobs_for_codes(
-            self.trie_constraint,
+        root_tokens = self._advance_root_rows(
+            group,
             logits_output.beam.leader_logits[pos : pos + 1],
             root_codes,
             norm,
+            tick,
         )
-        zero_parent = torch.zeros_like(root_tokens)
-        sel = SelectResult(
-            next_tokens=root_tokens,
-            parent_idx=zero_parent,
-            new_cum_logprobs=root_logprobs,
-            num_survivors=torch.full(
-                (), num_roots, dtype=torch.int64, device=root_tokens.device
-            ),
-            fin_tokens=torch.zeros_like(root_tokens),
-            fin_parent_idx=torch.zeros_like(zero_parent),
-            fin_cum_logprobs=torch.zeros_like(root_logprobs),
-            num_finished=torch.zeros((), dtype=torch.int64, device=root_tokens.device),
-        )
-        group.advance_frontier(sel, tick)
-        group.trie_prefix_codes = root_codes.unsqueeze(1)
-
-        self._spawn_member_rows(group, req)
+        self._spawn_member_rows(group, req, width=max(num_roots, group.beam_width))
         group.set_active_width(num_roots)
         req.output_ids.append(0)
         self._stash_next_tokens(group.current_all_rows, root_tokens)
-
-        TELEMETRY.counts["prefill.compact_d2.reqs"] += 1
-        TELEMETRY.counts["d1.finite_rows"] += num_roots
-        self._maybe_dump_diagnostic_d1(
-            req, group, root_logprobs.unsqueeze(0), root_tokens.unsqueeze(0)
-        )
 
     def select_leader_fused_prefill(
         self,
         req: Req,
         req_idx: int,
-        fused_plan,
-        branch_cache_loc: torch.Tensor,
+        fused_plan: FusedPrefillPlan,
         logits_output: LogitsProcessorOutput,
         *,
         tick: int,
@@ -605,13 +584,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         group: BeamGroup = req.beam_group
         entry = fused_plan.entries[req_idx]
         num_roots = entry.num_branches
-        kept_roots = (
-            entry.kept_branches if entry.kept_branches > 0 else num_roots
-        )
-        row_base = sum(
-            1 + (e.kept_branches if e.kept_branches > 0 else e.num_branches)
-            for e in fused_plan.entries[:req_idx]
-        )
+        kept_roots = entry.kept_branches
+        row_base = entry.output_start
         row_end = row_base + 1 + kept_roots
 
         capture = logits_output.beam
@@ -630,47 +604,23 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
         if (
             fused_plan.prune_before_lm_head
-            and fused_plan.selected_branch_indices is not None
+            and capture.selected_branch_indices is not None
         ):
-            sel_branch_idx = fused_plan.selected_branch_indices[req_idx]
+            sel_branch_idx = capture.selected_branch_indices[req_idx]
             active_root_codes = fused_plan.root_codes[sel_branch_idx]
         else:
             sel_branch_idx = None
             active_root_codes = fused_plan.root_codes
 
-        root_logprobs, root_tokens = root_logprobs_for_codes(
-            self.trie_constraint, root_piece, active_root_codes, root_norm
-        )
-        zero_parent = torch.zeros_like(root_tokens)
-        sel_d1 = SelectResult(
-            next_tokens=root_tokens,
-            parent_idx=zero_parent,
-            new_cum_logprobs=root_logprobs,
-            num_survivors=torch.full(
-                (), kept_roots, dtype=torch.int64, device=root_tokens.device
-            ),
-            fin_tokens=torch.zeros_like(root_tokens),
-            fin_parent_idx=torch.zeros_like(zero_parent),
-            fin_cum_logprobs=torch.zeros_like(root_logprobs),
-            num_finished=torch.zeros((), dtype=torch.int64, device=root_tokens.device),
-        )
-        group.advance_frontier(sel_d1, tick)
-        group.trie_prefix_codes = active_root_codes.unsqueeze(1)
-        self._maybe_dump_diagnostic_d1(
-            req, group, root_logprobs.unsqueeze(0), root_tokens.unsqueeze(0)
-        )
+        self._advance_root_rows(group, root_piece, active_root_codes, root_norm, tick)
 
         # Level-2 (D2) selection on the same forward's sibling-branch outputs.
         top_logprobs_d2, top_tokens_d2 = self.group_topk_logprobs(
             group, [branch_piece], branch_norm
         )
-        self._maybe_dump_diagnostic_d2_pre(
-            req, group, top_logprobs_d2, top_tokens_d2
-        )
         next_tokens_d2, parent_idx_d2 = self.select_group(
             group, top_logprobs_d2, top_tokens_d2, tick
         )
-        self._maybe_dump_diagnostic_d2_post(req, group)
 
         self._spawn_member_rows(group, req)
         group.set_active_width(group.beam_width)
@@ -678,21 +628,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         # Bind the W surviving beams' position-P KV slots from the R branch slots,
         # and stage all unreferenced branch slots (including the R - W pre-pruned
         # branches in C2) as orphans for deferred reclaim.
-        req_branch_slots = branch_cache_loc[
-            req_idx * num_roots : (req_idx + 1) * num_roots
-        ].to(torch.int32)
-        old_map = req_branch_slots.unsqueeze(1)
+        old_map = fused_plan.branch_decode_slots[req_idx].unsqueeze(1)
         assert parent_idx_d2 is not None
         phys_parent_idx = (
-            parent_idx_d2
-            if sel_branch_idx is None
-            else sel_branch_idx[parent_idx_d2]
+            parent_idx_d2 if sel_branch_idx is None else sel_branch_idx[parent_idx_d2]
         )
         new_map = old_map[phys_parent_idx]
         p_len = group.prompt_len
         self.req_to_token_pool.req_to_token[group.all_rows, p_len : p_len + 1] = new_map
         group.slots_allocated += num_roots
         group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+        group.unbound_prefill_slots = None
 
         # Advance leader lengths for the fused D1+D2 token step: prompt KV [0, P)
         # stays untouched for checkpoint_kv_cache (which reads req.extend_end == P),
@@ -702,8 +648,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         req.output_ids.append(0)
 
         self._stash_next_tokens(group.all_rows, next_tokens_d2)
-        TELEMETRY.counts["d1.finite_rows"] += kept_roots
-        TELEMETRY.counts["d2.fused_in_prefill.reqs"] += 1
 
     def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:
         """Deferred half of the leader's prefill tick: fold the staged selection
@@ -716,10 +660,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if group.commit_pending(up_to_tick):
             self._finish_group(group)
 
-    def _spawn_member_rows(self, group: BeamGroup, leader: Req) -> None:
-        rows = self._storage().take_rows(group.beam_width - 1)
+    def _spawn_member_rows(
+        self, group: BeamGroup, leader: Req, *, width: Optional[int] = None
+    ) -> None:
+        width = width or group.beam_width
+        rows = self._storage().take_rows(width - 1)
         assert rows is not None, (
-            f"Beam member spawn needs {group.beam_width - 1} req-to-token slots "
+            f"Beam member spawn needs {width - 1} req-to-token slots "
             f"but only {self.req_to_token_pool.available_size()} are free; the "
             f"admission gate (get_num_allocatable_reqs) must reserve them."
         )
@@ -750,27 +697,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if tail is None:
             return
         capture = logits_output.beam
-        d2_groups = 0
-        d2_rows = 0
-        d3_groups = 0
-        d3_rows = 0
-        dump_dir = envs.SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR.get()
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if group.retired or group.state != BeamGroupState.DECODING:
                 continue
-            step_depth = group.num_generated
-            in_rows = 1 + (entry.end - entry.start)
-            if step_depth == 1:
-                d2_groups += 1
-                d2_rows += in_rows
-                TELEMETRY.counts["d2.decode_groups"] += 1
-                TELEMETRY.counts["d2.model_input_rows"] += in_rows
-            elif step_depth == 2:
-                d3_groups += 1
-                d3_rows += in_rows
-                TELEMETRY.counts["d3.decode_groups"] += 1
-                TELEMETRY.counts["d3.model_input_rows"] += in_rows
             pieces = [
                 capture.leader_logits[gi : gi + 1],
                 capture.tail_logits[entry.start : entry.end],
@@ -780,41 +710,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 leader_slice=slice(gi, gi + 1),
                 tail_slice=slice(entry.start, entry.end),
             )
-            if dump_dir and step_depth in (1, 2) and group.leader is not None:
-                self._maybe_dump_raw_decode_pieces(
-                    group.leader, step_depth, pieces, normalizers
-                )
             selected = None
-            if (
-                not dump_dir
-                and self._trie_selection_graph_cache is not None
-            ):
+            if self._trie_selection_graph_cache is not None:
                 selected = self._trie_selection_graph_cache.select(
                     self, group, pieces, normalizers, batch.forward_iter
                 )
-            if selected is not None:
-                TELEMETRY.counts[f"selection.d{step_depth + 1}.graph_replays"] += 1
-            else:
-                TELEMETRY.counts[f"selection.d{step_depth + 1}.eager"] += 1
+            if selected is None:
                 top_logprobs, top_tokens = self.group_topk_logprobs(
                     group, pieces, normalizers
                 )
-                if dump_dir and step_depth == 1 and group.leader is not None:
-                    self._maybe_dump_diagnostic_d2_pre(
-                        group.leader, group, top_logprobs, top_tokens
-                    )
                 selected = self.select_group(
                     group, top_logprobs, top_tokens, batch.forward_iter
                 )
-                if dump_dir and step_depth == 1 and group.leader is not None:
-                    self._maybe_dump_diagnostic_d2_post(group.leader, group)
             next_tokens, parent_idx = selected
             self._apply_survivors(group, next_tokens, parent_idx, batch.forward_iter)
-        shape_key = f"G2={d2_groups}({d2_rows})+G3={d3_groups}({d3_rows})"
-        TELEMETRY.decode_shape_hist[shape_key] += 1
-        TELEMETRY.max_decode_batch_rows = max(
-            TELEMETRY.max_decode_batch_rows, d2_rows + d3_rows
-        )
 
     def commit_decode(self, reqs: List[Req], forward_iter: int) -> None:
         """Deferred half: fold staged selections into the DAG and apply
@@ -914,6 +823,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     ) -> None:
         src_rows = group.current_all_rows
         rows = group.all_rows
+        if len(rows) > group.beam_width:
+            rows = rows[: group.beam_width]
         if parent_idx is not None:
             # Final steps skip this: their KV is never read again. Orphans are
             # staged, not freed here -- the set difference must not block launch.
@@ -970,7 +881,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         else:
             leader.finish_outside_step(FINISH_LENGTH(length=group.num_committed))
         self._free_member_rows(group)
-        self._maybe_dump_diagnostic_d3_final(leader, group)
         self._retire_group(group)
 
     def _abort_group(self, group: BeamGroup) -> None:
@@ -1000,11 +910,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         self._reclaim_orphans(group)
         free_member_rows(group, self._storage())
 
+    def _release_unbound_prefill(self, group: Optional[BeamGroup]) -> None:
+        if group is not None and group.unbound_prefill_slots is not None:
+            self._storage().free_tokens(group.unbound_prefill_slots)
+            group.unbound_prefill_slots = None
+
     def _retire_group(self, group: BeamGroup) -> None:
         # Exactly once per group, so the O(1) live gate stays accurate.
         if not group.retired:
             # Staged orphans are referenced by no row, so the retract-abort
             # path's direct fork.free_member_rows cannot see them.
+            self._release_unbound_prefill(group)
             self._reclaim_orphans(group)
             group.retired = True
             # Drops overshoot selections staged after the terminal commit.
@@ -1013,171 +929,3 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def _stash_next_tokens(self, rows: torch.Tensor, tokens: torch.Tensor) -> None:
         self.future_map.stash(rows, RelayPayload(bonus_tokens=tokens))
-
-    # ------------------------------------------------------------------
-    # Diagnostic intermediate-layer dump hooks (inert when dump dir is "")
-    # ------------------------------------------------------------------
-
-    def _diag_file(self, req: Req):
-        from pathlib import Path
-
-        dump_dir = envs.SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR.get()
-        if not dump_dir:
-            return None
-        out_dir = Path(dump_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        safe_rid = str(req.rid).replace("/", "_")
-        return out_dir / f"{safe_rid}.pt"
-
-    def _update_diag_bundle(self, req: Req, updates: dict) -> None:
-        path = self._diag_file(req)
-        if path is None:
-            return
-        bundle = torch.load(path, map_location="cpu", weights_only=False) if path.is_file() else {
-            "rid": str(req.rid),
-            "prompt_len": len(req.origin_input_ids),
-            "mode": envs.SGLANG_BEAM_FIRST_LEVEL_MODE.get(),
-            "root_order": envs.SGLANG_BEAM_ROOT_ORDER.get(),
-        }
-        bundle.update(updates)
-        torch.save(bundle, path)
-
-    def _maybe_dump_diagnostic_d1(
-        self,
-        req: Req,
-        group: BeamGroup,
-        top_logprobs: torch.Tensor,
-        top_tokens: torch.Tensor,
-    ) -> None:
-        if not envs.SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR.get():
-            return
-        lp = top_logprobs[0].detach().cpu()
-        tk = top_tokens[0].detach().cpu()
-        finite_mask = torch.isfinite(lp)
-        self._update_diag_bundle(
-            req,
-            {
-                "d1_logprobs": lp[finite_mask],
-                "d1_tokens": tk[finite_mask],
-                "d1_num_finite": int(finite_mask.sum().item()),
-                "d1_num_neginf": int((~finite_mask).sum().item()),
-                "d1_frontier_cum_logprobs": group.frontier_cum_logprobs.detach().cpu(),
-                "d1_prefix_codes": (
-                    None
-                    if group.trie_prefix_codes is None
-                    else group.trie_prefix_codes.detach().cpu()
-                ),
-            },
-        )
-
-    def _maybe_dump_diagnostic_d2_pre(
-        self,
-        req: Req,
-        group: BeamGroup,
-        top_logprobs: torch.Tensor,
-        top_tokens: torch.Tensor,
-    ) -> None:
-        if not envs.SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR.get():
-            return
-        cum = group.frontier_cum_logprobs.unsqueeze(1) + top_logprobs
-        flat_cum = cum.reshape(-1)
-        flat_tok = top_tokens.reshape(-1)
-        num_cand = top_logprobs.shape[1]
-        parent_rows = (
-            torch.arange(top_logprobs.shape[0], device=top_logprobs.device)
-            .unsqueeze(1)
-            .expand(-1, num_cand)
-            .reshape(-1)
-        )
-        finite = torch.isfinite(flat_cum)
-        valid_scores = flat_cum[finite].detach().cpu()
-        valid_b_tokens = flat_tok[finite].detach().cpu()
-        valid_parents = parent_rows[finite].detach().cpu()
-        assert group.trie_prefix_codes is not None
-        token_start_0 = self.trie_constraint.config.token_start_for_depth(0)
-        parent_a_tokens = (
-            group.trie_prefix_codes[:, 0].detach().cpu()[valid_parents] + token_start_0
-        )
-        # Rank 1800 vs 1801 boundary gap
-        k = group.beam_width
-        top_k_plus_1 = torch.topk(
-            valid_scores, min(k + 1, valid_scores.numel()), sorted=True
-        ).values
-        gap_1800_1801 = (
-            float(top_k_plus_1[k - 1] - top_k_plus_1[k])
-            if top_k_plus_1.numel() > k
-            else float("inf")
-        )
-        self._update_diag_bundle(
-            req,
-            {
-                "d2_all_valid_a_tokens": parent_a_tokens,
-                "d2_all_valid_b_tokens": valid_b_tokens,
-                "d2_all_valid_cum_scores": valid_scores,
-                "d2_num_valid_pairs": int(valid_scores.numel()),
-                "d2_rank_1800_score": float(top_k_plus_1[min(k - 1, top_k_plus_1.numel() - 1)]),
-                "d2_rank_1801_score": (
-                    float(top_k_plus_1[k]) if top_k_plus_1.numel() > k else None
-                ),
-                "d2_gap_1800_1801": gap_1800_1801,
-            },
-        )
-
-    def _maybe_dump_diagnostic_d2_post(self, req: Req, group: BeamGroup) -> None:
-        if not envs.SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR.get():
-            return
-        sel = group.last_staged_selection()
-        self._update_diag_bundle(
-            req,
-            {
-                "d2_selected_b_tokens": sel.next_tokens.detach().cpu(),
-                "d2_selected_parent_idx": sel.parent_idx.detach().cpu(),
-                "d2_selected_cum_logprobs": sel.new_cum_logprobs.detach().cpu(),
-                "d2_selected_prefix_codes": (
-                    None
-                    if group.trie_prefix_codes is None
-                    else group.trie_prefix_codes.detach().cpu()
-                ),
-            },
-        )
-
-    def _maybe_dump_raw_decode_pieces(
-        self,
-        req: Req,
-        step_depth: int,
-        pieces: Sequence[torch.Tensor],
-        normalizers: Optional[Sequence[torch.Tensor]],
-    ) -> None:
-        if not envs.SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR.get():
-            return
-        # Save raw candidate logits & normalizers for the 4 CPU-gold verification prompts
-        rid_str = str(req.rid)
-        if rid_str not in ("qrp-0000", "qrp-0001", "qrp-0002", "qrp-0003"):
-            return
-        raw_logits = torch.cat([p.detach().float().cpu() for p in pieces], dim=0)
-        raw_norm = (
-            None
-            if normalizers is None
-            else torch.cat([n.detach().float().cpu() for n in normalizers], dim=0)
-        )
-        self._update_diag_bundle(
-            req,
-            {
-                f"raw_step{step_depth}_logits": raw_logits,
-                f"raw_step{step_depth}_normalizer": raw_norm,
-            },
-        )
-
-    def _maybe_dump_diagnostic_d3_final(self, req: Req, group: BeamGroup) -> None:
-        if not envs.SGLANG_BEAM_DIAGNOSTIC_DUMP_DIR.get() or not group.final_results:
-            return
-        self._update_diag_bundle(
-            req,
-            {
-                "d3_final_tokens": [list(r.tokens) for r in group.final_results],
-                "d3_final_cum_logprobs": [float(r.cum_logprob) for r in group.final_results],
-                "d3_final_beam_scores": [float(r.beam_score) for r in group.final_results],
-                "length_penalty": float(group.length_penalty),
-                "num_committed": int(group.num_committed),
-            },
-        )

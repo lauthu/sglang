@@ -88,6 +88,7 @@ from sglang.srt.utils.device import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.first_level_opt import FusedPrefillPlan
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,7 @@ class LogitsProcessorOutput:
     # selection; see beam_search.logits_capture.
     beam: Optional[BeamLogitsCapture] = None
     beam_normalizer: Optional[torch.Tensor] = None
+    beam_selected_branch_indices: Optional[List[torch.Tensor]] = None
 
     ## Part 5: Customized Info
     customized_info: Optional[Dict[str, List[Any]]] = None
@@ -426,7 +428,7 @@ class LogitsMetadata:
     is_prefill_only: bool = False
     beam_trie_levels: Optional[torch.Tensor] = None
     beam_fused_select_index: Optional[torch.Tensor] = None
-    beam_fused_prefill_plan: Optional[Any] = None
+    beam_fused_prefill_plan: Optional["FusedPrefillPlan"] = None
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
@@ -840,40 +842,18 @@ class LogitsProcessor(nn.Module):
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
             # Compute logits for both input and sampled tokens.
-            beam_normalizer = None
-            if self.beam_trie_output_head is None:
-                fused_plan = logits_metadata.beam_fused_prefill_plan
-                if fused_plan is not None and fused_plan.prune_before_lm_head:
-                    from sglang.srt.beam_search.first_level_opt import (
-                        preprune_fused_hidden_states_before_lm_head,
-                    )
-                    from sglang.srt.beam_search.trie_config import get_beam_trie_config
-                    from sglang.srt.beam_search.trie_output_head import (
-                        _project_lm_head,
-                        _transform_logits,
-                    )
-
-                    trie_cfg = get_beam_trie_config(self.config)
-                    if trie_cfg is not None:
-                        pruned_states, _, selected_branch_indices = (
-                            preprune_fused_hidden_states_before_lm_head(
-                                pruned_states=pruned_states,
-                                plan=fused_plan,
-                                weight=lm_head.weight,
-                                token_start=trie_cfg.token_start_for_depth(0),
-                                codebook_size=trie_cfg.codebook_size,
-                                project=lambda h, w: _project_lm_head(self, h, w),
-                                transform=lambda l: _transform_logits(self, l),
-                            )
-                        )
-                        fused_plan.selected_branch_indices = selected_branch_indices
+            beam_normalizer = selected = None
+            if (
+                self.beam_trie_output_head is None
+                and logits_metadata.beam_fused_prefill_plan is None
+            ):
                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 
-                logits, beam_normalizer = beam_trie_logits(
-                    self, pruned_states, lm_head, logits_metadata
-                )
+                output = beam_trie_logits(self, pruned_states, lm_head, logits_metadata)
+                logits, beam_normalizer = output.logits, output.normalizer
+                selected = output.selected_branch_indices
             sampled_logits = (
                 logits[sample_indices] if sample_indices is not None else logits
             )
@@ -885,6 +865,7 @@ class LogitsProcessor(nn.Module):
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
                 beam_normalizer=beam_normalizer,
+                beam_selected_branch_indices=selected,
             )
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(

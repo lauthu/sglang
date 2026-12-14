@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -37,7 +37,7 @@ class BeamForwardInputs:
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
     # Fused prompt + sibling-branch prefill plan (Arm C).
-    fused_prefill_plan: Optional[Any] = None
+    fused_prefill_plan: Optional[FusedPrefillPlan] = None
 
 
 def build_beam_forward_inputs(

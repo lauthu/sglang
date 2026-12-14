@@ -1656,6 +1656,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # Sibling rows need live attention metadata and a variable number of
+        # logits per request. Only Breakable runs both operations eagerly.
+        beam = getattr(forward_batch, "beam", None)
+        if (
+            beam is not None
+            and beam.fused_prefill_plan is not None
+            and not self._is_breakable_backend
+        ):
+            return False
+
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -2692,6 +2702,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if output.beam_normalizer is not None
                 else None
             ),
+            beam_selected_branch_indices=output.beam_selected_branch_indices,
         )
 
     def _finalize_execute_output(
