@@ -56,6 +56,7 @@ class SchedulerInternalStateController:
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
+            self._add_qrp_beam_telemetry,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
@@ -165,6 +166,18 @@ class SchedulerInternalStateController:
     def _add_env_vars(self, state: Dict[str, Any]) -> None:
         if envs.SGLANG_EXPOSE_OWN_ENV_VARS.get():
             state["env_vars"] = exportable_env_vars()
+
+    def _add_qrp_beam_telemetry(self, state: Dict[str, Any]) -> None:
+        coord = self.scheduler.beam_coordinator
+        if coord.diagnostics is None:
+            return
+        snap = coord.diagnostics.snapshot(
+            coord._trie_selection_graph_cache,
+            reset_after=coord.diagnostics.reset_on_read,
+        )
+        snap["req_to_token_pool_size"] = int(self.scheduler.req_to_token_pool.size)
+        snap["kv_pool_size_tokens"] = int(self.scheduler.max_total_num_tokens)
+        state["qrp_beam_telemetry"] = snap
 
     # ------------------------------------------------------------------ update
 

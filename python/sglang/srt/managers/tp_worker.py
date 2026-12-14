@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -735,10 +736,25 @@ class TpModelWorker(BaseTpWorker):
         )
 
         if self.pp_group.is_last_rank:
-            out = self.model_runner.forward(
-                forward_batch,
-                pp_proxy_tensors=pp_proxy_tensors,
+            beam_only = (
+                not is_verify and batch is not None and is_beam_only_batch(batch)
             )
+            diagnostics = (
+                batch.reqs[0].beam_group.diagnostics
+                if beam_only and batch.reqs
+                else None
+            )
+            with (
+                diagnostics.span(batch, "model_forward")
+                if diagnostics is not None
+                else nullcontext()
+            ) as event:
+                out = self.model_runner.forward(
+                    forward_batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                )
+            if diagnostics is not None:
+                diagnostics.record_forward(forward_batch, out.can_run_graph, event)
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
@@ -791,7 +807,7 @@ class TpModelWorker(BaseTpWorker):
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.
                 return batch_result
 
-            if batch is not None and is_beam_only_batch(batch):
+            if beam_only:
                 # The beam coordinator selects the tokens. The placeholder sets
                 # has_sampled_token_ids, which gates the scheduler's relay, CPU
                 # copy and result processing; beam reqs never read its values.

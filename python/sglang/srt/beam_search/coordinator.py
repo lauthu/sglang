@@ -44,6 +44,7 @@ import msgspec
 import torch
 
 from sglang.srt.beam_search.beam_group import BeamGroup, BeamGroupState
+from sglang.srt.beam_search.diagnostics import BeamDiagnostics
 from sglang.srt.beam_search.first_level_opt import (
     FusedPrefillPlan,
     augment_schedule_batch_for_fused_prefill,
@@ -135,6 +136,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     fusion_enabled: bool = False
     order: str = msgspec.field(default_factory=root_order)
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
+    diagnostics: Optional[BeamDiagnostics] = None
 
     def __post_init__(self) -> None:
         config = get_beam_trie_config(self.model_config)
@@ -152,6 +154,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if self.trie_constraint is not None:
             if self.mode != "native":
                 ordered_roots(self.trie_constraint, self.order)
+            self.diagnostics = BeamDiagnostics.from_env(
+                self.trie_constraint, self.mode, self.order
+            )
 
     def configure_fused_prefill(self, model_runner) -> None:
         if self.trie_constraint is None or self.mode not in (
@@ -332,6 +337,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             group.transient_fused_extra_slots = fused_extra
             if self.mode == "fused_prefill":
                 group.reserved_width = max(beam_width, num_valid_roots)
+        group.diagnostics = self.diagnostics
         group.leader = req
         group.prompt_len = prompt_len
 
@@ -422,6 +428,18 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         logits_output = batch_result.logits_output
         if logits_output is None or logits_output.next_token_logits is None:
             return
+        if self.diagnostics is not None and logits_output.beam is not None:
+            with self.diagnostics.span(batch, "beam_selection"):
+                self._select_and_relay(batch, logits_output, chunked_req)
+        else:
+            self._select_and_relay(batch, logits_output, chunked_req)
+
+    def _select_and_relay(
+        self,
+        batch: ScheduleBatch,
+        logits_output: LogitsProcessorOutput,
+        chunked_req: Optional[Req],
+    ) -> None:
         if batch.forward_mode.is_decode():
             self.select_and_relay_decode(batch, logits_output)
         elif batch.forward_mode.is_extend():
@@ -448,6 +466,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                         logits_output,
                         tick=batch.forward_iter,
                     )
+                if self.diagnostics is not None:
+                    self.diagnostics.record_fused_batch(fused_plan)
                 return
             leader_pos = {
                 row: pos
@@ -508,6 +528,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         )
         final = group.next_step_is_final()
         next_tokens, _ = self.select_group(group, top_logprobs, top_tokens, tick)
+        if self.diagnostics is not None:
+            self.diagnostics.record_d1(group, "native")
         if final:
             # Prefill-terminated (max_new_tokens == 1): no spawn, but the relay
             # slot still needs a token so an overshoot step has a valid input.
@@ -573,6 +595,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         req.output_ids.append(0)
         self._stash_next_tokens(group.current_all_rows, root_tokens)
 
+        if self.diagnostics is not None:
+            self.diagnostics.record_d1(
+                group, "joint_d2" if self.mode == "fused_prefill" else "compact_d2"
+            )
+
     def select_leader_fused_prefill(
         self,
         req: Req,
@@ -617,6 +644,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             active_root_codes = fused_plan.root_codes
 
         self._advance_root_rows(group, root_piece, active_root_codes, root_norm, tick)
+        if self.diagnostics is not None:
+            self.diagnostics.record_d1(group, "fused")
+            self.diagnostics.before_selection(group, [branch_piece], branch_norm)
 
         # Level-2 (D2) selection on the same forward's sibling-branch outputs.
         top_logprobs_d2, top_tokens_d2 = self.group_topk_logprobs(
@@ -625,6 +655,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         next_tokens_d2, parent_idx_d2 = self.select_group(
             group, top_logprobs_d2, top_tokens_d2, tick
         )
+        if self.diagnostics is not None:
+            self.diagnostics.after_selection(group, "fused")
 
         self._spawn_member_rows(group, req)
         group.set_active_width(group.beam_width)
@@ -701,6 +733,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if tail is None:
             return
         capture = logits_output.beam
+        if self.diagnostics is not None:
+            self.diagnostics.record_decode_batch(tail)
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if group.retired or group.state != BeamGroupState.DECODING:
@@ -714,17 +748,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 leader_slice=slice(gi, gi + 1),
                 tail_slice=slice(entry.start, entry.end),
             )
+            if self.diagnostics is not None:
+                self.diagnostics.before_selection(group, pieces, normalizers)
             selected = None
             if self._trie_selection_graph_cache is not None:
                 selected = self._trie_selection_graph_cache.select(
                     self, group, pieces, normalizers, batch.forward_iter
                 )
+            replayed = selected is not None
             if selected is None:
                 top_logprobs, top_tokens = self.group_topk_logprobs(
                     group, pieces, normalizers
                 )
                 selected = self.select_group(
                     group, top_logprobs, top_tokens, batch.forward_iter
+                )
+            if self.diagnostics is not None:
+                self.diagnostics.after_selection(
+                    group, "graph_replays" if replayed else "eager"
                 )
             next_tokens, parent_idx = selected
             self._apply_survivors(group, next_tokens, parent_idx, batch.forward_iter)
@@ -927,6 +968,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # path's direct fork.free_member_rows cannot see them.
             self._release_unbound_prefill(group)
             self._reclaim_orphans(group)
+            if self.diagnostics is not None:
+                self.diagnostics.finish(group)
             group.retired = True
             # Drops overshoot selections staged after the terminal commit.
             group.clear_staged()

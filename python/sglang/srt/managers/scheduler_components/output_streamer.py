@@ -635,9 +635,15 @@ class _GenerationStreamAccumulator:
         self.reasoning_tokens.append(min(req.reasoning_tokens, len(output_ids_)))
         # Index-aligned with the batch items so mixed batches resolve per-item
         # on the tokenizer side; None for non-beam items and aborted groups.
-        beam_output = (
-            pack_beam_search_output(req) if req.beam_group is not None else None
-        )
+        beam_output = None
+        if req.beam_group is not None:
+            diagnostics = req.beam_group.diagnostics
+            if diagnostics is not None and diagnostics.trace:
+                started = time.perf_counter()
+                beam_output = pack_beam_search_output(req)
+                diagnostics.record_packing(req, started)
+            else:
+                beam_output = pack_beam_search_output(req)
         self.beam_search_output.append(beam_output)
 
         if self.output_sink is OutputSink.DETOKENIZER:

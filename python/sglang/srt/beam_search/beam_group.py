@@ -35,6 +35,7 @@ from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.diagnostics import BeamDiagnostics
     from sglang.srt.managers.req import Req
 
 
@@ -64,6 +65,8 @@ class BeamResult(msgspec.Struct):
 class BeamGroup:
     """State machine: one prefill selection, then decode selections, then
     finalize. The frontier starts as one pseudo-row (the prompt, cum_logprob 0)."""
+
+    diagnostics: Optional[BeamDiagnostics] = None
 
     def __init__(
         self,
