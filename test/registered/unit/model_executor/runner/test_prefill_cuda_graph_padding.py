@@ -6,7 +6,9 @@ from unittest import mock
 import torch
 
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
+from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
 from sglang.srt.layers.dp_attention import note_rank_barrier_in_prefill_graph
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.managers.scheduler_components.dp_attn import (
     _local_prefill_cuda_graph_vote,
@@ -69,6 +71,50 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
         runner = self._make_runner()
 
         self.assertTrue(runner.can_run_graph(self._make_forward_batch(8)))
+
+    def test_fused_prefill_graph_output_rows(self):
+        """Only Breakable can run live sibling attention and keep its projected rows."""
+        runner = self._make_runner()
+        runner.model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_speculative=lambda: False)
+        )
+        runner.capture_num_tokens = [512, 1024]
+        runner.max_num_tokens = 1024
+        runner._capture_req_slots = 4
+        # 256 siblings per prompt. The second batch prunes one of the two
+        # requests before projection, without changing input token count.
+        for kept in ((256,), (128, 256)):
+            runner.raw_bs = len(kept)
+            runner.raw_num_tokens = 260 * len(kept)
+            batch = self._make_forward_batch(runner.raw_num_tokens)
+            batch.batch_size = runner.raw_bs
+            batch.extend_prefix_lens_cpu = [0] * runner.raw_bs
+            rows = sum(1 + count for count in kept)
+            plan = SimpleNamespace(projected_output_rows=rows)
+            batch.beam = BeamForwardInputs(fused_prefill_plan=plan)
+            for backend in (Backend.FULL, Backend.TC_PIECEWISE, Backend.BREAKABLE):
+                with self.subTest(backend=backend, kept=kept):
+                    runner.prefill_backend_name = backend
+                    runner._is_full_backend = backend == Backend.FULL
+                    runner._is_breakable_backend = backend == Backend.BREAKABLE
+                    self.assertEqual(
+                        runner.can_run_graph(batch), backend == Backend.BREAKABLE
+                    )
+                    self.assertTrue(runner.can_run_graph(self._make_forward_batch(512)))
+
+            selected = [torch.arange(count).flip(0) for count in kept]
+            logits = torch.arange(rows * 4).reshape(rows, 4)
+            normalizer = torch.arange(rows * 2).reshape(rows, 2)
+            result = runner._trim_logits_output(
+                LogitsProcessorOutput(
+                    next_token_logits=logits,
+                    beam_normalizer=normalizer,
+                    beam_selected_branch_indices=selected,
+                )
+            )
+            torch.testing.assert_close(result.next_token_logits, logits)
+            torch.testing.assert_close(result.beam_normalizer, normalizer)
+            torch.testing.assert_close(result.beam_selected_branch_indices, selected)
 
     def test_mixed_batch_uses_scoped_runner_policy(self):
         runner = self._make_runner()

@@ -154,7 +154,8 @@ def build_metadata(
         entries_by_width.setdefault(beam_width, []).append(entry)
 
     buckets = []
-    for beam_width, bucket_entries in entries_by_width.items():
+    for beam_width in sorted(entries_by_width):
+        bucket_entries = entries_by_width[beam_width]
         group_rows = _metadata_tensor(
             [
                 [entry.leader_idx]

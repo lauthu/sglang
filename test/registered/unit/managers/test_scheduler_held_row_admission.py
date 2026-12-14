@@ -4,15 +4,27 @@ load scaling reaches admission."""
 
 import inspect
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.beam_search.beam_group import BeamGroup
+from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
+from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -27,8 +39,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
+from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -349,6 +365,172 @@ class TestHeldRowAdmission(CustomTestCase):
         _, adder = self._build_batch(s, ScheduleBatch(reqs=running), False)
         self.assertEqual(adder.rem_input_tokens, 1024 + len(running))
         self.assertEqual(adder.rem_chunk_tokens, 1024 + len(running))
+
+    def _fused_prefill_pass(self, mode, mixed, budget, input_limit, chunk_limit, count):
+        def request(rid, length):
+            return Req(
+                rid,
+                "",
+                array("q", range(length)),
+                SamplingParams(max_new_tokens=3, ignore_eos=True),
+            )
+
+        def capture(*args, **kwargs):
+            raise _BatchBuilt(PrefillAdder(*args, **kwargs))
+
+        running = [request(f"running-{i}", 1) for i in range(mixed)]
+        # Two requests share the 100-token extend. The first resumes a cached chunk.
+        prefix = 24 if count == 2 else 0
+        reqs = [
+            request(str(i), 100 // count + (prefix if i == 0 else 0))
+            for i in range(count)
+        ]
+        s = self._scheduler(running, reqs[0], reqs[1:], capture)
+        if not prefix:
+            move([reqs[0]], s.waiting_queue)
+        s.max_running_requests = 128
+        s.req_to_token_pool = ReqToTokenPool(128, 128, "cpu", False)
+        allocator = TokenToKVPoolAllocator(4096, torch.float16, "cpu", None, False)
+        s.token_to_kv_pool_allocator = allocator
+        s.tree_cache = RadixCache.create_simulated(mock_allocator=allocator)
+        s.max_prefill_tokens = input_limit
+        s.chunked_prefill_size = chunk_limit
+        s.is_mixed_chunk = True
+        s.policy.prefill_token_budget.return_value = budget
+        with self.assertRaises(_BatchBuilt) as built:
+            s._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=None,
+                running_batch=ScheduleBatch(reqs=running),
+            )
+        adder = built.exception.args[0]
+
+        for i, req in enumerate(reqs):
+            req.beam_group = BeamGroup(
+                beam_width=2, max_new_tokens=3, device_history=True
+            )
+            if mode == "fused_prefill":
+                req.beam_group.reserved_width = 32
+            req.init_next_round_input(s.tree_cache)
+            if i == 0 and prefix:
+                req.prefix_len = prefix
+                self.assertIsNone(adder.add_chunked_req(req))
+            else:
+                self.assertEqual(
+                    adder.add_one_req(req, False, None), AddReqResult.CONTINUE
+                )
+        self.assertEqual(adder.can_run_list, reqs)
+        adder.snapshot_fused_prefill_kv_budget()
+        lens = torch.tensor([req.extend_end for req in reqs])
+        batch = ScheduleBatch(
+            reqs=reqs,
+            forward_mode=ForwardMode.EXTEND,
+            device="cpu",
+            tree_cache=s.tree_cache,
+            req_to_token_pool=s.req_to_token_pool,
+            req_pool_indices=torch.arange(count),
+            seq_lens=lens,
+            seq_lens_cpu=lens,
+            orig_seq_lens=lens,
+            prefix_lens=[r.prefix_len for r in reqs],
+            extend_lens=[r.extend_len for r in reqs],
+            extend_num_tokens=100,
+            input_ids=torch.arange(100),
+            out_cache_loc=allocator.alloc(100),
+        )
+
+        class Model:
+            hf_config = SimpleNamespace()
+            model_path = revision = None
+            is_draft_model = False
+            vocab_size = 128
+
+        coordinator = BeamCoordinator(
+            model_config=Model,
+            spec_algorithm=None,
+            dllm_enabled=False,
+            max_req_len=128,
+            req_to_token_pool=s.req_to_token_pool,
+            token_to_kv_pool_allocator=allocator,
+            tree_cache=s.tree_cache,
+            future_map=None,
+            _num_live_groups=count,
+            mode=mode,
+            fusion_enabled=True,
+            order="sorted",
+            trie_constraint=BeamTrieConstraint(
+                TrieOutputHeadConfig("", 0, 32, 3),
+                torch.ones(32, dtype=torch.bool),
+                torch.ones((32, 32), dtype=torch.bool),
+                torch.ones((1024, 32), dtype=torch.bool),
+                None,
+                (32, 1024, 32768),
+            ),
+        )
+
+        def balances():
+            return (
+                adder.rem_input_tokens,
+                adder.rem_chunk_tokens,
+                adder.num_mixed_decode_tokens,
+                adder.rem_total_tokens,
+                allocator.available_size(),
+            )
+
+        before = balances()
+        self.assertEqual(
+            before[:3],
+            (
+                min(input_limit - mixed, budget or input_limit) - 100,
+                min(chunk_limit - mixed, budget or chunk_limit) - 100,
+                mixed,
+            ),
+        )
+        coordinator.maybe_prepare_fused_prefill(batch, adder)
+        rows = 100 + count * 32
+        fits = rows <= min(input_limit, chunk_limit, budget or input_limit)
+        expected = rows if fits else 100
+        self.assertEqual(batch.extend_num_tokens, expected)
+        self.assertEqual(len(batch.input_ids), expected)
+        self.assertEqual(len(batch.out_cache_loc), expected)
+        if fits:
+            self.assertEqual(
+                balances()[:3],
+                (
+                    min(input_limit, budget or input_limit) - rows,
+                    min(chunk_limit, budget or chunk_limit) - rows,
+                    0,
+                ),
+            )
+        else:
+            self.assertEqual(balances(), before)
+
+    def test_fused_prefill_respects_scaled_prefill_only_budget(self):
+        scaling = ShortestPrefillLoadScaling.resolve(
+            chunked_prefill_size=1024,
+            halving_chunks=4,
+            decay_start_chunks=None,
+            budget_min_ratio=None,
+            budget_doubling_chunks=None,
+        )
+        budget = scaling.token_budget(100, page_size=1, align=None)
+        self.assertEqual(budget, 130)
+        with published_topology(pp_max_micro_batch_size=128):
+            for mode in ("fused_prefill", "fused_prefill_pruned"):
+                for case in (
+                    # Mixed decode rows, policy budget, input limit, chunk limit, leaders.
+                    *((m, budget, 16384, 1024, 1) for m in (0, 1, 2, 8)),
+                    (8, 131, 16384, 1024, 1),
+                    (8, 132, 16384, 1024, 1),
+                    (8, None, 132, 132, 1),
+                    (8, 132, 131, 1024, 1),
+                    (8, 132, 16384, 131, 1),
+                    (8, 135, 132, 1024, 1),
+                    (8, 135, 16384, 132, 1),
+                    (8, 163, 16384, 1024, 2),
+                    (8, 164, 16384, 1024, 2),
+                ):
+                    with self.subTest(mode=mode, case=case):
+                        self._fused_prefill_pass(mode, *case)
 
 
 if __name__ == "__main__":

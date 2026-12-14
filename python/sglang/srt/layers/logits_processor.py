@@ -88,6 +88,7 @@ from sglang.srt.utils.device import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.first_level_opt import FusedPrefillPlan
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,7 @@ class LogitsProcessorOutput:
     # selection; see beam_search.logits_capture.
     beam: Optional[BeamLogitsCapture] = None
     beam_normalizer: Optional[torch.Tensor] = None
+    beam_selected_branch_indices: Optional[List[torch.Tensor]] = None
 
     ## Part 5: Customized Info
     customized_info: Optional[Dict[str, List[Any]]] = None
@@ -425,6 +427,8 @@ class LogitsMetadata:
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     beam_trie_levels: Optional[torch.Tensor] = None
+    beam_fused_select_index: Optional[torch.Tensor] = None
+    beam_fused_prefill_plan: Optional["FusedPrefillPlan"] = None
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
@@ -494,6 +498,17 @@ class LogitsMetadata:
             attn_tp_sequence_sharded=forward_batch.attn_tp_sequence_sharded,
             beam_trie_levels=(
                 None if forward_batch.beam is None else forward_batch.beam.trie_levels
+            ),
+            beam_fused_select_index=(
+                None
+                if forward_batch.beam is None
+                or forward_batch.beam.fused_prefill_plan is None
+                else forward_batch.beam.fused_prefill_plan.logits_select_indices
+            ),
+            beam_fused_prefill_plan=(
+                None
+                if forward_batch.beam is None
+                else forward_batch.beam.fused_prefill_plan
             ),
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             dp_local_start_pos=forward_batch.dp_local_start_pos,
@@ -827,15 +842,18 @@ class LogitsProcessor(nn.Module):
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
             # Compute logits for both input and sampled tokens.
-            beam_normalizer = None
-            if self.beam_trie_output_head is None:
+            beam_normalizer = selected = None
+            if (
+                self.beam_trie_output_head is None
+                and logits_metadata.beam_fused_prefill_plan is None
+            ):
                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 
-                logits, beam_normalizer = beam_trie_logits(
-                    self, pruned_states, lm_head, logits_metadata
-                )
+                output = beam_trie_logits(self, pruned_states, lm_head, logits_metadata)
+                logits, beam_normalizer = output.logits, output.normalizer
+                selected = output.selected_branch_indices
             sampled_logits = (
                 logits[sample_indices] if sample_indices is not None else logits
             )
@@ -847,6 +865,7 @@ class LogitsProcessor(nn.Module):
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
                 beam_normalizer=beam_normalizer,
+                beam_selected_branch_indices=selected,
             )
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(
@@ -985,7 +1004,10 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if logits_metadata.beam_fused_select_index is not None:
+                last_index = logits_metadata.beam_fused_select_index
+            else:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]

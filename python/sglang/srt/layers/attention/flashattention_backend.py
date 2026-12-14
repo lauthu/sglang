@@ -2225,6 +2225,70 @@ class FlashAttentionBackend(AttentionBackend):
                         **self._mxfp8_kv_scales(layer),
                     )
                 )
+            elif (
+                forward_batch.beam is not None
+                and forward_batch.beam.fused_prefill_plan is not None
+            ):
+                from sglang.srt.beam_search import shared_context_attention
+
+                fused_plan = forward_batch.beam.fused_prefill_plan
+                prompt_tokens = fused_plan.prompt_num_tokens
+                branch_tokens = fused_plan.branch_num_tokens
+                q_3d = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                assert q_3d.shape[0] == prompt_tokens + branch_tokens, (
+                    f"Fused prefill q rows {q_3d.shape[0]} != "
+                    f"{prompt_tokens} + {branch_tokens}"
+                )
+                out_3d = (
+                    _fa_out
+                    if _fa_out is not None
+                    else torch.empty(
+                        (q_3d.shape[0], layer.tp_q_head_num, layer.v_head_dim),
+                        dtype=q_3d.dtype,
+                        device=q_3d.device,
+                    )
+                )
+                if forward_max_seqlen_k is not None:
+                    kwargs["max_seqlen_k"] = fused_plan.prompt_max_seqlen_k
+                self.flash_attn_with_kvcache(
+                    q=q_3d[:prompt_tokens],
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    page_table=fused_plan.prompt_page_table,
+                    cache_seqlens=fused_plan.prompt_cache_seqlens_int32,
+                    cu_seqlens_q=fused_plan.prompt_cu_seqlens_q,
+                    cu_seqlens_k_new=(
+                        fused_plan.prompt_cu_seqlens_k if not use_local_attn else None
+                    ),
+                    max_seqlen_q=fused_plan.prompt_max_seqlen_q,
+                    softmax_scale=layer.scaling,
+                    causal=causal,
+                    window_size=window_size,
+                    softcap=layer.logit_cap,
+                    return_softmax_lse=False,
+                    num_splits=forward_num_splits,
+                    out=out_3d[:prompt_tokens],
+                    **kwargs,
+                    ver=ver,
+                )
+                if not hasattr(self, "_fused_prefill_branch_kernel"):
+                    self._fused_prefill_branch_kernel = (
+                        shared_context_attention.resolve_attention_kernel()
+                    )
+                k_flat, v_flat = self.kv_layers.read(layer.layer_id).kv()
+                self._fused_prefill_branch_kernel(
+                    q_3d[prompt_tokens:],
+                    k_flat,
+                    v_flat,
+                    fused_plan.branch_row_indices,
+                    fused_plan.branch_context_slots,
+                    fused_plan.branch_context_cu_seqlens,
+                    fused_plan.branch_decode_slots,
+                    fused_plan.branch_decode_lens,
+                    output=out_3d[prompt_tokens:],
+                    softmax_scale=layer.scaling,
+                )
+                result = out_3d
             else:
                 q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
                 # Only the SM120 FA4 verify policy plans on max_seqlen_k; the FA3

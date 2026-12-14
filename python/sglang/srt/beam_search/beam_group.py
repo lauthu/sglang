@@ -35,6 +35,7 @@ from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.diagnostics import BeamDiagnostics
     from sglang.srt.managers.req import Req
 
 
@@ -65,6 +66,8 @@ class BeamGroup:
     """State machine: one prefill selection, then decode selections, then
     finalize. The frontier starts as one pseudo-row (the prompt, cum_logprob 0)."""
 
+    diagnostics: Optional[BeamDiagnostics] = None
+
     def __init__(
         self,
         *,
@@ -77,6 +80,8 @@ class BeamGroup:
         device_history: bool = False,
     ):
         self.beam_width = beam_width
+        # Joint search may need R > W physical D2 rows without fusion.
+        self.reserved_width = beam_width
         self.num_candidates = 2 * beam_width
         self.length_penalty = length_penalty
         self.max_new_tokens = max_new_tokens
@@ -87,6 +92,7 @@ class BeamGroup:
 
         self.frontier_cum_logprobs = torch.zeros(1, dtype=torch.float32, device=device)
         self.trie_prefix_codes: Optional[torch.Tensor] = None
+        self.trie_d2_order: Optional[torch.Tensor] = None
         self.leaves: List[Optional[BeamNode]] = [None]  # parents of the next tokens
         # num_generated is the launch half's count, num_committed the deferred
         # half's (the true length); generated may lead by one under overlap.
@@ -113,11 +119,20 @@ class BeamGroup:
         # row-slot free). None until the post-prefill spawn / after free.
         self.member_rows: Optional[torch.Tensor] = None
         self.member_rows_cpu: Optional[torch.Tensor] = None
-        # Device [k]: leader row first, then member_rows (frontier-row order).
+        # All reserved rows, leader first.
         self.all_rows: Optional[torch.Tensor] = None
+        # Active rows form a prefix of the reservation. None means all rows.
+        self.active_member_rows: Optional[torch.Tensor] = None
+        self.active_member_rows_cpu: Optional[torch.Tensor] = None
+        self.active_all_rows: Optional[torch.Tensor] = None
+        # Total KV slots allocated in the group's decode suffix across steps.
+        self.slots_allocated = 0
         # Staged by the launch half; the deferred half frees them, gated on the
         # tick whose copy_done sync already happened.
         self.pending_orphans: List[StagedOrphans] = []
+        # The batch owns these slots until relay binds them. Teardown can
+        # still recover the allocation if the forward never reaches relay.
+        self.unbound_prefill_slots: Optional[torch.Tensor] = None
         # Running total the GC has returned, so held KV is a host-side
         # arithmetic (allocated - freed) rather than a tensor read.
         self.slots_freed = 0
@@ -134,7 +149,38 @@ class BeamGroup:
 
     @property
     def num_member_rows(self) -> int:
-        return 0 if self.member_rows is None else self.member_rows.shape[0]
+        if self.active_member_rows is not None:
+            return int(self.active_member_rows.shape[0])
+        return 0 if self.member_rows is None else int(self.member_rows.shape[0])
+
+    @property
+    def current_member_rows(self) -> Optional[torch.Tensor]:
+        if self.active_member_rows is not None:
+            return self.active_member_rows
+        return self.member_rows
+
+    @property
+    def current_member_rows_cpu(self) -> Optional[torch.Tensor]:
+        if self.active_member_rows_cpu is not None:
+            return self.active_member_rows_cpu
+        return self.member_rows_cpu
+
+    @property
+    def current_all_rows(self) -> Optional[torch.Tensor]:
+        if self.active_all_rows is not None:
+            return self.active_all_rows
+        return self.all_rows
+
+    def set_active_width(self, width: int) -> None:
+        assert self.all_rows is not None and 1 <= width <= len(self.all_rows)
+        if width == len(self.all_rows):
+            self.active_member_rows = None
+            self.active_member_rows_cpu = None
+            self.active_all_rows = None
+        else:
+            self.active_member_rows = self.member_rows[: width - 1]
+            self.active_member_rows_cpu = self.member_rows_cpu[: width - 1]
+            self.active_all_rows = self.all_rows[:width]
 
     def extra_uncached_tokens(self) -> int:
         """Uncached KV the group holds beyond the leader's own window, which the
@@ -145,7 +191,11 @@ class BeamGroup:
         start = self.prompt_len
         # Host-side arithmetic, not distinct slots off req_to_token: that would
         # read the launch half's staged tensors, unsafe on the checker's stream.
-        held = self.beam_width * (end - start) - self.slots_freed
+        held = (
+            self.slots_allocated - self.slots_freed
+            if self.slots_allocated > 0
+            else self.beam_width * (end - start) - self.slots_freed
+        )
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
@@ -156,7 +206,9 @@ class BeamGroup:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
-        return self.beam_width * remaining_steps
+        # Two-step joint search still needs R input slots after committing D1.
+        extra = self.reserved_width - self.beam_width if self.num_generated < 2 else 0
+        return self.beam_width * remaining_steps + extra
 
     def next_step_is_final(self) -> bool:
         """The upcoming selection hits max_new_tokens (decided host-side)."""
@@ -214,8 +266,8 @@ class BeamGroup:
 
     def _commit_step(self, sel: SelectResult) -> bool:
         if self.device_history:
-            self._device_tokens.append(sel.next_tokens[: self.beam_width])
-            self._device_parents.append(sel.parent_idx[: self.beam_width])
+            self._device_tokens.append(sel.next_tokens)
+            self._device_parents.append(sel.parent_idx)
             self.num_committed += 1
             return False
 

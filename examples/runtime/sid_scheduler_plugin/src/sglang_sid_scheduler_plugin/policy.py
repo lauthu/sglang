@@ -147,7 +147,9 @@ def compute_capped_allocatable_reqs(
     return min(native_res, len(admitted_reqs) + remaining_new_groups)
 
 
-def reorder_waiting_aging_sjf(*, ordered: list, now: float, aging_tokens_per_ms: float) -> list:
+def reorder_waiting_aging_sjf(
+    *, ordered: list, now: float, aging_tokens_per_ms: float
+) -> list:
     def _score(req) -> float:
         rem_prefill = len(req.origin_input_ids) - int(req.prefix_len)
         entry = req.time_stats.wait_queue_entry_time

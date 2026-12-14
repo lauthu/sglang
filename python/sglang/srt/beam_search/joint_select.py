@@ -59,11 +59,26 @@ def _scatter_fixed(src: torch.Tensor, slot: torch.Tensor, size: int) -> torch.Te
     return buf[:size]
 
 
-def _ranked_candidates(cum_logprobs, top_logprobs, top_tokens, num_out):
+def _ranked_candidates(
+    cum_logprobs, top_logprobs, top_tokens, num_out, parent_order=None
+):
     num_candidates = top_logprobs.shape[1]
     scores = cum_logprobs.unsqueeze(1) + top_logprobs
+    if parent_order is not None:
+        # Tied winners depend on order and length. Restore only the native
+        # D2 score layout, never its model or KV padding.
+        scores = scores.index_select(0, parent_order)
+        if scores.shape[0] < num_out:
+            scores = torch.nn.functional.pad(
+                scores, (0, 0, 0, num_out - scores.shape[0]), value=-torch.inf
+            )
     cand_scores, cand_idx = scores.reshape(-1).topk(num_out, sorted=True)
     parent = cand_idx // num_candidates
+    if parent_order is not None:
+        # Admission guarantees W legal pairs. Guard score-dead padding even
+        # if the model returns non-finite logits for a legal child.
+        parent = parent_order[parent.clamp_max(len(parent_order) - 1)]
+        cand_idx = parent * num_candidates + cand_idx % num_candidates
     tokens = top_tokens.reshape(-1).gather(0, cand_idx)
     return cand_scores, parent, tokens
 
@@ -75,6 +90,8 @@ def joint_select(
     stop_token_ids: torch.Tensor,  # [num_stop] int64, may be empty (ignore_eos)
     beam_width: int,
     num_output_candidates: int | None = None,
+    *,
+    parent_order: torch.Tensor | None = None,
 ) -> SelectResult:
     num_candidates = (
         top_logprobs.shape[1]
@@ -84,7 +101,7 @@ def joint_select(
     k = beam_width
 
     cand_scores, parent, tokens = _ranked_candidates(
-        cum_logprobs, top_logprobs, top_tokens, num_candidates
+        cum_logprobs, top_logprobs, top_tokens, num_candidates, parent_order
     )
 
     if stop_token_ids.numel() == 0 and num_candidates >= k:

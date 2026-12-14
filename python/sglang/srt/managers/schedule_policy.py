@@ -1177,6 +1177,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        prefill_token_budget: Optional[int] = None,
     ):
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
@@ -1198,6 +1199,8 @@ class PrefillAdder:
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
+        self.num_mixed_decode_tokens = num_mixed_decode_tokens
+        self.fused_prefill_kv_budget = 0
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
@@ -1219,6 +1222,18 @@ class PrefillAdder:
 
         if self.rem_chunk_tokens is not None:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        # Cancelling mixed decode can recover physical capacity, but cannot
+        # raise the prefill-only cap. The input and chunk limits may differ.
+        self.mixed_input_credit = self.mixed_chunk_credit = num_mixed_decode_tokens
+        if prefill_token_budget is not None:
+            self.mixed_input_credit = min(
+                num_mixed_decode_tokens, prefill_token_budget - self.rem_input_tokens
+            )
+            if self.rem_chunk_tokens is not None:
+                self.mixed_chunk_credit = min(
+                    num_mixed_decode_tokens,
+                    prefill_token_budget - self.rem_chunk_tokens,
+                )
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -1489,6 +1504,37 @@ class PrefillAdder:
                 return AddReqResult.OTHER
 
         return AddReqResult.CONTINUE
+
+    def snapshot_fused_prefill_kv_budget(self) -> None:
+        """Capture the final headroom before prepare_for_extend debits the pool.
+
+        The admission offsets already include the prompt. Reading the live
+        budget after allocation would charge those slots a second time.
+        """
+        if not self.memory_budget.prices_by_demand:
+            self.fused_prefill_kv_budget = self.rem_total_tokens
+
+    def try_reserve_fused_prefill(
+        self, sibling_rows: int, *, extra_kv_slots: int = 0
+    ) -> bool:
+        """Reserve sibling work and any KV above the two-step decode budget."""
+        if extra_kv_slots and extra_kv_slots >= self.fused_prefill_kv_budget:
+            return False
+        input_delta = sibling_rows - self.mixed_input_credit
+        chunk_delta = sibling_rows - self.mixed_chunk_credit
+        if input_delta > self.rem_input_tokens or (
+            self.rem_chunk_tokens is not None and chunk_delta > self.rem_chunk_tokens
+        ):
+            return False
+        self.rem_input_tokens -= input_delta
+        if self.rem_chunk_tokens is not None:
+            self.rem_chunk_tokens -= chunk_delta
+        self.mixed_input_credit = self.mixed_chunk_credit = 0
+        self.num_mixed_decode_tokens = 0
+        if extra_kv_slots:
+            self.memory_budget.total_offset += extra_kv_slots
+            self.fused_prefill_kv_budget -= extra_kv_slots
+        return True
 
     def _update_prefill_budget(
         self,
@@ -2233,7 +2279,14 @@ class PrefillAdder:
         if self.chunked_req_waits:
             return AddReqResult.NO_TOKEN
 
-        if req.sampling_params.ignore_eos and self.tree_cache.disable:
+        # Trie leaders have neutral sampling parameters. The ignore-EOS
+        # heuristic prices one row per token and misses the D2 sibling slots.
+        # Keep the fixed-length beam budget even with prefix caching disabled.
+        if (
+            req.sampling_params.ignore_eos
+            and self.tree_cache.disable
+            and (req.beam_group is None or not req.beam_group.device_history)
+        ):
             return self.add_one_req_ignore_eos(req, truncation_align_size)
 
         max_new = self._swa_new_tokens(req)
@@ -2597,11 +2650,10 @@ class PrefillAdder:
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
-    def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
-        """
-        Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
-        Returns True if preemption was committed, and the new request can be scheduled.
-        """
+    def preempt_to_schedule(
+        self, req: Req, request_retirer: RequestRetirer, *, min_rows: int = 1
+    ) -> bool:
+        """Release eligible requests only if they cover both row and KV deficits."""
         if self.chunked_req_waits:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
@@ -2629,30 +2681,36 @@ class PrefillAdder:
             ),
         )
 
+        is_beam = req.beam_group is not None
+        if is_beam:
+            # This gate runs before init_next_round_input on fresh requests.
+            # Price the prompt and the group's decode slots as in add_one_req.
+            req.refresh_fill_ids()
+            required_tokens, _ = self._prefill_charge(req)
+        else:
+            required_tokens = (
+                len(req.full_untruncated_fill_ids)
+                - req.prefix_len
+                + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+                + self._request_slot_reserve_for_req(req)
+            )
+
+        available = self.rem_total_tokens
         preemptible_reqs = []
-        min_tokens_to_remove = (
-            len(req.full_untruncated_fill_ids)
-            - req.prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-            + self._request_slot_reserve_for_req(req)
-            - self.rem_total_tokens
-        )
         for running_req in sorted_valid_running_reqs:
-            # Priority difference needs to meet the threshold to be preemptible.
             priority_diff = (req.priority - running_req.priority) * (-priority_sign)
+            if priority_diff <= self.priority_scheduling_preemption_threshold:
+                return False
 
-            if priority_diff > self.priority_scheduling_preemption_threshold:
-                preemptible_reqs.append(running_req)
-                min_tokens_to_remove -= self._get_running_request_total_token_offset(
-                    running_req
-                )
-                if min_tokens_to_remove <= 0:
-                    break
-            else:
+            preemptible_reqs.append(running_req)
+            available += self._get_running_request_total_token_offset(running_req)
+            # Beam admission requires strict headroom (PrefillBudget.check_prefill).
+            fits = (
+                required_tokens < available if is_beam else required_tokens <= available
+            )
+            if len(preemptible_reqs) >= min_rows and fits:
                 break
-
-        # Check max token count limit can be met
-        if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
+        else:
             return False
 
         # Preempt running requests. Release allocated resources for immediate usage.

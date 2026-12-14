@@ -1656,6 +1656,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # Sibling rows need live attention metadata and a variable number of
+        # logits per request. Only Breakable runs both operations eagerly.
+        beam = getattr(forward_batch, "beam", None)
+        if (
+            beam is not None
+            and beam.fused_prefill_plan is not None
+            and not self._is_breakable_backend
+        ):
+            return False
+
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -2385,6 +2395,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 or forward_batch.return_pooled_hidden_states
             ),
             max_seq_len_override=self.max_context_size,
+            beam=forward_batch.beam,
         )
         forward_batch.iteration_ids.bind_replay(
             static_forward_batch,
@@ -2686,6 +2697,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # Bounded SWA replay returns the late layers' tail rows plus the
             # extend indices they came from; the DSpark injector needs both.
             hidden_states_token_indices=output.hidden_states_token_indices,
+            beam_normalizer=(
+                output.beam_normalizer[:logits_rows]
+                if output.beam_normalizer is not None
+                else None
+            ),
+            beam_selected_branch_indices=output.beam_selected_branch_indices,
         )
 
     def _finalize_execute_output(

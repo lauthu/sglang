@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import unittest
 from pathlib import Path
@@ -167,7 +166,6 @@ class TestSidSchedulerPlugin(CustomTestCase):
         """Finishing D3 cohorts (rem_steps == 1) and saturated D2 cohorts
         (>= soft_batch_cap_rows) defer fresh prefills, while small D2 cohorts
         co-batch immediately and aged waiters (>= W) override deferral."""
-        import time
         from unittest.mock import patch
 
         sid_plugin.STATE.mode = "graph_guard"
@@ -232,7 +230,6 @@ class TestSidSchedulerPlugin(CustomTestCase):
     def test_aging_sjf_prevents_hol_blocking_without_starving_long_prompts(self):
         """Short 256-token SID prompts bypass newly arrived 2,048-token prompts,
         while a 2,048-token prompt that waited > 19 ms overtakes a fresh 256-token prompt."""
-        import time
         from unittest.mock import patch
 
         sid_plugin.STATE.mode = "graph_guard"
@@ -263,25 +260,28 @@ class TestSidSchedulerPlugin(CustomTestCase):
                 policy_self,
                 [short_fresh, long_aged],
             )
-            self.assertEqual([r.rid for r in ordered_aged], ["long-aged", "short-fresh"])
+            self.assertEqual(
+                [r.rid for r in ordered_aged], ["long-aged", "short-fresh"]
+            )
 
     def test_mixed_or_ordinary_batches_delegate_unchanged(self):
         """Batches containing ordinary non-beam requests or stop-token beam groups
         must bypass SID deferral and aging-SJF reordering completely."""
         sid_plugin.STATE.mode = "graph_guard"
-        mixed_running = _batch(
-            [_sid_req("b0", num_generated=2), _ordinary_req("ord0")]
-        )
+        mixed_running = _batch([_sid_req("b0", num_generated=2), _ordinary_req("ord0")])
         sched = _fake_scheduler(waiting_reqs=[_sid_req("w0")])
         sentinel = []
         res = sid_plugin.around_should_defer_prefill(
-            lambda *a, **kw: (sentinel.append("called") or False), sched, mixed_running
+            lambda *a, **kw: sentinel.append("called") or False, sched, mixed_running
         )
         self.assertFalse(res)
         self.assertEqual(sentinel, ["called"])
 
         policy_self = SimpleNamespace(enable_priority_scheduling=False)
-        mixed_waiting = [_ordinary_req("ord-long", prompt_len=2048), _sid_req("sid-short", prompt_len=256)]
+        mixed_waiting = [
+            _ordinary_req("ord-long", prompt_len=2048),
+            _sid_req("sid-short", prompt_len=256),
+        ]
         ordered = sid_plugin.around_calc_priority(
             lambda _self, waiting, *a, **kw: list(waiting), policy_self, mixed_waiting
         )

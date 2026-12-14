@@ -3320,6 +3320,8 @@ class Scheduler(
             future_map=self.future_map,
         )
 
+        self.beam_coordinator.configure_fused_prefill(self.tp_worker.model_runner)
+
     def init_request_retirer(self) -> None:
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,
@@ -5024,25 +5026,76 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
+        pp_budget, row_budget = self._prefill_row_limits(
+            running_bs, beam_width, running_batch, num_held_rows, admitted_reqs
+        )
+        return min(pp_budget, max(0, row_budget))
+
+    def _prefill_row_limits(
+        self,
+        running_bs: int,
+        beam_width: Optional[int],
+        running_batch: Optional[ScheduleBatch],
+        num_held_rows: int,
+        admitted_reqs: Sequence[Req],
+    ) -> tuple[int, int]:
+        """Keep signed limits so preemption can distinguish one missing row from many."""
         pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
         # leaders already admitted to the prefill being built.
         active_batch = running_batch or self.running_batch
-        row_budget = max(
+        row_budget = (
             self.req_to_token_pool.available_size()
             + num_held_rows
             - self.beam_coordinator.pending_member_rows(active_batch)
-            - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
-            0,
+            - self.beam_coordinator.pending_member_rows_of(admitted_reqs)
         )
-        res = min(pp_budget, row_budget)
         if beam_width is not None:
-            # A beam candidate owns beam_width rows once decoding.
-            res = min(res, row_budget // beam_width)
+            # Reserve the candidate's members once, then count leader rows.
+            row_budget -= beam_width - 1
+        return pp_budget, row_budget
 
-        return res
+    def _can_admit_prefill_rows(
+        self, req: Req, running_batch: ScheduleBatch, adder: PrefillAdder
+    ) -> bool:
+        width = req.beam_group.reserved_width if req.beam_group is not None else None
+        admitted = adder.can_run_list
+        held = sum(r.kv.holds_kv for r in admitted)
+        if len(admitted) >= self.get_num_allocatable_reqs(
+            len(running_batch.reqs),
+            width,
+            running_batch=running_batch,
+            num_held_rows=held,
+            admitted_reqs=admitted,
+        ):
+            running_batch.batch_is_full = True
+
+        if not running_batch.batch_is_full:
+            return True
+        if not self.enable_priority_preemption:
+            return False
+        if width is None:
+            return adder.preempt_to_schedule(req, self.request_retirer)
+
+        # Each ordinary victim frees one leader slot and one pool row.
+        # Both limits must cover the admitted leaders plus this candidate.
+        limits = self._prefill_row_limits(
+            len(running_batch.reqs), width, running_batch, held, admitted
+        )
+        missing_rows = len(admitted) + 1 - min(limits)
+        if missing_rows <= 0 or not adder.preempt_to_schedule(
+            req, self.request_retirer, min_rows=missing_rows
+        ):
+            return False
+        return len(admitted) < self.get_num_allocatable_reqs(
+            len(running_batch.reqs),
+            width,
+            running_batch=running_batch,
+            num_held_rows=held,
+            admitted_reqs=admitted,
+        )
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
@@ -5270,10 +5323,10 @@ class Scheduler(
             page_size=self.page_size, align=self.truncation_align_size
         )
         if token_budget is not None:
-            # The budget counts prefill tokens; the adder takes the decode rows out.
-            token_budget += num_mixed_decode_tokens
-            chunked_prefill_size = min(chunked_prefill_size, token_budget)
-            max_prefill_tokens = min(max_prefill_tokens, token_budget)
+            # Only decode rows are exempt from the policy's prefill budget.
+            mixed_budget = token_budget + num_mixed_decode_tokens
+            chunked_prefill_size = min(chunked_prefill_size, mixed_budget)
+            max_prefill_tokens = min(max_prefill_tokens, mixed_budget)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5301,6 +5354,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            prefill_token_budget=token_budget,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
@@ -5413,25 +5467,8 @@ class Scheduler(
                     self.policy.mark_admission_skipped(req)
                 continue
 
-            running_bs = len(running_batch.reqs)
-            candidate_beam_width = (
-                req.beam_group.beam_width if req.beam_group is not None else None
-            )
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs,
-                candidate_beam_width,
-                running_batch=running_batch,
-                num_held_rows=num_held_rows,
-                admitted_reqs=adder.can_run_list,
-            ):
-                running_batch.batch_is_full = True
-
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
-                ):
-                    break
+            if not self._can_admit_prefill_rows(req, running_batch, adder):
+                break
 
             if (
                 self.enable_hicache_storage
@@ -5604,6 +5641,8 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
+        if self.beam_coordinator.fusion_enabled:
+            adder.snapshot_fused_prefill_kv_budget()
         new_batch.prepare_for_extend()
         self.sampling_params_pool.admit(new_batch.reqs)
 
@@ -5611,6 +5650,8 @@ class Scheduler(
             for req in can_run_list:
                 req.kv.shield_window_prefill(req.extend_end)
 
+        # Siblings replace any reserved mixed decode work on this step.
+        self.beam_coordinator.maybe_prepare_fused_prefill(new_batch, adder)
         # Record prefill stats for logging after forward.
         new_batch.prefill_stats = PrefillStats.from_adder(
             adder,
@@ -5623,9 +5664,16 @@ class Scheduler(
             ),
         )
 
-        # Mixed-style chunked prefill
+        return self._maybe_mix_with_running(new_batch, running_batch)
+
+    def _maybe_mix_with_running(
+        self, new_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> tuple[ScheduleBatch, ScheduleBatch]:
+        # Fused input rows and private KV are already committed to their
+        # leaders. A merge would discard the row map before capture.
         if (
             self.is_mixed_chunk
+            and new_batch.qrp_fused_prefill_plan is None
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
