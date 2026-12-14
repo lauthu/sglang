@@ -17,7 +17,8 @@ Model graph counters cover all-beam forwards only. Selection counts cover
 individual trie groups, including those in mixed batches. A dump snapshots
 selection inputs independently, so it does not disable graph replay.
 The reset-on-read switch alone enables counters without traces or dumps.
-The pending GPU span count reports unfinished spans at a window boundary.
+Reset closes a measurement window without waiting for GPU events. Unfinished
+spans are counted as discarded and never attributed to a later window.
 """
 
 from __future__ import annotations
@@ -133,6 +134,7 @@ class BeamDiagnostics:
             "selection_graph_replays": replays - self._replays,
             "trace_events": list(self._trace_events),
             "pending_gpu_spans": len(pending),
+            "discarded_gpu_spans": len(pending) if reset_after else 0,
         }
         if reset_after:
             self._reset(captures=captures, replays=replays)

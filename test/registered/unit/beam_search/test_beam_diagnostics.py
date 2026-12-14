@@ -268,7 +268,7 @@ class TestBeamDiagnostics(CustomTestCase):
         start = SimpleNamespace(record=lambda: None, elapsed_time=lambda event: 2.5)
         end = SimpleNamespace(record=lambda: None, query=lambda: False)
         with (
-            patch("torch.cuda.Event", side_effect=[start, end]),
+            patch("torch.cuda.Event", side_effect=[start, end, start, end]),
             patch("torch.cuda.nvtx.range", return_value=nullcontext()),
             patch(
                 "torch.cuda.synchronize", side_effect=AssertionError("blocking read")
@@ -296,6 +296,19 @@ class TestBeamDiagnostics(CustomTestCase):
             self.assertEqual(current["trace_events"], [])
             self.assertEqual(current["selection_graph_captures"], 0)
             self.assertEqual(current["selection_graph_replays"], 1)
+
+            # A span still in flight when the window closes must be reported
+            # as discarded. It cannot silently leak into the next window.
+            end.query = lambda: False
+            with first.span(batch, "model_forward"):
+                pass
+            self.assertEqual(first.snapshot(cache)["discarded_gpu_spans"], 0)
+            closed = first.snapshot(cache, reset_after=True)
+            self.assertEqual(closed["discarded_gpu_spans"], 1)
+            end.query = lambda: True
+            following = first.snapshot(cache)
+            self.assertEqual(following["pending_gpu_spans"], 0)
+            self.assertEqual(following["trace_events"], [])
 
 
 if __name__ == "__main__":
