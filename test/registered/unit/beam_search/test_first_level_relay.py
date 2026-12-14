@@ -299,6 +299,17 @@ class TestFirstLevelRelay(CustomTestCase):
             self.assertTrue(adder.try_reserve_fused_prefill(2 * 3))
             self.assertEqual((adder.rem_input_tokens, adder.rem_chunk_tokens), (0, 0))
 
+    def test_d2_cutoff_changes_final_winner(self):
+        # The D2 tie decides whether (1, 3) can reach its unique high-scoring child.
+        for r, w in ((2, 4), (1, 3), (3, 3)):
+            native = self._run("native", r, w)
+            for mode in ("compact_d2", "fused_prefill", "fused_prefill_pruned"):
+                for order in ("sorted", "reverse", "perm:7"):
+                    with self.subTest(roots=r, width=w, mode=mode, order=order):
+                        self.assertEqual(self._run(mode, r, w, order=order), native)
+            self._run("fused_prefill", r, w, abort=True)
+        self._run("fused_prefill", 3, 2, companion="short", abort=True)
+
 
 if __name__ == "__main__":
     unittest.main()

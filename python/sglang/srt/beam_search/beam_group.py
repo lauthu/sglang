@@ -89,6 +89,7 @@ class BeamGroup:
 
         self.frontier_cum_logprobs = torch.zeros(1, dtype=torch.float32, device=device)
         self.trie_prefix_codes: Optional[torch.Tensor] = None
+        self.trie_d2_order: Optional[torch.Tensor] = None
         self.leaves: List[Optional[BeamNode]] = [None]  # parents of the next tokens
         # num_generated is the launch half's count, num_committed the deferred
         # half's (the true length); generated may lead by one under overlap.

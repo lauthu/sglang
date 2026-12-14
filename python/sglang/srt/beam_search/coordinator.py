@@ -47,6 +47,7 @@ from sglang.srt.beam_search.beam_group import BeamGroup, BeamGroupState
 from sglang.srt.beam_search.first_level_opt import (
     FusedPrefillPlan,
     augment_schedule_batch_for_fused_prefill,
+    d2_parent_order,
     first_level_mode,
     ordered_roots,
     root_logprobs_for_codes,
@@ -522,9 +523,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         self._stash_next_tokens(group.all_rows, next_tokens)
 
     def _advance_root_rows(self, group, root_piece, root_codes, normalizer, tick):
-        """Stage the D1 roots for D2 selection."""
+        """Stage real D1 rows and retain the logical order for D2 selection."""
         logprobs, tokens = root_logprobs_for_codes(
             self.trie_constraint, root_piece, root_codes, normalizer
+        )
+        group.trie_d2_order = d2_parent_order(
+            self.trie_constraint, root_piece, root_codes, logprobs, group.beam_width
         )
         sel = SelectResult(
             next_tokens=tokens,
@@ -769,6 +773,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             num_output_candidates=(
                 k if self.trie_constraint is not None else group.num_candidates
             ),
+            parent_order=group.trie_d2_order if group.num_generated == 1 else None,
         )
         group.advance_frontier(sel, tick)
         if self.trie_constraint is not None:

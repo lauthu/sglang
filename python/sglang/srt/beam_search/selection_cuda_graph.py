@@ -41,6 +41,11 @@ class _CapturedSelection:
         self.normalizers = [part.clone() for part in normalizers]
         self.prefix = group.trie_prefix_codes.clone()
         self.cumulative = group.frontier_cum_logprobs.clone()
+        self.order = (
+            None
+            if self.final or group.trie_d2_order is None
+            else group.trie_d2_order.clone()
+        )
         scratch = BeamGroup(
             beam_width=group.beam_width,
             max_new_tokens=group.max_new_tokens,
@@ -52,6 +57,7 @@ class _CapturedSelection:
             scratch.num_generated = depth
             scratch.frontier_cum_logprobs = self.cumulative
             scratch.trie_prefix_codes = self.prefix
+            scratch.trie_d2_order = self.order
             scratch.clear_staged()
             values, tokens = coordinator.group_topk_logprobs(
                 scratch, self.pieces, self.normalizers
@@ -81,6 +87,8 @@ class _CapturedSelection:
             target.copy_(source)
         self.prefix.copy_(group.trie_prefix_codes)
         self.cumulative.copy_(group.frontier_cum_logprobs)
+        if self.order is not None:
+            self.order.copy_(group.trie_d2_order)
         self.graph.replay()
         result = self.selection
         ids, scores, prefix = snapshot_selection(
@@ -144,7 +152,10 @@ class TrieSelectionGraphCache:
         def layout(tensor):
             return (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
 
+        # Capture reads the trie's mask buffers by address. Keep them alive
+        # and never replay another trie's graph just because its shapes match.
         key = (
+            constraint,
             pieces[0].device,
             torch.cuda.current_stream().cuda_stream,
             group.beam_width,
@@ -154,6 +165,7 @@ class TrieSelectionGraphCache:
             tuple(layout(part) for part in normalizers),
             layout(group.trie_prefix_codes),
             layout(group.frontier_cum_logprobs),
+            group.num_generated == 1 and group.trie_d2_order is not None,
         )
         if key not in self.graphs:
             if len(self.graphs) >= _MAX_CAPTURED_GRAPHS:

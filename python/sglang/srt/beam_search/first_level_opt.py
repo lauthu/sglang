@@ -191,6 +191,42 @@ def root_logprobs_for_codes(
     return logprobs, tokens
 
 
+def d2_parent_order(
+    trie: BeamTrieConstraint,
+    root_logits: torch.Tensor,
+    codes: torch.Tensor,
+    logprobs: torch.Tensor,
+    width: int,
+) -> torch.Tensor:
+    """Logical D2 parent index -> physical row, independent of root permutation."""
+    if len(codes) > width:
+        # Joint search has no native pruning step. Use ascending logical code.
+        return codes.argsort()
+    if len(codes) < trie.level_cardinalities[0]:
+        # C2 already gathered the masked D1 topk in order. Native's second
+        # topk acts on the normalized scores and may reorder ties.
+        return logprobs.topk(width).indices
+    size = trie.config.codebook_size
+    start = trie.config.token_start
+    raw = (
+        root_logits
+        if root_logits.shape[1] == size
+        else root_logits[:, start : start + size]
+    )
+    # Reproduce both native topks, including its -inf placeholders. Only
+    # the R finite roots become physical parents.
+    masked = _rankable_roots(raw).masked_fill(~trie.root_mask, -torch.inf)
+    local = masked.topk(min(size, width), dim=-1).indices[0, : len(codes)]
+    inverse = codes.new_zeros(size)
+    inverse[codes] = torch.arange(len(codes), device=codes.device)
+    physical = inverse[local]
+    scores = torch.nn.functional.pad(
+        _rankable_roots(logprobs[physical]), (0, width - len(codes)), value=-torch.inf
+    )
+    rank = scores.topk(width).indices[: len(codes)]
+    return physical[rank]
+
+
 def should_fuse_prefill_batch(
     batch: ScheduleBatch,
 ) -> bool:

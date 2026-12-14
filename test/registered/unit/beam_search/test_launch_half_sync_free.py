@@ -67,7 +67,7 @@ class _FutureMap:
         self.tokens[rows] = payload.bonus_tokens
 
 
-def _setup():
+def _setup(mode="native", roots=CODEBOOK, order="sorted"):
     def full(*shape):
         return torch.ones(shape, dtype=torch.bool, device="cuda")
 
@@ -78,11 +78,11 @@ def _setup():
             codebook_size=CODEBOOK,
             num_codebooks=3,
         ),
-        root_mask=full(CODEBOOK),
+        root_mask=torch.arange(CODEBOOK, device="cuda") < roots,
         level1_masks=full(CODEBOOK, CODEBOOK),
         level2_masks=full(CODEBOOK * CODEBOOK, CODEBOOK),
         level2_sparse=None,
-        level_cardinalities=(CODEBOOK, CODEBOOK * CODEBOOK, CODEBOOK**3),
+        level_cardinalities=(roots, roots * CODEBOOK, roots * CODEBOOK**2),
     )
     pool = _ReqToTokenPool()
     coordinator = BeamCoordinator(
@@ -95,6 +95,8 @@ def _setup():
         tree_cache=None,
         future_map=_FutureMap(),
         trie_constraint=trie,
+        mode=mode,
+        order=order,
     )
     reqs = []
     for row in range(NUM_GROUPS):
@@ -141,7 +143,7 @@ def _run_request_steps(coordinator, reqs):
     for tick in (1, 2):
         for req in reqs:
             req.kv.kv_committed_len = PROMPT_LEN + tick
-        members = BEAM - 1
+        members = reqs[0].beam_group.num_member_rows
         batch = SimpleNamespace(
             beam_tail=BeamTail(
                 num_base_rows=NUM_GROUPS,
@@ -155,7 +157,7 @@ def _run_request_steps(coordinator, reqs):
             forward_iter=tick,
         )
         output, forward_batch = _forward(
-            ForwardMode.DECODE, NUM_GROUPS * BEAM, CODEBOOK, True
+            ForwardMode.DECODE, NUM_GROUPS * (1 + members), CODEBOOK, True
         )
         capture_pre_sample_logits(batch, forward_batch, output)
         coordinator.select_and_relay_decode(batch, output)
@@ -165,18 +167,62 @@ def _run_request_steps(coordinator, reqs):
 class TestBeamLaunchHalf(CustomTestCase):
     def test_beam_launch_half_never_syncs_the_host(self):
         """Capture, selection, spawn, KV remap and relay issue no host sync."""
-        _run_request_steps(*_setup())
-        torch.cuda.synchronize()
-        coordinator, reqs = _setup()
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            _run_request_steps(coordinator, reqs)
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        for req in reqs:
-            group = req.beam_group
-            self.assertEqual(group.num_generated, 3)
-            self.assertEqual(len(group._pending_steps), 3)
+        for mode, roots in (
+            ("native", CODEBOOK),
+            ("compact_d2", 4),
+            ("fused_prefill", CODEBOOK),
+        ):
+            with self.subTest(mode=mode):
+                _run_request_steps(*_setup(mode, roots))
+                torch.cuda.synchronize()
+                coordinator, reqs = _setup(mode, roots)
+                previous = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    _run_request_steps(coordinator, reqs)
+                finally:
+                    torch.cuda.set_sync_debug_mode(previous)
+                for req in reqs:
+                    group = req.beam_group
+                    self.assertEqual(group.num_generated, 3)
+                    self.assertEqual(len(group._pending_steps), 3)
+                    self.assertEqual(len(group.current_all_rows), BEAM)
+
+    def test_compact_selection_replay_refreshes_tied_parent_order(self):
+        """Replay the same graph on different physical orders of tied D2 roots."""
+        from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
+
+        cache = TrieSelectionGraphCache()
+        saved = []
+        coordinator, _ = _setup("compact_d2", 4)
+        for mode, order in (
+            ("native", "sorted"),
+            ("compact_d2", "sorted"),
+            ("compact_d2", "reverse"),
+        ):
+            # Use a single model and graph cache, with fresh request state.
+            _, reqs = _setup(mode, 4, order)
+            coordinator.mode, coordinator.order = mode, order
+            group = reqs[0].beam_group
+            batch = SimpleNamespace(
+                beam_tail=None, forward_mode=ForwardMode.EXTEND, reqs=reqs
+            )
+            output, fwd = _forward(ForwardMode.EXTEND, NUM_GROUPS, VOCAB, False)
+            output.next_token_logits.zero_()
+            capture_pre_sample_logits(batch, fwd, output)
+            coordinator.select_leader_prefill(reqs[0], 0, output, tick=0)
+            rows = len(group.current_all_rows)
+            pieces = [torch.zeros(n, CODEBOOK, device="cuda") for n in (1, rows - 1)]
+            norms = [torch.zeros(n, 2, device="cuda") for n in (1, rows - 1)]
+            if mode == "native":
+                values, tokens = coordinator.group_topk_logprobs(group, pieces, norms)
+                coordinator.select_group(group, values, tokens, 1)
+            else:
+                self.assertIsNotNone(cache.select(coordinator, group, pieces, norms, 1))
+            saved.append(group.trie_prefix_codes)
+        self.assertEqual((cache.captures, cache.replays), (1, 2))
+        for actual in saved[1:]:
+            torch.testing.assert_close(actual, saved[0])
 
 
 if __name__ == "__main__":
