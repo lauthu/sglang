@@ -26,6 +26,7 @@ from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -114,12 +115,6 @@ def _validate_beam(
         return_routed_experts=False,
     )
     return coordinator, req, coordinator.validate_and_init(req, incoming)
-
-
-class _Reservations:
-    _num_live_groups = 2
-    pending_member_rows = BeamCoordinator.pending_member_rows
-    pending_member_rows_of = BeamCoordinator.pending_member_rows_of
 
 
 class TestFirstLevelAdmission(CustomTestCase):
@@ -218,42 +213,111 @@ class TestFirstLevelAdmission(CustomTestCase):
         )
         self.assertEqual(adder.rem_total_tokens, 600 - 359 - 108)
 
-    @patch(
-        "sglang.srt.managers.scheduler.get_parallel",
-        return_value=SimpleNamespace(pp_max_micro_batch_size=256),
-    )
-    def test_priority_preemption_rechecks_reserved_rows(self, _):
-        """Freeing one ordinary row may leave a joint D2 group one row short."""
+    def _check_preemption(
+        self,
+        priorities,
+        *,
+        victims=(),
+        admit=True,
+        low_first=False,
+        rows=256,
+        kv=65536,
+        pp_limit=256,
+        admitted=(),
+        ordinary=False,
+    ):
+        running = [_request(str(i), beam=False) for i in range(len(priorities))]
+        for i, req in enumerate(running):
+            req.priority = priorities[i]
+            req.kv.req_pool_idx = i
+        batch = SimpleNamespace(
+            reqs=running, batch_is_full=False, release_req=MagicMock()
+        )
+
+        def filter_batch(*, keep_indices):
+            batch.reqs = [running[i] for i in keep_indices]
+
+        batch.filter_batch = MagicMock(side_effect=filter_batch)
+        adder = _make_adder(
+            65536,
+            running_batch=batch,
+            priority_scheduling_preemption_threshold=10,
+        )
+        coordinator, candidate, error = _validate_beam(
+            adder, "joint", mode="fused_prefill", pool_size=rows
+        )
+        self.assertIsNone(error)
+        if ordinary:
+            candidate = _request("ordinary", beam=False)
+        candidate.priority = 20
+        # This gate precedes init_next_round_input on fresh arrivals.
+        candidate.full_untruncated_fill_ids = array("q")
+        adder.token_to_kv_pool_allocator.available_size.return_value = kv
+        adder.can_run_list.extend(admitted)
+        held = sum(r.kv.holds_kv for r in admitted)
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.enable_priority_preemption = True
         scheduler.request_retirer = None
-        scheduler.beam_coordinator = _Reservations()
-        batch = SimpleNamespace(
-            reqs=[_request("a", beam=False), _request("b", beam=False)],
-            batch_is_full=False,
-        )
+        scheduler.beam_coordinator = coordinator
         scheduler.req_to_token_pool = SimpleNamespace(
-            available_size=lambda: 256 - len(batch.reqs)
+            available_size=lambda: rows - len(batch.reqs) - held
         )
+        with get_context().override_server_args(
+            schedule_low_priority_values_first=low_first,
+            pp_max_micro_batch_size=pp_limit,
+        ):
+            allowed = scheduler._can_admit_prefill_rows(candidate, batch, adder)
+        self.assertCountEqual(
+            [call.args[0] for call in batch.release_req.call_args_list], victims
+        )
+        self.assertEqual(batch.filter_batch.call_count, int(bool(victims)))
+        self.assertEqual(
+            batch.reqs, [r for i, r in enumerate(running) if i not in victims]
+        )
+        # The scheduler requeues each entry once, even on an empty prefill.
+        self.assertCountEqual(adder.preempt_list, [running[i] for i in victims])
+        self.assertEqual(
+            scheduler.req_to_token_pool.available_size(),
+            rows - len(running) - held + len(victims),
+        )
+        self.assertEqual(adder.rem_total_tokens, kv - 7 * len(batch.reqs))
+        self.assertEqual(allowed, admit)
+        if allowed:
+            candidate.refresh_fill_ids()
+            adder.add_one_req(candidate, False, None)
+            self.assertIn(candidate, adder.can_run_list)
 
-        def preempt(req, retirer):
-            batch.reqs.pop()
-            return True
+    def test_joint_preemption_skips_insufficient_victims(self):
+        self._check_preemption((0, 30), admit=False)
+        self._check_preemption((40, 30), low_first=True, admit=False)
 
-        adder = SimpleNamespace(can_run_list=[], preempt_to_schedule=preempt)
-        req = _request("joint")
-        self.assertFalse(scheduler._can_admit_prefill_rows(req, batch, adder))
-        self.assertTrue(scheduler._can_admit_prefill_rows(req, batch, adder))
-        # 300 rows already promised plus the new 256 exactly fit.
-        batch.batch_is_full = False
-        scheduler.enable_priority_preemption = False
-        scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 556)
-        wide = _request("wide")
+    def test_joint_preemption_plans_all_required_rows(self):
+        self._check_preemption((0, 1), victims=(0, 1))
+        self._check_preemption((40, 39), low_first=True, victims=(0, 1))
+        self._check_preemption((1, 0), rows=257, victims=(1,))
+        self._check_preemption((39, 40), rows=257, low_first=True, victims=(1,))
+
+    def test_joint_preemption_requires_beam_kv(self):
+        # One free row short. The 359-token charge must fit strictly after
+        # reclaiming the victims' decode reservations.
+        self._check_preemption((0, 1), rows=257, kv=359, admit=False)
+        self._check_preemption((0, 1), rows=257, kv=360, victims=(0, 1))
+
+    def test_priority_preemption_rechecks_reserved_rows(self):
+        wide = _request("wide", beam=False)
         wide.beam_group = BeamGroup(
             beam_width=300, max_new_tokens=3, device_history=True
         )
-        adder.can_run_list.append(wide)
-        self.assertTrue(scheduler._can_admit_prefill_rows(req, batch, adder))
+        # A held chunk has already consumed its row. The wide leader promises
+        # another 300, leaving the candidate two short.
+        chunk = _request("chunk", beam=False)
+        chunk.kv.req_pool_idx = 2
+        self._check_preemption((0, 1), rows=557, admitted=(wide, chunk), victims=(0, 1))
+        self._check_preemption((), rows=556, admitted=(wide,))
+
+    def test_preemption_counts_pp_leaders_and_leaves_ordinary_requests_alone(self):
+        self._check_preemption((0, 1), rows=258, pp_limit=1, victims=(0, 1))
+        self._check_preemption((0, 1), ordinary=True)
 
 
 if __name__ == "__main__":

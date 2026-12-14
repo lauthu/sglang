@@ -2650,11 +2650,10 @@ class PrefillAdder:
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
-    def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
-        """
-        Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
-        Returns True if preemption was committed, and the new request can be scheduled.
-        """
+    def preempt_to_schedule(
+        self, req: Req, request_retirer: RequestRetirer, *, min_rows: int = 1
+    ) -> bool:
+        """Release eligible requests only if they cover both row and KV deficits."""
         if self.chunked_req_waits:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
@@ -2682,30 +2681,36 @@ class PrefillAdder:
             ),
         )
 
+        is_beam = req.beam_group is not None
+        if is_beam:
+            # This gate runs before init_next_round_input on fresh requests.
+            # Price the prompt and the group's decode slots as in add_one_req.
+            req.refresh_fill_ids()
+            required_tokens, _ = self._prefill_charge(req)
+        else:
+            required_tokens = (
+                len(req.full_untruncated_fill_ids)
+                - req.prefix_len
+                + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+                + self._request_slot_reserve_for_req(req)
+            )
+
+        available = self.rem_total_tokens
         preemptible_reqs = []
-        min_tokens_to_remove = (
-            len(req.full_untruncated_fill_ids)
-            - req.prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-            + self._request_slot_reserve_for_req(req)
-            - self.rem_total_tokens
-        )
         for running_req in sorted_valid_running_reqs:
-            # Priority difference needs to meet the threshold to be preemptible.
             priority_diff = (req.priority - running_req.priority) * (-priority_sign)
+            if priority_diff <= self.priority_scheduling_preemption_threshold:
+                return False
 
-            if priority_diff > self.priority_scheduling_preemption_threshold:
-                preemptible_reqs.append(running_req)
-                min_tokens_to_remove -= self._get_running_request_total_token_offset(
-                    running_req
-                )
-                if min_tokens_to_remove <= 0:
-                    break
-            else:
+            preemptible_reqs.append(running_req)
+            available += self._get_running_request_total_token_offset(running_req)
+            # Beam admission requires strict headroom (PrefillBudget.check_prefill).
+            fits = (
+                required_tokens < available if is_beam else required_tokens <= available
+            )
+            if len(preemptible_reqs) >= min_rows and fits:
                 break
-
-        # Check max token count limit can be met
-        if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
+        else:
             return False
 
         # Preempt running requests. Release allocated resources for immediate usage.

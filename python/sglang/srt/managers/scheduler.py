@@ -5026,24 +5026,36 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
+        pp_budget, row_budget = self._prefill_row_limits(
+            running_bs, beam_width, running_batch, num_held_rows, admitted_reqs
+        )
+        return min(pp_budget, max(0, row_budget))
+
+    def _prefill_row_limits(
+        self,
+        running_bs: int,
+        beam_width: Optional[int],
+        running_batch: Optional[ScheduleBatch],
+        num_held_rows: int,
+        admitted_reqs: Sequence[Req],
+    ) -> tuple[int, int]:
+        """Keep signed limits so preemption can distinguish one missing row from many."""
         pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
         # leaders already admitted to the prefill being built.
         active_batch = running_batch or self.running_batch
-        row_budget = max(
+        row_budget = (
             self.req_to_token_pool.available_size()
             + num_held_rows
             - self.beam_coordinator.pending_member_rows(active_batch)
-            - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
-            0,
+            - self.beam_coordinator.pending_member_rows_of(admitted_reqs)
         )
         if beam_width is not None:
-            # Members of admitted leaders were already subtracted above.
             # Reserve the candidate's members once, then count leader rows.
-            row_budget = max(0, row_budget - (beam_width - 1))
-        return min(pp_budget, row_budget)
+            row_budget -= beam_width - 1
+        return pp_budget, row_budget
 
     def _can_admit_prefill_rows(
         self, req: Req, running_batch: ScheduleBatch, adder: PrefillAdder
@@ -5062,13 +5074,22 @@ class Scheduler(
 
         if not running_batch.batch_is_full:
             return True
-        if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-            req, self.request_retirer
+        if not self.enable_priority_preemption:
+            return False
+        if width is None:
+            return adder.preempt_to_schedule(req, self.request_retirer)
+
+        # Each ordinary victim frees one leader slot and one pool row.
+        # Both limits must cover the admitted leaders plus this candidate.
+        limits = self._prefill_row_limits(
+            len(running_batch.reqs), width, running_batch, held, admitted
+        )
+        missing_rows = len(admitted) + 1 - min(limits)
+        if missing_rows <= 0 or not adder.preempt_to_schedule(
+            req, self.request_retirer, min_rows=missing_rows
         ):
             return False
-        # Preemption counts KV tokens. One victim may free enough tokens
-        # but too few request rows for a joint search over all roots.
-        return width is None or len(admitted) < self.get_num_allocatable_reqs(
+        return len(admitted) < self.get_num_allocatable_reqs(
             len(running_batch.reqs),
             width,
             running_batch=running_batch,
