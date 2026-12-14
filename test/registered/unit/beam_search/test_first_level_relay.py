@@ -1,13 +1,19 @@
 """Fixed-logit first-level regressions through worker capture and scheduler relay."""
 
 import unittest
+from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -19,10 +25,12 @@ from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.req import ReqKvInfo
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -31,58 +39,82 @@ class _Model:
     hf_config = SimpleNamespace()
     model_path = revision = None
     is_draft_model = False
-    vocab_size = 32
+    is_encoder_decoder = False
 
 
-class _Leader(SimpleNamespace):
-    """Weak-referenceable request."""
-
-
-def _budget(rows, mixed=0):
-    adder = PrefillAdder.__new__(PrefillAdder)
-    adder.num_mixed_decode_tokens = mixed
-    adder.rem_input_tokens = adder.rem_chunk_tokens = rows - mixed
-    return adder
+def _budget(rows, mixed=0, capacity=8192):
+    tree = MagicMock(disable=True)
+    tree.supports_mamba.return_value = tree.supports_swa.return_value = False
+    tree.evictable_size.return_value = tree.window_checkpoint_interval.return_value = 0
+    allocator = MagicMock(
+        size=capacity, page_size=1, pools_share_memory=False, has_window_pool=False
+    )
+    allocator.available_size.return_value = capacity
+    allocator.request_slot_reserve.return_value = 0
+    allocator.create_prefill_budget.side_effect = lambda cache, **kw: PrefillBudget(
+        allocator, cache, **kw
+    )
+    return PrefillAdder(1, tree, allocator, None, 1.0, rows, rows, mixed)
 
 
 class TestFirstLevelRelay(CustomTestCase):
-    def _run(self, mode, roots, width, *, order="sorted", companion=None, abort=False):
+    def setUp(self):
+        enter_scope(self, published_topology(page_size=1))
+
+    def _run(
+        self,
+        mode,
+        roots,
+        width,
+        *,
+        order="sorted",
+        companion=None,
+        abort=False,
+        prompt_len=4,
+        capacity=8192,
+        available=None,
+        expect_fused=None,
+    ):
         # R=2 reproduces the D2 tied cutoff, R=3 the joint-search counterexample.
-        valid = torch.arange(4) < roots
-        edges = valid[:, None].expand(-1, 4).clone()
+        size = max(4, roots)
+        valid = torch.arange(size) < roots
+        edges = valid[:, None].expand(-1, size).clone()
         if roots == 2:
             edges[0, 1:] = False
         trie = BeamTrieConstraint(
-            TrieOutputHeadConfig("", 2, 4, 3),
+            TrieOutputHeadConfig("", 2, size, 3),
             valid,
             edges,
-            edges.flatten()[:, None].expand(-1, 4).clone(),
+            edges.flatten()[:, None].expand(-1, size),
             None,
-            (roots, int(edges.sum()), 4 * int(edges.sum())),
+            (roots, int(edges.sum()), size * int(edges.sum())),
         )
-        group = BeamGroup(beam_width=width, max_new_tokens=3, device_history=True)
-        group.trie_prefix_codes = torch.empty(1, 0, dtype=torch.long)
-        group.prompt_len = 4
-        req = _Leader(
-            beam_group=group,
-            rid="leader",
-            output_ids=[],
-            to_finish=None,
-            is_retracted=False,
-            finished=lambda: False,
-            extend_is_final=True,
-            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=4, kv_committed_len=4),
-            finish_outside_step=lambda reason: None,
-            clear_requested_finish=lambda: None,
+        starts = [trie.config.token_start_for_depth(i) for i in range(3)]
+        model = _Model()
+        model.vocab_size = max(32, trie.config.token_end)
+        req = Req(
+            "leader",
+            "",
+            array("q", (10 + i % 4 for i in range(prompt_len))),
+            SamplingParams(beam_width=width, max_new_tokens=3, n=1, ignore_eos=True),
         )
-        group.leader = req
-        table = torch.full((max(roots, width), 8), -999, dtype=torch.int32)
-        table[0, :4] = torch.arange(4)
-        pool = SimpleNamespace(device="cpu", req_to_token=table)
+        table = torch.full((64, prompt_len + 2), -999, dtype=torch.int32)
+        table[0, :prompt_len] = torch.arange(prompt_len)
+        pool = SimpleNamespace(device="cpu", req_to_token=table, size=len(table))
+        adder = _budget(
+            prompt_len + roots - int(companion == "short"),
+            mixed=int(companion == "running"),
+            capacity=capacity,
+        )
+        allocator = adder.token_to_kv_pool_allocator
+        if available is not None:
+            allocator.available_size.return_value = available
         allocated, freed, taken, returned = [], [], [], []
 
         def allocate(tree, count):
-            slots = torch.arange(100 + len(allocated), 100 + len(allocated) + count)
+            self.assertLessEqual(count, allocator.available_size())
+            start = prompt_len + len(allocated)
+            slots = torch.arange(start, start + count)
             allocated.extend(slots.tolist())
             return slots
 
@@ -90,27 +122,54 @@ class TestFirstLevelRelay(CustomTestCase):
             taken.extend(range(1, count + 1))
             return taken.copy()
 
-        storage = SimpleNamespace(
+        allocator.storage = SimpleNamespace(
             requests=pool,
             take_rows=take,
             release_rows=returned.extend,
             free_tokens=lambda ids: freed.extend(ids.tolist()),
         )
         coordinator = BeamCoordinator(
-            model_config=_Model,
-            spec_algorithm=None,
+            model_config=model,
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
             dllm_enabled=False,
-            max_req_len=64,
+            max_req_len=4096,
             req_to_token_pool=pool,
-            token_to_kv_pool_allocator=SimpleNamespace(storage=storage),
-            tree_cache=None,
+            token_to_kv_pool_allocator=allocator,
+            tree_cache=adder.tree_cache,
             future_map=SimpleNamespace(stash=lambda rows, payload: None),
-            _num_live_groups=1,
             trie_constraint=trie,
             mode=mode,
             order=order,
             fusion_enabled=mode.startswith("fused_prefill"),
         )
+
+        recv = SimpleNamespace(
+            session_params=None,
+            return_logprob=False,
+            return_hidden_states=False,
+            return_sampling_mask=False,
+            return_routed_experts=False,
+        )
+        self.assertIsNone(coordinator.validate_and_init(req, recv))
+        group = req.beam_group
+        req.refresh_fill_ids()
+        self.assertEqual(adder.add_one_req(req, False, None), AddReqResult.CONTINUE)
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertTrue(req.extend_is_final)
+        free_after_prompt = allocator.available_size() - prompt_len
+        if mode == "fused_prefill_pruned":
+            self.assertEqual(
+                adder.rem_total_tokens,
+                free_after_prompt - 1 - 2 * width - adder.num_mixed_decode_tokens,
+            )
+        if coordinator.fusion_enabled:
+            adder.snapshot_fused_prefill_kv_budget()
+        # Model the live pool debit in prepare_for_extend after the snapshot.
+        allocator.available_size.side_effect = lambda: (
+            free_after_prompt - len(allocated) + len(freed)
+        )
+        req.kv.req_pool_idx = 0
+        req.kv.set_row_len(prompt_len)
 
         def batch(tick, forward):
             length = req.kv.kv_allocated_len
@@ -128,15 +187,15 @@ class TestFirstLevelRelay(CustomTestCase):
                 seq_lens=torch.tensor([length]),
                 seq_lens_cpu=torch.tensor([length]),
                 orig_seq_lens=torch.tensor([length]),
-                input_ids=torch.arange(10, 14),
+                input_ids=torch.tensor(req.origin_input_ids),
                 prefill_input_ids_cpu=None,
                 input_embeds=None,
                 return_logprob=False,
                 prefix_lens=[0],
-                extend_lens=[4],
-                extend_num_tokens=4,
-                out_cache_loc=torch.arange(4),
-                tree_cache=None,
+                extend_lens=[prompt_len],
+                extend_num_tokens=prompt_len,
+                out_cache_loc=torch.arange(prompt_len),
+                tree_cache=adder.tree_cache,
             )
 
         def submit(b, logits, selected=None, chunk=None):
@@ -152,10 +211,10 @@ class TestFirstLevelRelay(CustomTestCase):
             )
 
         def second(codes):
-            x = torch.zeros(len(codes), 32)
-            if roots == 3:
-                x[codes != 2, 6:8] = torch.tensor([0.5, 0.1])
-                x[codes == 2, 6] = 10
+            x = torch.zeros(len(codes), model.vocab_size)
+            if roots >= 3:
+                x[codes != 2, starts[1] : starts[1] + 2] = torch.tensor([0.5, 0.1])
+                x[codes == 2, starts[1]] = 10
             return x
 
         b = batch(1, ForwardMode.EXTEND)
@@ -166,30 +225,31 @@ class TestFirstLevelRelay(CustomTestCase):
                 other.beam_group = BeamGroup(beam_width=2, max_new_tokens=3)
                 chunk = other
             b.reqs.append(other)
-        adder = _budget(
-            roots - int(companion == "short"), mixed=int(companion == "running")
-        )
         with patch(
             "sglang.srt.mem_cache.allocation.alloc_token_slots", side_effect=allocate
         ):
             coordinator.maybe_prepare_fused_prefill(b, adder)
         plan = b.qrp_fused_prefill_plan
-        self.assertEqual(
-            plan is not None,
-            coordinator.fusion_enabled and companion in (None, "running"),
-        )
-        d1 = torch.zeros(len(b.reqs), 32)
+        if expect_fused is None:
+            expect_fused = coordinator.fusion_enabled and companion in (None, "running")
+        self.assertEqual(plan is not None, expect_fused)
+        d1 = torch.zeros(len(b.reqs), model.vocab_size)
         d1[0, 2 : 2 + roots] = torch.arange(roots, 0, -1).float()
         if plan is not None:
             self.assertEqual(adder.rem_chunk_tokens, 0)
+            self.assertEqual(len(allocated), roots)
+            self.assertEqual(b.extend_num_tokens, prompt_len + roots)
+            if mode == "fused_prefill_pruned":
+                self.assertEqual(plan.projected_output_rows, 1 + min(roots, width))
             if abort == "before_relay":
                 coordinator.retire_group(req)
                 coordinator.retire_group(req)
                 self.assertCountEqual(freed, allocated)
+                self.assertEqual(allocator.available_size(), free_after_prompt)
                 self.assertIsNone(group.unbound_prefill_slots)
                 self.assertFalse(taken)
                 return
-            self.assertEqual(b.extend_lens, [4])
+            self.assertEqual(b.extend_lens, [prompt_len])
             if companion == "running":
                 running = SimpleNamespace(
                     reqs=[SimpleNamespace(beam_group=None)],
@@ -221,31 +281,35 @@ class TestFirstLevelRelay(CustomTestCase):
             submit(b, output.logits, output.selected_branch_indices)
         else:
             self.assertFalse(allocated)
+            self.assertEqual(b.extend_num_tokens, prompt_len)
             submit(b, d1, chunk=chunk)
             codes = group.trie_prefix_codes[:, 0]
             if mode == "fused_prefill" or (mode == "compact_d2" and roots < width):
                 self.assertEqual(len(group.current_all_rows), roots)
             b = batch(2, ForwardMode.DECODE)
             append_beam_tail(b)
+            if mode == "fused_prefill_pruned":
+                self.assertEqual(len(b.req_pool_indices), min(roots, width))
             slots = allocate(None, len(codes))
             slot_codes = dict(zip(slots.tolist(), codes.tolist(), strict=True))
-            table[group.current_all_rows, 4] = slots.int()
+            table[group.current_all_rows, prompt_len] = slots.int()
             req.kv.allocate_decode(1)
             submit(b, second(codes))
             coordinator.commit_prefill(req, 1)
         prefixes = group.trie_prefix_codes
         self.assertEqual(len(group.current_all_rows), width)
         self.assertEqual(
-            [slot_codes[int(x)] for x in table[:width, 4]], prefixes[:, 0].tolist()
+            [slot_codes[int(x)] for x in table[:width, prompt_len]],
+            prefixes[:, 0].tolist(),
         )
         last = batch(b.forward_iter + 1, ForwardMode.DECODE)
         append_beam_tail(last)
-        table[:width, 5] = allocate(None, width).int()
+        table[:width, prompt_len + 1] = allocate(None, width).int()
         req.kv.allocate_decode(1)
-        d3 = torch.zeros(width, 32)
-        d3[:, 10] = 1
+        d3 = torch.zeros(width, model.vocab_size)
+        d3[:, starts[2]] = 1
         if roots == 2:
-            d3[(prefixes == torch.tensor([1, 3])).all(1), 10] = 14
+            d3[(prefixes == torch.tensor([1, 3])).all(1), starts[2]] = 14
         submit(last, d3)
         if abort:
             req.to_finish = "cancelled"
@@ -257,13 +321,32 @@ class TestFirstLevelRelay(CustomTestCase):
         self.assertTrue(group.retired)
         self.assertCountEqual(freed, allocated)
         self.assertCountEqual(returned, taken)
-        self.assertEqual(req.kv.kv_allocated_len, 4)
+        self.assertEqual(req.kv.kv_allocated_len, prompt_len)
+        self.assertEqual(allocator.available_size(), free_after_prompt)
         triples = [
-            (tuple(t - start for t, start in zip(r.tokens, (2, 6, 10))), r.cum_logprob)
+            (tuple(t - start for t, start in zip(r.tokens, starts)), r.cum_logprob)
             for r in group.final_results
         ]
         self.assertEqual(len({t for t, _ in triples}), 0 if abort else width)
         return prefixes.tolist(), triples
+
+    def test_c2_optional_kv_falls_back_before_rejection(self):
+        # P + 2W + one page = 3853. The extra 254 siblings are optional.
+        mode = "fused_prefill_pruned"
+        case = dict(roots=256, width=2, prompt_len=3848)
+        fallback = self._run(mode, **case, capacity=4096, expect_fused=False)
+        native = self._run("native", **case, capacity=4096)
+        self.assertEqual(fallback, native)
+        # A larger pool can also be temporarily short. With 4108 free slots
+        # the exact same request can fuse, leaving one spare slot.
+        for available, fused in ((4096, False), (4108, True)):
+            with self.subTest(available=available):
+                self.assertEqual(
+                    self._run(mode, **case, available=available, expect_fused=fused),
+                    native,
+                )
+        for abort in ("before_relay", True):
+            self._run(mode, **case, available=4108, expect_fused=True, abort=abort)
 
     def test_joint_search_is_batch_invariant(self):
         # The third best D1 root wins D2 and D3, so a fallback that prunes

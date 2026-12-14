@@ -277,24 +277,23 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
             # Trie groups always decode max_new_tokens steps, so this bound is exact.
             num_valid_roots = self.trie_constraint.level_cardinalities[0]
-            if (
-                self.mode == "fused_prefill"
-                and num_valid_roots > self.req_to_token_pool.size
-            ):
+            # Size admission for the two-step fallback. Only joint search
+            # must expand every root when fusion is unavailable.
+            reserved_width = (
+                max(beam_width, num_valid_roots)
+                if self.mode == "fused_prefill"
+                else beam_width
+            )
+            if reserved_width > self.req_to_token_pool.size:
                 return (
-                    f"Joint search needs {num_valid_roots} request rows "
+                    f"Joint search needs {reserved_width} request rows "
                     f"for two-step D2, but the pool holds {self.req_to_token_pool.size}. "
                     "Raise --max-running-requests."
                 )
-            fused_extra = (
-                max(0, num_valid_roots - beam_width)
-                if self.mode == "fused_prefill" or self.fusion_enabled
-                else 0
-            )
             required_kv_slots = (
                 prompt_len
                 + beam_width * max(max_new_tokens - 1, 0)
-                + fused_extra
+                + (reserved_width - beam_width)
                 + self.token_to_kv_pool_allocator.page_size
             )
             if required_kv_slots >= self.token_to_kv_pool_allocator.size:
@@ -334,9 +333,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 dtype=torch.int64,
                 device=self.req_to_token_pool.device,
             )
-            group.transient_fused_extra_slots = fused_extra
-            if self.mode == "fused_prefill":
-                group.reserved_width = max(beam_width, num_valid_roots)
+            group.reserved_width = reserved_width
         group.diagnostics = self.diagnostics
         group.leader = req
         group.prompt_len = prompt_len
@@ -391,18 +388,29 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return
         trie = self.trie_constraint
         if (
-            trie is not None
-            and self.fusion_enabled
-            and should_fuse_prefill_batch(batch)
-            and adder.try_reserve_fused_prefill(
-                len(batch.reqs) * trie.level_cardinalities[0]
-            )
+            trie is None
+            or not self.fusion_enabled
+            or not should_fuse_prefill_batch(batch)
+        ):
+            return
+
+        roots = trie.level_cardinalities[0]
+        pruned = self.mode == "fused_prefill_pruned"
+        # Joint search already reserves every D2 root. For pruned search
+        # each group's reservation covers only its own W sibling slots.
+        extra_kv_slots = (
+            sum(max(0, roots - req.beam_group.beam_width) for req in batch.reqs)
+            if pruned
+            else 0
+        )
+        if adder.try_reserve_fused_prefill(
+            len(batch.reqs) * roots, extra_kv_slots=extra_kv_slots
         ):
             augment_schedule_batch_for_fused_prefill(
                 batch,
                 trie,
                 order=self.order,
-                prune_before_lm_head=self.mode == "fused_prefill_pruned",
+                prune_before_lm_head=pruned,
             )
             slots = batch.qrp_fused_prefill_plan.branch_decode_slots
             for i, req in enumerate(batch.reqs):

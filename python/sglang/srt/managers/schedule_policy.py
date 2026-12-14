@@ -1199,6 +1199,7 @@ class PrefillAdder:
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
         self.num_mixed_decode_tokens = num_mixed_decode_tokens
+        self.fused_prefill_kv_budget = 0
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
@@ -1491,13 +1492,21 @@ class PrefillAdder:
 
         return AddReqResult.CONTINUE
 
-    def try_reserve_fused_prefill(self, sibling_rows: int) -> bool:
-        """Charge physical work once the prompt batch is final.
+    def snapshot_fused_prefill_kv_budget(self) -> None:
+        """Capture the final headroom before prepare_for_extend debits the pool.
 
-        Siblings replace the optional decode rows in this forward. Their KV
-        was already reserved by beam_decode_budget. Prompt lengths and cache
-        hit statistics count only user input.
+        The admission offsets already include the prompt. Reading the live
+        budget after allocation would charge those slots a second time.
         """
+        if not self.memory_budget.prices_by_demand:
+            self.fused_prefill_kv_budget = self.rem_total_tokens
+
+    def try_reserve_fused_prefill(
+        self, sibling_rows: int, *, extra_kv_slots: int = 0
+    ) -> bool:
+        """Reserve sibling work and any KV above the two-step decode budget."""
+        if extra_kv_slots and extra_kv_slots >= self.fused_prefill_kv_budget:
+            return False
         delta = sibling_rows - self.num_mixed_decode_tokens
         if delta > self.rem_input_tokens or (
             self.rem_chunk_tokens is not None and delta > self.rem_chunk_tokens
@@ -1507,6 +1516,9 @@ class PrefillAdder:
         if self.rem_chunk_tokens is not None:
             self.rem_chunk_tokens -= delta
         self.num_mixed_decode_tokens = 0
+        if extra_kv_slots:
+            self.memory_budget.total_offset += extra_kv_slots
+            self.fused_prefill_kv_budget -= extra_kv_slots
         return True
 
     def _update_prefill_budget(

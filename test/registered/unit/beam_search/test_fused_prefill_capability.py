@@ -126,6 +126,8 @@ class TestFusedPrefillCapability(CustomTestCase):
                 adder = PrefillAdder.__new__(PrefillAdder)
                 adder.rem_input_tokens = adder.rem_chunk_tokens = 3
                 adder.num_mixed_decode_tokens = 0
+                adder.fused_prefill_kv_budget = 8
+                adder.memory_budget = SimpleNamespace(total_offset=0)
                 batch = SimpleNamespace(
                     reqs=[req],
                     device="cpu",

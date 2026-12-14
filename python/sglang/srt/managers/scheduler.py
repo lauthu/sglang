@@ -5619,6 +5619,8 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
+        if self.beam_coordinator.fusion_enabled:
+            adder.snapshot_fused_prefill_kv_budget()
         new_batch.prepare_for_extend()
         self.sampling_params_pool.admit(new_batch.reqs)
 

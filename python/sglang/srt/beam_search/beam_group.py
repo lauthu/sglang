@@ -125,8 +125,6 @@ class BeamGroup:
         self.active_member_rows: Optional[torch.Tensor] = None
         self.active_member_rows_cpu: Optional[torch.Tensor] = None
         self.active_all_rows: Optional[torch.Tensor] = None
-        # Transient sibling-branch KV slots above beam_width during fused prefill.
-        self.transient_fused_extra_slots = 0
         # Total KV slots allocated in the group's decode suffix across steps.
         self.slots_allocated = 0
         # Staged by the launch half; the deferred half frees them, gated on the
@@ -209,7 +207,7 @@ class BeamGroup:
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
         # Two-step joint search still needs R input slots after committing D1.
-        extra = self.transient_fused_extra_slots if self.num_generated < 2 else 0
+        extra = self.reserved_width - self.beam_width if self.num_generated < 2 else 0
         return self.beam_width * remaining_steps + extra
 
     def next_step_is_final(self) -> bool:
