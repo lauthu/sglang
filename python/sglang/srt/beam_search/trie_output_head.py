@@ -22,6 +22,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
+from sglang.kernels.ops.gemm.sm120_bf16 import Sm120Bf16Linear, linear_bf16_quack
 from sglang.srt.beam_search.mega_selection import mega_selection_enabled
 from sglang.srt.beam_search.trie_config import (
     TrieOutputHeadConfig,
@@ -206,6 +207,11 @@ def _project_lm_head(
         if use_mm_out_dtype:
             return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
         return torch.matmul(hidden_states.to(torch.float32), weight.to(torch.float32).T)
+    # cuBLAS can round partial sums to BF16 for a vocabulary chunk but not
+    # the active codebook. Use a single FP32 reduction for both, so changing
+    # the projection width cannot change the parent scores through split-K.
+    if hidden_states.ndim == 2 and Sm120Bf16Linear.supports(hidden_states, weight):
+        return linear_bf16_quack(hidden_states, weight, tuned=False)
     return torch.matmul(hidden_states.to(weight.dtype), weight.T)
 
 

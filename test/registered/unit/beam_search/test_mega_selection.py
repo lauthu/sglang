@@ -233,6 +233,43 @@ class TestMegaSelection(CustomTestCase):
         self.assertFalse(MegaVocabBeamSelector(2**20).can_select(group))
         self.assertTrue(MegaVocabBeamSelector(2**20 - 1).can_select(group))
 
+    def test_trie_chunk_reduction_preserves_parent_order(self):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("The compact BF16 projection fix targets SM120")
+
+        # Four width-256 requests. Only a non-SID logit differs between
+        # parents. Rounding 256 + 1 to BF16 mid-reduction gives 12 instead
+        # of 13 after cancellation, reversing the normalized SID ranking.
+        hidden = torch.zeros((1024, HIDDEN), dtype=torch.bfloat16, device="cuda")
+        hidden[0, 0], hidden[0, 1], hidden[0, -1] = 1, 1, 1
+        hidden[1, 2] = 1
+        weight = hidden.new_zeros((VOCAB, HIDDEN))
+        weight[0, 0], weight[0, 1], weight[0, -1] = 256, 1, -244
+        weight[0, 2] = 12.5
+        lm_head = _FakeLmHead(weight)
+        metadata = LogitsMetadata(
+            forward_mode=ForwardMode.DECODE,
+            beam_trie_levels=torch.ones(len(hidden), dtype=torch.long, device="cuda"),
+        )
+        maxima = torch.tensor([13.0, 12.5], device="cuda")
+        expected = -torch.log(maxima.exp() + (VOCAB - 1))
+        with published_topology():
+            processor = LogitsProcessor(
+                SimpleNamespace(vocab_size=VOCAB), skip_all_gather=True
+            )
+            processor.beam_trie_output_head = BeamTrieOutputHead(
+                _make_trie().config, VOCAB
+            )
+            for mega in (False, True):
+                with (
+                    self.subTest(mega=mega),
+                    envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega),
+                ):
+                    out = compute_beam_trie_logits(processor, hidden, lm_head, metadata)
+                    scores = out.logits[:2, 0] - out.normalizer[:2].sum(dim=1)
+                    self.assertEqual(scores.argmax().item(), 1)
+                    torch.testing.assert_close(scores, expected, atol=5e-6, rtol=0)
+
     def test_custom_logits_processor_keeps_model_transforms(self):
         class MaskedProcessor(LogitsProcessor):
             def _get_logits(self, *args, **kwargs):
