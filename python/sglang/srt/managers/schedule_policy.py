@@ -1177,6 +1177,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        prefill_token_budget: Optional[int] = None,
     ):
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
@@ -1221,6 +1222,18 @@ class PrefillAdder:
 
         if self.rem_chunk_tokens is not None:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        # Cancelling mixed decode can recover physical capacity, but cannot
+        # raise the prefill-only cap. The input and chunk limits may differ.
+        self.mixed_input_credit = self.mixed_chunk_credit = num_mixed_decode_tokens
+        if prefill_token_budget is not None:
+            self.mixed_input_credit = min(
+                num_mixed_decode_tokens, prefill_token_budget - self.rem_input_tokens
+            )
+            if self.rem_chunk_tokens is not None:
+                self.mixed_chunk_credit = min(
+                    num_mixed_decode_tokens,
+                    prefill_token_budget - self.rem_chunk_tokens,
+                )
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -1507,14 +1520,16 @@ class PrefillAdder:
         """Reserve sibling work and any KV above the two-step decode budget."""
         if extra_kv_slots and extra_kv_slots >= self.fused_prefill_kv_budget:
             return False
-        delta = sibling_rows - self.num_mixed_decode_tokens
-        if delta > self.rem_input_tokens or (
-            self.rem_chunk_tokens is not None and delta > self.rem_chunk_tokens
+        input_delta = sibling_rows - self.mixed_input_credit
+        chunk_delta = sibling_rows - self.mixed_chunk_credit
+        if input_delta > self.rem_input_tokens or (
+            self.rem_chunk_tokens is not None and chunk_delta > self.rem_chunk_tokens
         ):
             return False
-        self.rem_input_tokens -= delta
+        self.rem_input_tokens -= input_delta
         if self.rem_chunk_tokens is not None:
-            self.rem_chunk_tokens -= delta
+            self.rem_chunk_tokens -= chunk_delta
+        self.mixed_input_credit = self.mixed_chunk_credit = 0
         self.num_mixed_decode_tokens = 0
         if extra_kv_slots:
             self.memory_budget.total_offset += extra_kv_slots

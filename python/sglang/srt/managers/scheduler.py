@@ -5302,10 +5302,10 @@ class Scheduler(
             page_size=self.page_size, align=self.truncation_align_size
         )
         if token_budget is not None:
-            # The budget counts prefill tokens; the adder takes the decode rows out.
-            token_budget += num_mixed_decode_tokens
-            chunked_prefill_size = min(chunked_prefill_size, token_budget)
-            max_prefill_tokens = min(max_prefill_tokens, token_budget)
+            # Only decode rows are exempt from the policy's prefill budget.
+            mixed_budget = token_budget + num_mixed_decode_tokens
+            chunked_prefill_size = min(chunked_prefill_size, mixed_budget)
+            max_prefill_tokens = min(max_prefill_tokens, mixed_budget)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5333,6 +5333,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            prefill_token_budget=token_budget,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
