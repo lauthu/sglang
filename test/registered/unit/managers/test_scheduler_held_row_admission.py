@@ -109,7 +109,8 @@ class TestHeldRowAdmission(CustomTestCase):
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        move([final_chunk], s.chunked_reqs)
+        if final_chunk is not None:
+            move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
         s.schedule_planner = Mock(
@@ -148,9 +149,10 @@ class TestHeldRowAdmission(CustomTestCase):
         s.truncation_align_size = None
         s.model_config = None
         s.spec_algorithm = None
-        # The final chunk and the running requests hold rows; one row is free.
+        # Moving the final chunk to the prefill batch does not free its row.
+        held_rows = len(running) + int(final_chunk is not None)
         s.req_to_token_pool = SimpleNamespace(
-            available_size=lambda: NUM_ROWS - len(running) - 1
+            available_size=lambda: NUM_ROWS - held_rows
         )
         s.beam_coordinator = SimpleNamespace(
             pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
@@ -212,6 +214,34 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertIs(s.chunked_req, parked)
         self.assertEqual(list(s.waiting_queue), [waiting])
+
+    def test_running_request_cap_counts_beam_groups(self):
+        # One group already occupies four rows and one request slot. Either
+        # the cap or the available rows can prevent the second admission.
+        for cap, free_rows, expected in ((None, 12, 2), (2, 12, 1), (None, 7, 1)):
+            with self.subTest(cap=cap, free_rows=free_rows):
+                running = _Req(holds_row=True, rid="running")
+                first = _Req(holds_row=False, rid="first")
+                second = _Req(holds_row=False, rid="second")
+                for req in (running, first, second):
+                    req.beam_group = SimpleNamespace(beam_width=4)
+                waiting = [first, second]
+                s = self._scheduler([running], None, waiting)
+                s.max_running_requests = 16
+                s.req_to_token_pool.available_size = Mock(return_value=free_rows)
+                batch = ScheduleBatch(reqs=[running])
+
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=16, max_running_requests_cap=cap
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                    self.assertRaises(_BatchBuilt),
+                ):
+                    s._get_new_batch_prefill_raw(None, batch)
+                self.assertEqual(list(s.prefill_launched_reqs), waiting[:expected])
+                self.assertEqual(list(s.waiting_queue), waiting[expected:])
 
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
         for first_embeds in (True, False):

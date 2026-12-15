@@ -119,3 +119,82 @@ For mixed prompt lengths, such as agentic RL rollouts, `uniboost` admits request
 - `--uniboost-gamma` (default `10.0`) sets the boost decay rate. Lower values behave more like shortest-job-first; higher values behave more like `fcfs`.
 - `--enable-uniboost-gamma-ada` tunes gamma online from the observed p95/p99 latency, so you do not have to pick it per workload.
 - With `--tp-size` or `--pp-size` above 1, a request's arrival is measured in prefill tokens processed before it was queued, not wall time, so every rank admits the same batch.
+
+## Tune fixed-width beam search for semantic IDs
+
+The final prefill produces the first token of a semantic ID (SID). A three-token
+SID takes two more decode steps. Try `--prefill-decode-interval 2` to let those
+steps run before the next prefill. This can make new arrivals wait longer,
+so compare it with `0` at the same arrival rate.
+
+### Size the request pool and decode graphs
+
+This example uses one NVIDIA GPU on Linux, FlashInfer MHA and a dedicated
+server for requests with `beam_width=256`. Set `MODEL_PATH` to a model directory
+with `"beam_trie_output_head": true` in `config.json` and a matching
+`trie_output_head.safetensors`. The trie must support 256 beams. For a model
+without a trie, set the graph capacity described below before launching.
+
+```bash
+SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1 \
+SGLANG_ENABLE_BEAM_DECODE_GRAPH=1 \
+SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH=256 \
+sglang serve --model-path "$MODEL_PATH" \
+  --tp-size 1 --page-size 1 --decode-attention-backend flashinfer \
+  --max-running-requests 4096 --max-running-requests-cap 8 \
+  --cuda-graph-bs-decode 256 512 768 1024 1280 1536 1792 2048 \
+  --prefill-decode-interval 2 --prefill-decode-interval-min-bs 0 \
+  --enable-metrics
+```
+
+For [`/generate`](/docs/basic_usage/native_api), set `beam_width=256`, `n=16`
+and `max_new_tokens=3` in `sampling_params`. One request returns 16 candidates
+in `meta_info.beam_results` and occupies 256 rows during decode.
+
+- **Admission.** `--max-running-requests` sizes the request pool at startup.
+  Use `--max-running-requests-cap 8` to limit this instance to eight running
+  requests while keeping the pool large enough for their beam rows.
+- **Graph sizes.** Fixed-width shared-context graphs need an exact match.
+  Five requests need a 1,280-row graph even if you captured 2,048 rows.
+  Multiply the width by each possible request count to build the list.
+  Look for `Beam decode graphs captured` at startup and check the changes in
+  `sglang:cuda_graph_passes_total` for modes `decode_cuda_graph` and
+  `decode_none` during replay.
+
+### Choose an interval with or without a trie
+
+The native trie head requires three codebooks and derives graph capacity from
+them. Only the three-token row below applies to this head.
+
+For full-vocabulary beam search, use a checkpoint without the trie head.
+The scheduler uses the same interval logic, but the generated sequences can
+fall outside your SID catalog. Before starting the server above, run
+`export SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY=6` to capture up to six
+output tokens per beam, including the first. Without this setting, fixed-width
+shared-context graphs are unavailable for this path. Steps beyond the capacity
+run eagerly. See [beam graph settings](/docs/references/environment_variables)
+for other kernels.
+
+| Output tokens (`max_new_tokens`) | Decode steps after prefill | Intervals to compare |
+| ---: | ---: | --- |
+| 3 | 2 | 0, 2 |
+| 4 | 3 | 0, 2, 3 |
+| 5 | 4 | 0, 2, 3, 4 |
+| 6 | 5 | 0, 2, 3, 4, 5 |
+
+These counts assume the request reaches its length limit. For a fixed-length
+benchmark without a trie, use `ignore_eos=true` and leave enough context space.
+Matching the interval to the decode count is a starting point. One interval
+applies to the whole server after each prefill, even for mixed output lengths.
+On this single GPU, deferral ends early if nothing is decoding or the running
+request count drops below `--prefill-decode-interval-min-bs`. A 256-beam
+group counts as one request.
+
+Replay the same prompts and arrival times. Vary the interval first, then compare
+with and without the admission cap while keeping the pool and graph sizes fixed.
+For mixed prompt lengths, also try `--prefill-max-requests 1` and check queueing
+time and P99 for both short and long prompts. For online serving, count requests
+per second completed within your latency target. For offline retrieval, compare
+completed requests per second across client concurrency levels. Batch composition
+can affect close scores, so compare ranked IDs and scores against repeated runs
+of the same configuration before adopting a change.

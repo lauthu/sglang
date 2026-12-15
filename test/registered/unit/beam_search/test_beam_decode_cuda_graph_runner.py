@@ -15,9 +15,16 @@
 
 import itertools
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import torch
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
 
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
@@ -30,8 +37,7 @@ from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.srt.environ import envs
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -147,6 +153,26 @@ class TestBeamGraphInputs(CustomTestCase):
 
 
 class TestFixedWidthSharedContextInput(CustomTestCase):
+    def test_non_trie_capacity_includes_the_prefill_token(self):
+        runner = SimpleNamespace(
+            device="cpu",
+            lora_manager=None,
+            model_config=Mock(
+                hf_config=SimpleNamespace(), is_draft_model=False, context_len=16
+            ),
+        )
+        with (
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(2),
+            envs.SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY.override(6),
+        ):
+            inputs = FixedWidthSharedContextInput.create(runner, max_rows=4)
+
+        # The deeper group determines whether the whole batch can replay.
+        for steps in (3, 4, 5, 6):
+            with self.subTest(steps=steps):
+                metadata = _metadata(prompt_lens=[1, 1], decode_lens=[1, steps])
+                self.assertEqual(inputs.can_replay(metadata, graph_size=4), steps <= 5)
+
     def test_a_smaller_graph_captures_on_its_own_values(self):
         """A smaller graph reads the shared buffers at other offsets; what a larger
         graph's batch left there must not be captured."""
