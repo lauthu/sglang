@@ -16,7 +16,7 @@
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import patch
 
 import msgspec
 import torch
@@ -26,6 +26,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.beam_search import beam_decode_cuda_graph_runner
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
     FixedWidthGraphConfig,
@@ -37,6 +38,7 @@ from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
 )
+from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
 from sglang.srt.environ import envs
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -153,25 +155,40 @@ class TestBeamGraphInputs(CustomTestCase):
 
 
 class TestFixedWidthSharedContextInput(CustomTestCase):
-    def test_non_trie_capacity_includes_the_prefill_token(self):
+    def test_capacity_includes_the_prefill_token(self):
         runner = SimpleNamespace(
             device="cpu",
             lora_manager=None,
-            model_config=Mock(
-                hf_config=SimpleNamespace(), is_draft_model=False, context_len=16
-            ),
+            model_config=SimpleNamespace(context_len=16),
         )
-        with (
-            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(2),
-            envs.SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY.override(6),
+        trie = TrieOutputHeadConfig(
+            tensor_path="", token_start=0, codebook_size=4, num_codebooks=3
+        )
+        # A bundled trie fixes the output length even if the server specifies six.
+        for head, capacity, last_step in (
+            (None, 6, 5),
+            (trie, 6, 2),
+            (None, None, None),
         ):
-            inputs = FixedWidthSharedContextInput.create(runner, max_rows=4)
+            with (
+                self.subTest(trie=head is not None, capacity=capacity),
+                patch.object(
+                    beam_decode_cuda_graph_runner,
+                    "get_beam_trie_config",
+                    return_value=head,
+                ),
+                envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(2),
+                envs.SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY.override(capacity),
+            ):
+                inputs = FixedWidthSharedContextInput.create(runner, max_rows=4)
+                if last_step is None:
+                    self.assertIsNone(inputs)
+                    continue
 
-        # The deeper group determines whether the whole batch can replay.
-        for steps in (3, 4, 5, 6):
-            with self.subTest(steps=steps):
-                metadata = _metadata(prompt_lens=[1, 1], decode_lens=[1, steps])
-                self.assertEqual(inputs.can_replay(metadata, graph_size=4), steps <= 5)
+                # One group at the limit determines whether both can replay.
+                for step, fits in ((last_step, True), (last_step + 1, False)):
+                    metadata = _metadata(prompt_lens=[1, 1], decode_lens=[1, step])
+                    self.assertEqual(inputs.can_replay(metadata, graph_size=4), fits)
 
     def test_a_smaller_graph_captures_on_its_own_values(self):
         """A smaller graph reads the shared buffers at other offsets; what a larger

@@ -6,11 +6,15 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.beam_search.beam_group import BeamGroup
+from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
@@ -216,19 +220,39 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertEqual(list(s.waiting_queue), [waiting])
 
     def test_running_request_cap_counts_beam_groups(self):
-        # One group already occupies four rows and one request slot. Either
-        # the cap or the available rows can prevent the second admission.
-        for cap, free_rows, expected in ((None, 12, 2), (2, 12, 1), (None, 7, 1)):
-            with self.subTest(cap=cap, free_rows=free_rows):
+        # One running group holds four rows. The first new leader reserves
+        # three member rows before the next candidate is considered.
+        for cap, free_rows, second_width, expected in (
+            (None, 12, 4, 2),
+            (2, 12, 4, 1),  # One running slot left.
+            (None, 7, 4, 1),  # Too few rows for two four-beam requests.
+            (None, 5, 2, 1),  # The reserved members leave only one free row.
+        ):
+            with self.subTest(cap=cap, free_rows=free_rows, second_width=second_width):
                 running = _Req(holds_row=True, rid="running")
-                first = _Req(holds_row=False, rid="first")
-                second = _Req(holds_row=False, rid="second")
-                for req in (running, first, second):
-                    req.beam_group = SimpleNamespace(beam_width=4)
-                waiting = [first, second]
+                waiting = [
+                    _Req(holds_row=False, rid=rid) for rid in ("first", "second")
+                ]
+                for req, width in zip([running, *waiting], (4, 4, second_width)):
+                    req.beam_group = BeamGroup(beam_width=width, max_new_tokens=3)
+                    req.finished = lambda: False
+                running.beam_group.member_rows = torch.tensor([1, 2, 3])
                 s = self._scheduler([running], None, waiting)
                 s.max_running_requests = 16
                 s.req_to_token_pool.available_size = Mock(return_value=free_rows)
+                s.beam_coordinator = BeamCoordinator(
+                    model_config=Mock(
+                        hf_config=SimpleNamespace(), is_draft_model=False
+                    ),
+                    spec_algorithm=None,
+                    dllm_enabled=False,
+                    max_req_len=16,
+                    req_to_token_pool=s.req_to_token_pool,
+                    token_to_kv_pool_allocator=None,
+                    tree_cache=None,
+                    future_map=None,
+                    _num_live_groups=3,
+                )
                 batch = ScheduleBatch(reqs=[running])
 
                 with (

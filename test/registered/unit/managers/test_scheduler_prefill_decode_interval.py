@@ -98,6 +98,8 @@ class TestBeamPrefillDecodeInterval(CustomTestCase):
         # A short interval lets new requests in while the group is decoding.
         # A long one must not leave the GPU idle after the last launch.
         for tokens, interval, min_bs, deferred in (
+            (3, 0, 0, 0),
+            (3, 2, 0, 2),
             (6, 3, 0, 3),
             (5, 4, 0, 4),
             (4, 5, 0, 3),
