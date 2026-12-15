@@ -204,8 +204,11 @@ For mixed output lengths, replay the mix through one server.
 1. **Sweep the interval first.** Replay identical prompts and arrival times.
    If a longer interval raises queue P99 with little end-to-end improvement,
    keep the shorter interval. For six output tokens, compare 3, 4 and 5.
-2. **Check admission separately.** Compare with and without the cap at the
-   same pool and graph sizes. If long prompts delay short ones, also try
+2. **Check admission separately.** Keep the pool and graph sizes fixed when
+   comparing runs with and without the cap. Recheck graph coverage after
+   removing the cap. With the sizes above, nine groups need 2,304 rows and
+   fall back to eager decode. Compare `decode_none` deltas, queue time and
+   end-to-end P99. If long prompts delay short ones, try
    `--prefill-max-requests 1` and measure each prompt length separately.
 3. **Measure the serving goal.** For online traffic, measure latency from
    scheduled arrival through the full response and count requests per second

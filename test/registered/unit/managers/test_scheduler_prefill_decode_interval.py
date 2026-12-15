@@ -109,6 +109,7 @@ class TestBeamPrefillDecodeInterval(CustomTestCase):
             with self.subTest(tokens=tokens, interval=interval, min_bs=min_bs):
                 scheduler = _make_scheduler(interval=interval, min_bs=min_bs)
                 group = BeamGroup(beam_width=4, max_new_tokens=tokens)
+                group.member_rows = torch.arange(1, group.beam_width)
                 leader = SimpleNamespace(beam_group=group, finished=lambda: False)
                 batch = ScheduleBatch(reqs=[leader], forward_mode=ForwardMode.DECODE)
                 _arm(scheduler)
