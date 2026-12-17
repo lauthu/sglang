@@ -739,18 +739,32 @@ def _compile_trie_bookends(
 
 
 class TrieWorkspacePool:
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, *, static_descriptors: bool = False):
+        self._static_descriptors = static_descriptors
+        self._descriptors = None
         self.device = device
         self.radix = RadixWorkspaceState(device)
         self.dummy_u8 = torch.zeros((1, 1), dtype=torch.uint8, device=device)
         self.dummy_i32_2d = torch.zeros((1, 1), dtype=torch.int32, device=device)
         self.dummy_i64_2d = torch.zeros((1, 1), dtype=torch.int64, device=device)
 
-    def upload_desc(
-        self, desc_rows: list[list[int]], total_flat_tiles: int
-    ) -> torch.Tensor:
-        self.radix.ensure(len(desc_rows), total_flat_tiles)
-        return upload_desc_async(desc_rows, self.device)
+    def upload_descriptors(
+        self, rows: list[list[int]], radix_rows: list[list[int]], total_flat_tiles: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # A single-group graph uses fixed row offsets. Upload them once during
+        # warmup so replay never reads transient pinned host memory.
+        if self._descriptors is not None:
+            assert (rows, radix_rows) == self._descriptor_rows
+            return self._descriptors
+        self.radix.ensure(len(rows), total_flat_tiles)
+        descriptors = (
+            upload_desc_async(rows, self.device),
+            self.radix.upload_radix_desc(radix_rows),
+        )
+        if self._static_descriptors:
+            self._descriptor_rows = (rows, radix_rows)
+            self._descriptors = descriptors
+        return descriptors
 
 
 _POOLS: dict[tuple[int, int], TrieWorkspacePool] = {}
@@ -864,6 +878,9 @@ def _build_trie_plan(
         ]
         for g in range(num_groups)
     ]
+    desc, rdesc = pool.upload_descriptors(
+        desc_rows, radix_desc_rows, total_fmax if use_tile_max else 1
+    )
     return _TriePlan(
         num_groups=num_groups,
         is_sparse=is_sparse,
@@ -879,8 +896,8 @@ def _build_trie_plan(
         total_fmax=total_fmax,
         offsets=offsets,
         row_offsets=row_offsets,
-        desc=pool.upload_desc(desc_rows, total_fmax if use_tile_max else 1),
-        rdesc=pool.radix.upload_radix_desc(radix_desc_rows),
+        desc=desc,
+        rdesc=rdesc,
         masks_u8=masks_u8,
         csr_keys=csr_keys,
         csr_offsets=csr_offsets,

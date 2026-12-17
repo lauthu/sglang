@@ -32,6 +32,7 @@ from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.sampling.mega_beam_select import TrieWorkspacePool
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
@@ -267,6 +268,7 @@ class MegaBeamSelector:
         tail_starts: Optional[Sequence[int]] = None,
         req_to_token: Optional[torch.Tensor] = None,
         all_rows: Optional[torch.Tensor] = None,
+        workspace: Optional[TrieWorkspacePool] = None,
     ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
         from sglang.kernels.ops.sampling.mega_beam_select import (
             cutedsl_select_trie_beams,
@@ -307,6 +309,7 @@ class MegaBeamSelector:
             kv_rows=all_rows if remaps else None,
             kv_starts=[g.prompt_len for g in groups] if remaps else None,
             kv_len=step.kv_len,
+            workspace=workspace,
         )
 
         results = []

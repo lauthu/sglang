@@ -499,15 +499,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 or group.state != BeamGroupState.DECODING
             ):
                 continue
-            pieces = [
-                capture.leader_logits[gi : gi + 1],
-                capture.tail_logits[entry.start : entry.end],
-            ]
-            normalizers = self._capture_normalizers(
-                capture,
-                leader_slice=slice(gi, gi + 1),
-                tail_slice=slice(entry.start, entry.end),
-            )
+            pieces, normalizers = self._decode_group_inputs(capture, gi, entry)
             selected = None
             if self._trie_selection_graph_cache is not None:
                 selected = self._trie_selection_graph_cache.select(
@@ -522,6 +514,18 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
             next_tokens, parent_idx = selected
             self._apply_survivors(group, next_tokens, parent_idx, batch.forward_iter)
+
+    def _decode_group_inputs(self, capture, gi, entry):
+        pieces = [
+            capture.leader_logits[gi : gi + 1],
+            capture.tail_logits[entry.start : entry.end],
+        ]
+        normalizers = self._capture_normalizers(
+            capture,
+            leader_slice=slice(gi, gi + 1),
+            tail_slice=slice(entry.start, entry.end),
+        )
+        return pieces, normalizers
 
     def _mega_select_prefill(
         self, group: BeamGroup, pos: int, capture, tick: int
@@ -563,6 +567,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 return set()
         elif not selector.can_select_logits(capture.leader_logits):
             return set()
+        graph_cache = self._trie_selection_graph_cache
+        selected = set()
         entries_by_step = {}
         for gi, entry in enumerate(tail.entries):
             group = entry.group
@@ -572,6 +578,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 or not selector.can_select(group)
             ):
                 continue
+            # Independent trie graphs own the selection only. Keep ineligible
+            # groups in the batched eager path with fused KV remapping.
+            if graph_cache is not None:
+                pieces, normalizers = self._decode_group_inputs(capture, gi, entry)
+                replay = graph_cache.select(
+                    self, group, pieces, normalizers, tick, selector=selector
+                )
+                if replay is not None:
+                    self._apply_survivors(group, *replay, tick)
+                    selected.add(gi)
+                    continue
             entries_by_step.setdefault(selector.next_step(group), []).append(gi)
         leader_logits, leader_norm = capture.leader_logits, capture.leader_normalizer
         tail_logits, tail_norm = capture.tail_logits, capture.tail_normalizer
@@ -615,7 +632,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                         )
                     group.leader.output_ids.append(0)
             self._stash_next_tokens(all_rows, next_tokens)
-        return {gi for entry_ids in entries_by_step.values() for gi in entry_ids}
+            selected.update(entry_ids)
+        return selected
 
     @staticmethod
     def _advance_mega(group: BeamGroup, result: MegaGroupResult, tick: int) -> None:
