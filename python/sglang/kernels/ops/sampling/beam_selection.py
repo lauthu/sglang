@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["width"])
 def _snapshot_selection_kernel(
     tokens,
     parents,
@@ -27,7 +27,7 @@ def _snapshot_selection_kernel(
     owned_ids,
     owned_scores,
     owned_prefix,
-    width: tl.constexpr,
+    width,
     prefix_width: tl.constexpr,
     block: tl.constexpr,
 ):
@@ -42,6 +42,7 @@ def _snapshot_selection_kernel(
 
 
 def snapshot_selection(tokens, parents, scores, prefix=None):
+    # Total packed width changes with the number of active groups.
     width = tokens.numel()
     ids = torch.empty((2, width), dtype=tokens.dtype, device=tokens.device)
     owned_scores = torch.empty_like(scores)

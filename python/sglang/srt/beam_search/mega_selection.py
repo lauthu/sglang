@@ -32,7 +32,10 @@ from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
-    from sglang.kernels.ops.sampling.mega_beam_select import TrieWorkspacePool
+    from sglang.kernels.ops.sampling.mega_beam_select import (
+        CuteTrieSelection,
+        TrieWorkspacePool,
+    )
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
@@ -268,12 +271,7 @@ class MegaBeamSelector:
         tail_starts: Optional[Sequence[int]] = None,
         req_to_token: Optional[torch.Tensor] = None,
         all_rows: Optional[torch.Tensor] = None,
-        workspace: Optional[TrieWorkspacePool] = None,
     ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
-        from sglang.kernels.ops.sampling.mega_beam_select import (
-            cutedsl_select_trie_beams,
-        )
-
         assert leader_normalizer is not None
         if len(groups) == 1:
             (group,) = groups
@@ -283,20 +281,60 @@ class MegaBeamSelector:
             cum_logprobs = torch.cat([g.frontier_cum_logprobs for g in groups])
             prefix_codes = torch.cat([g.trie_prefix_codes for g in groups])
 
-        config = self._trie.config
-        remaps = step.kv_len > 0
-        dense_mask = self._child_masks[step.depth]
-        sparse_csr = (
-            self._sparse_level2 if dense_mask is None and step.depth == 2 else None
-        )
-        selected = cutedsl_select_trie_beams(
+        selected = self.select_flat(
+            step,
+            beam_widths=[g.beam_width for g in groups],
+            cum_logprobs=cum_logprobs,
+            prefix_codes=prefix_codes,
             leader_logits=leader_logits,
             leader_normalizer=leader_normalizer,
             leader_rows=leader_rows,
             tail_logits=tail_logits,
             tail_normalizer=tail_normalizer,
             tail_starts=tail_starts,
-            beam_widths=[g.beam_width for g in groups],
+            req_to_token=req_to_token,
+            all_rows=all_rows,
+            kv_starts=[g.prompt_len for g in groups] if step.kv_len > 0 else None,
+        )
+        return self.group_results(step, groups, selected)
+
+    def select_flat(
+        self,
+        step: MegaSelectStep,
+        *,
+        beam_widths: Sequence[int],
+        cum_logprobs: torch.Tensor,
+        prefix_codes: Optional[torch.Tensor],
+        leader_logits: torch.Tensor,
+        leader_normalizer: torch.Tensor,
+        leader_rows: Sequence[int],
+        tail_logits: Optional[torch.Tensor],
+        tail_normalizer: Optional[torch.Tensor],
+        tail_starts: Optional[Sequence[int]],
+        req_to_token: Optional[torch.Tensor],
+        all_rows: Optional[torch.Tensor],
+        kv_starts: Optional[Sequence[int]],
+        workspace: Optional[TrieWorkspacePool] = None,
+    ) -> CuteTrieSelection:
+        """Run the same batched kernel on eager or graph-owned input buffers."""
+        from sglang.kernels.ops.sampling.mega_beam_select import (
+            cutedsl_select_trie_beams,
+        )
+
+        config = self._trie.config
+        remaps = step.kv_len > 0
+        dense_mask = self._child_masks[step.depth]
+        sparse_csr = (
+            self._sparse_level2 if dense_mask is None and step.depth == 2 else None
+        )
+        return cutedsl_select_trie_beams(
+            leader_logits=leader_logits,
+            leader_normalizer=leader_normalizer,
+            leader_rows=leader_rows,
+            tail_logits=tail_logits,
+            tail_normalizer=tail_normalizer,
+            tail_starts=tail_starts,
+            beam_widths=beam_widths,
             cum_logprobs=cum_logprobs,
             prefix_codes=prefix_codes,
             depth=step.depth,
@@ -307,11 +345,17 @@ class MegaBeamSelector:
             sparse_csr=sparse_csr,
             req_to_token=req_to_token if remaps else None,
             kv_rows=all_rows if remaps else None,
-            kv_starts=[g.prompt_len for g in groups] if remaps else None,
+            kv_starts=kv_starts,
             kv_len=step.kv_len,
             workspace=workspace,
         )
 
+    def group_results(
+        self,
+        step: MegaSelectStep,
+        groups: Sequence[BeamGroup],
+        selected: CuteTrieSelection,
+    ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
         results = []
         for i, group in enumerate(groups):
             beams = slice(selected.offsets[i], selected.offsets[i + 1])

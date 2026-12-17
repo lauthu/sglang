@@ -568,6 +568,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         elif not selector.can_select_logits(capture.leader_logits):
             return set()
         graph_cache = self._trie_selection_graph_cache
+        if graph_cache is not None:
+            codebook = (self.trie_constraint.config.codebook_size,)
+            if not (
+                capture.leader_logits.shape[1:] == codebook
+                and capture.tail_logits.shape[1:] == codebook
+            ):
+                graph_cache = None
         selected = set()
         entries_by_step = {}
         for gi, entry in enumerate(tail.entries):
@@ -578,18 +585,16 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 or not selector.can_select(group)
             ):
                 continue
-            # Independent trie graphs own the selection only. Keep ineligible
-            # groups in the batched eager path with fused KV remapping.
-            if graph_cache is not None:
-                pieces, normalizers = self._decode_group_inputs(capture, gi, entry)
-                replay = graph_cache.select(
-                    self, group, pieces, normalizers, tick, selector=selector
-                )
-                if replay is not None:
-                    self._apply_survivors(group, *replay, tick)
-                    selected.add(gi)
-                    continue
-            entries_by_step.setdefault(selector.next_step(group), []).append(gi)
+            step = selector.next_step(group)
+            use_graph = (
+                graph_cache is not None
+                and selector.is_trie
+                and group.device_history
+                and not group.stop_token_ids.numel()
+                and step.depth > 0
+                and entry.end - entry.start == group.beam_width - 1
+            )
+            entries_by_step.setdefault((step, use_graph), []).append(gi)
         leader_logits, leader_norm = capture.leader_logits, capture.leader_normalizer
         tail_logits, tail_norm = capture.tail_logits, capture.tail_normalizer
         if not selector.is_trie and len(entries_by_step) > 1:
@@ -604,25 +609,39 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     leader_logits, leader_norm, tail_logits, tail_norm
                 )
             )
-        for step, entry_ids in entries_by_step.items():
+        for (step, use_graph), entry_ids in entries_by_step.items():
             groups = [tail.entries[gi].group for gi in entry_ids]
             all_rows = (
                 groups[0].all_rows
                 if len(groups) == 1
                 else torch.cat([group.all_rows for group in groups])
             )
-            results, next_tokens = selector.select(
-                step,
-                groups,
-                leader_logits=leader_logits,
-                leader_normalizer=leader_norm,
-                leader_rows=entry_ids,
-                tail_logits=tail_logits,
-                tail_normalizer=tail_norm,
-                tail_starts=[tail.entries[gi].start for gi in entry_ids],
-                req_to_token=self.req_to_token_pool.req_to_token,
-                all_rows=all_rows,
-            )
+            req_to_token = self.req_to_token_pool.req_to_token
+            tail_starts = [tail.entries[gi].start for gi in entry_ids]
+            if use_graph:
+                results, next_tokens = graph_cache.select_batched(
+                    selector,
+                    step,
+                    groups,
+                    capture,
+                    entry_ids,
+                    tail_starts,
+                    req_to_token,
+                    all_rows,
+                )
+            else:
+                results, next_tokens = selector.select(
+                    step,
+                    groups,
+                    leader_logits=leader_logits,
+                    leader_normalizer=leader_norm,
+                    leader_rows=entry_ids,
+                    tail_logits=tail_logits,
+                    tail_normalizer=tail_norm,
+                    tail_starts=tail_starts,
+                    req_to_token=req_to_token,
+                    all_rows=all_rows,
+                )
             for group, result in zip(groups, results):
                 self._advance_mega(group, result, tick)
                 if not step.final:

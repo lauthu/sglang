@@ -23,6 +23,7 @@ import torch
 from sglang.srt.beam_search.batch_tail import BeamTail, BeamTailEntry
 from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.beam_search.fork import remap_kv_mapping
 from sglang.srt.beam_search.forward_inputs import asks_logits_in_lm_head_dtype
 from sglang.srt.beam_search.joint_select import FinalSelect
 from sglang.srt.beam_search.logits_capture import (
@@ -342,67 +343,87 @@ class TestMegaSelection(CustomTestCase):
             )
 
     def test_trie_graph_replay_preserves_pending_state_per_group(self):
-        # The first and third requests reuse the same graph before either
-        # commits. The fourth has a non-SID stop token and must stay eager.
+        # Move the eager-only group from last to first on replay. The captured
+        # widths stay (8, 16, 8), but leader and tail offsets, KV rows, prompt
+        # lengths, prefix codes and logits all change before any group commits.
         widths = (8, 16, 8, 12)
         n = len(widths)
         trie = _make_trie(sparse_level2=True)
-        gen = torch.Generator(device="cuda").manual_seed(42)
-        prefill = SimpleNamespace(
-            beam=BeamLogitsCapture(
-                leader_logits=torch.randn((n, VOCAB), generator=gen, device="cuda")
-            )
-        )
-        decode = []
-        for depth in (1, 2):
+
+        def decode_capture(gen, depth):
             full = torch.randn((sum(widths), VOCAB), generator=gen, device="cuda")
             start = trie.config.token_start_for_depth(depth)
             logits = full[:, start : start + CODEBOOK].contiguous()
             maxima = full.amax(dim=1)
             norm = torch.stack((maxima, full.logsumexp(dim=1) - maxima), dim=1)
-            decode.append(
-                BeamLogitsCapture(
-                    leader_logits=logits[:n],
-                    tail_logits=logits[n:],
-                    leader_normalizer=norm[:n],
-                    tail_normalizer=norm[n:],
-                )
+            return BeamLogitsCapture(
+                leader_logits=logits[:n],
+                tail_logits=logits[n:],
+                leader_normalizer=norm[:n],
+                tail_normalizer=norm[n:],
             )
 
         def run(mega, cache):
-            coord, reqs = _setup(trie, widths, mega_enabled=mega)
+            gen = torch.Generator(device="cuda").manual_seed(42)
+            coord, reqs = _setup(trie, widths * 2, mega_enabled=mega)
             coord._trie_selection_graph_cache = cache
-            reqs[-1].beam_group.stop_token_ids = torch.tensor([0], device="cuda")
-            entries, offset = [], 0
-            for i, req in enumerate(reqs):
-                coord.select_leader_prefill(req, i, prefill)
-                end = offset + widths[i] - 1
-                entries.append(BeamTailEntry(req.beam_group, i, offset, end))
-                offset = end
-            for tick, capture in enumerate(decode, 1):
-                for req in reqs:
-                    req.kv.kv_committed_len = PROMPT_LEN + tick
-                batch = SimpleNamespace(
-                    beam_tail=BeamTail(n, entries), forward_iter=tick
-                )
-                coord.select_and_relay_decode(batch, SimpleNamespace(beam=capture))
+            for base, active in ((0, reqs[:n]), (3, reqs[n:][::-1])):
+                pre = torch.randn((n, VOCAB), generator=gen, device="cuda")
+                prefill = SimpleNamespace(beam=BeamLogitsCapture(leader_logits=pre))
+                entries, offset = [], 0
+                for i, req in enumerate(active):
+                    group = req.beam_group
+                    if group.beam_width == 12:
+                        group.stop_token_ids = torch.tensor([0], device="cuda")
+                    group.prompt_len = PROMPT_LEN + i
+                    req.kv.kv_committed_len = req.kv.kv_allocated_len = group.prompt_len
+                    coord.select_leader_prefill(req, i, prefill, tick=base)
+                    end = offset + group.beam_width - 1
+                    entries.append(BeamTailEntry(group, i, offset, end))
+                    offset = end
+                for depth in (1, 2):
+                    for req in active:
+                        req.kv.kv_committed_len = req.beam_group.prompt_len + depth
+                    batch = SimpleNamespace(
+                        beam_tail=BeamTail(n, entries), forward_iter=base + depth
+                    )
+                    output = SimpleNamespace(beam=decode_capture(gen, depth))
+                    coord.select_and_relay_decode(batch, output)
 
             states = []
             for req in reqs:
                 group = req.beam_group
+                self.assertEqual(len(group.pending_orphans), 1)
+                self.assertIsInstance(group.last_staged_selection(), FinalSelect)
                 steps = [
                     (tick, msgspec.structs.asdict(sel))
                     for tick, sel in group._pending_steps
                 ]
-                states.append((steps, group.trie_prefix_codes, group.pending_orphans))
+                states.append(
+                    (
+                        steps,
+                        group.trie_prefix_codes,
+                        group.pending_orphans,
+                        req.output_ids,
+                    )
+                )
             return states, coord.req_to_token_pool.req_to_token, coord.future_map.tokens
 
         for mega in (False, True):
             with self.subTest(mega=mega):
                 cache = TrieSelectionGraphCache()
                 eager = run(mega, None)
-                actual = run(mega, cache)
-                self.assertEqual((cache.captures, cache.replays), (4, 6))
+                with patch(
+                    "sglang.srt.beam_search.coordinator.remap_kv_mapping",
+                    wraps=remap_kv_mapping,
+                ) as remap:
+                    actual = run(mega, cache)
+                # Both the batched Mega graph and its eager fallback fuse D1 KV.
+                self.assertEqual(remap.call_count, 0 if mega else 2 * n)
+                # Mega replays once per step and batch. The baseline still
+                # replays once per eligible group and captures per width.
+                expected = (2, 4) if mega else (4, 12)
+                self.assertEqual((cache.captures, cache.replays), expected)
                 self.assertEqual({g.is_mega for g in cache.graphs.values()}, {mega})
                 torch.testing.assert_close(actual, eager, atol=0, rtol=0)
 

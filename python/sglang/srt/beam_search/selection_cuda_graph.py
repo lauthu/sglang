@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from itertools import accumulate
 from typing import TYPE_CHECKING, Sequence
 
+import msgspec
 import torch
 
 from sglang.srt.beam_search.beam_group import BeamGroup
@@ -25,19 +27,35 @@ from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
-    from sglang.srt.beam_search.mega_selection import MegaBeamSelector
+    from sglang.srt.beam_search.mega_selection import MegaBeamSelector, MegaSelectStep
+
+
+def _capture(execute, *, warmup=None):
+    warmup = warmup or execute
+    caller = torch.cuda.current_stream()
+    side = torch.cuda.Stream()
+    side.wait_stream(caller)
+    with torch.cuda.stream(side):
+        warmup()
+        warmup()
+    caller.wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        execute()
+    caller.wait_stream(side)
+    return graph
 
 
 class _CapturedSelection:
+    is_mega = False
+
     def __init__(
         self,
         coordinator: BeamCoordinator,
         group: BeamGroup,
         pieces: Sequence[torch.Tensor],
         normalizers: Sequence[torch.Tensor],
-        selector: MegaBeamSelector | None,
     ):
-        self.is_mega = selector is not None
         self.final = group.next_step_is_final()
         depth = group.num_generated
         self.pieces = [part.clone() for part in pieces]
@@ -51,37 +69,10 @@ class _CapturedSelection:
             device_history=True,
         )
 
-        if selector is not None:
-            from sglang.kernels.ops.sampling.mega_beam_select import TrieWorkspacePool
-            from sglang.srt.beam_search.mega_selection import MegaSelectStep
-
-            # Keep the radix buffers private and alive across replays. Eager
-            # pools can grow, replacing pointers recorded by another graph.
-            self.workspace = TrieWorkspacePool(
-                pieces[0].device, static_descriptors=True
-            )
-            # Remap request-specific KV once, outside capture, in _apply_survivors.
-            step = MegaSelectStep(depth, self.final, kv_len=0)
-
         def execute():
             scratch.num_generated = depth
             scratch.frontier_cum_logprobs = self.cumulative
             scratch.trie_prefix_codes = self.prefix
-            if selector is not None:
-                (result,), _ = selector.select(
-                    step,
-                    [scratch],
-                    leader_logits=self.pieces[0],
-                    leader_normalizer=self.normalizers[0],
-                    leader_rows=[0],
-                    tail_logits=self.pieces[1],
-                    tail_normalizer=self.normalizers[1],
-                    tail_starts=[0],
-                    workspace=self.workspace,
-                )
-                self.selection = result.selection
-                self.next_prefix = result.prefix_codes
-                return
             scratch.clear_staged()
             values, tokens = coordinator.group_topk_logprobs(
                 scratch, self.pieces, self.normalizers
@@ -90,21 +81,7 @@ class _CapturedSelection:
             self.selection = scratch.last_staged_selection()
             self.next_prefix = scratch.trie_prefix_codes
 
-        # Allocate persistent descriptors on the stream that replays them.
-        # That stream also orders their eventual reuse after LRU eviction.
-        if selector is not None:
-            execute()
-        caller = torch.cuda.current_stream()
-        side = torch.cuda.Stream()
-        side.wait_stream(caller)
-        with torch.cuda.stream(side):
-            execute()
-            execute()
-        caller.wait_stream(side)
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph, stream=side):
-            execute()
-        caller.wait_stream(side)
+        self.graph = _capture(execute)
 
     def replay(self, group, pieces, normalizers, tick):
         from sglang.kernels.ops.sampling.beam_selection import snapshot_selection
@@ -148,7 +125,126 @@ class _CapturedSelection:
         return ids[0], ids[1]
 
 
-# Distinct (depth, width, stream, layout) keys a server touches stay well below this.
+def _pack(target, parts):
+    if len(parts) == 1:
+        target.copy_(parts[0])
+    else:
+        torch.cat(parts, out=target)
+
+
+class _CapturedMegaSelection:
+    """One packed decode bucket. Only the pool table and trie persist across requests."""
+
+    is_mega = True
+
+    def __init__(
+        self,
+        selector: MegaBeamSelector,
+        step: MegaSelectStep,
+        widths,
+        capture,
+        req_to_token,
+    ):
+        from sglang.kernels.ops.sampling.mega_beam_select import TrieWorkspacePool
+
+        device = capture.leader_logits.device
+        count, total = len(widths), sum(widths)
+        self.leader_rows = list(range(count))
+        self.tail_starts = list(accumulate((w - 1 for w in widths), initial=0))[:-1]
+        self.leaders = capture.leader_logits.new_zeros(
+            (count, capture.leader_logits.size(1))
+        )
+        self.tails = self.leaders.new_zeros((total - count, self.leaders.size(1)))
+        self.leader_norm = capture.leader_normalizer.new_zeros(
+            (count, capture.leader_normalizer.size(1))
+        )
+        self.tail_norm = self.leader_norm.new_zeros(
+            (total - count, self.leader_norm.size(1))
+        )
+        self.prefix = torch.zeros((total, step.depth), device=device, dtype=torch.int64)
+        self.cumulative = torch.zeros(total, device=device, dtype=torch.float32)
+        self.workspace = TrieWorkspacePool(device, static_descriptors=True)
+        # Never warm up on live rows. A parent permutation applied twice would
+        # silently destroy the original KV mapping before its first replay.
+        self.req_to_token = req_to_token
+        self.kv_rows = scratch = None
+        if step.kv_len > 0:
+            self.kv_rows = torch.arange(total, device=device, dtype=torch.int64)
+            scratch = req_to_token.new_zeros((total, step.kv_len))
+
+        def execute(table):
+            self.output = selector.select_flat(
+                step,
+                beam_widths=widths,
+                cum_logprobs=self.cumulative,
+                prefix_codes=self.prefix,
+                leader_logits=self.leaders,
+                leader_normalizer=self.leader_norm,
+                leader_rows=self.leader_rows,
+                tail_logits=self.tails,
+                tail_normalizer=self.tail_norm,
+                tail_starts=self.tail_starts,
+                req_to_token=table,
+                all_rows=self.kv_rows,
+                kv_starts=None,
+                workspace=self.workspace,
+            )
+
+        # Allocate persistent descriptors on the replay stream. Capture records
+        # the actual pool pointer but does not run the remap until replay.
+        execute(scratch)
+        self.graph = _capture(
+            lambda: execute(self.req_to_token), warmup=lambda: execute(scratch)
+        )
+
+    def replay(self, groups, capture, leader_rows, tail_starts, all_rows):
+        from sglang.kernels.ops.sampling.beam_selection import snapshot_selection
+
+        # Mixed steps and eager-only groups can leave gaps in the model output.
+        # Pack those slices so the graph does not depend on scheduler positions.
+        if (
+            leader_rows == self.leader_rows
+            and tail_starts == self.tail_starts
+            and self.leaders.shape == capture.leader_logits.shape
+            and self.tails.shape == capture.tail_logits.shape
+        ):
+            self.leaders.copy_(capture.leader_logits)
+            self.tails.copy_(capture.tail_logits)
+            self.leader_norm.copy_(capture.leader_normalizer)
+            self.tail_norm.copy_(capture.tail_normalizer)
+        else:
+            leaders = [slice(i, i + 1) for i in leader_rows]
+            tails = [
+                slice(i, i + g.beam_width - 1) for i, g in zip(tail_starts, groups)
+            ]
+            _pack(self.leaders, [capture.leader_logits[s] for s in leaders])
+            _pack(self.tails, [capture.tail_logits[s] for s in tails])
+            _pack(self.leader_norm, [capture.leader_normalizer[s] for s in leaders])
+            _pack(self.tail_norm, [capture.tail_normalizer[s] for s in tails])
+        _pack(self.cumulative, [g.frontier_cum_logprobs for g in groups])
+        _pack(self.prefix, [g.trie_prefix_codes for g in groups])
+        if self.kv_rows is not None:
+            self.kv_rows.copy_(all_rows)
+            self.workspace.update_kv_starts([g.prompt_len for g in groups])
+        self.graph.replay()
+
+        # A later replay may run before the scheduler commits these selections
+        # and reclaims orphans. Snapshot the whole batch once, then slice it.
+        out = self.output
+        ids, scores, prefix = snapshot_selection(
+            out.tokens, out.parent_idx, out.cum_logprobs, out.prefix_codes
+        )
+        return msgspec.structs.replace(
+            out,
+            tokens=ids[0],
+            parent_idx=ids[1],
+            cum_logprobs=scores,
+            prefix_codes=prefix,
+            old_kv=out.old_kv.clone() if out.old_kv is not None else None,
+            new_kv=out.new_kv.clone() if out.new_kv is not None else None,
+        )
+
+
 _MAX_CAPTURED_GRAPHS = 32
 
 
@@ -158,7 +254,7 @@ class TrieSelectionGraphCache:
         self.captures = 0
         self.replays = 0
 
-    def select(self, coordinator, group, pieces, normalizers, tick, *, selector=None):
+    def select(self, coordinator, group, pieces, normalizers, tick):
         constraint = coordinator.trie_constraint
         if (
             constraint is None
@@ -178,7 +274,6 @@ class TrieSelectionGraphCache:
             return (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
 
         key = (
-            selector is not None,
             pieces[0].device,
             torch.cuda.current_stream().cuda_stream,
             group.beam_width,
@@ -189,15 +284,52 @@ class TrieSelectionGraphCache:
             layout(group.trie_prefix_codes),
             layout(group.frontier_cum_logprobs),
         )
-        if key not in self.graphs:
-            if len(self.graphs) >= _MAX_CAPTURED_GRAPHS:
-                self.graphs.popitem(last=False)
-            self.graphs[key] = _CapturedSelection(
-                coordinator, group, pieces, normalizers, selector
-            )
-            self.captures += 1
-        captured = self.graphs[key]
-        self.graphs.move_to_end(key)
+        captured = self._get_or_capture(
+            _CapturedSelection, key, coordinator, group, pieces, normalizers
+        )
         selected = captured.replay(group, pieces, normalizers, tick)
         self.replays += 1
         return selected
+
+    def select_batched(
+        self,
+        selector,
+        step,
+        groups,
+        capture,
+        leader_rows,
+        tail_starts,
+        req_to_token,
+        all_rows,
+    ):
+        widths = tuple(g.beam_width for g in groups)
+        logits, norm = capture.leader_logits, capture.leader_normalizer
+        table = req_to_token if step.kv_len > 0 else None
+        key = (
+            selector,
+            step,
+            widths,
+            logits.device,
+            torch.cuda.current_stream(logits.device).cuda_stream,
+            logits.dtype,
+            logits.size(1),
+            norm.dtype,
+            norm.size(1),
+            None if table is None else (table.data_ptr(), table.shape, table.stride()),
+        )
+        captured = self._get_or_capture(
+            _CapturedMegaSelection, key, selector, step, widths, capture, table
+        )
+        selected = captured.replay(groups, capture, leader_rows, tail_starts, all_rows)
+        self.replays += 1
+        return selector.group_results(step, groups, selected)
+
+    def _get_or_capture(self, cls, signature, *args):
+        key = (cls, signature)
+        if key not in self.graphs:
+            if len(self.graphs) >= _MAX_CAPTURED_GRAPHS:
+                self.graphs.popitem(last=False)
+            self.graphs[key] = cls(*args)
+            self.captures += 1
+        self.graphs.move_to_end(key)
+        return self.graphs[key]
