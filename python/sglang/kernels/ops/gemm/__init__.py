@@ -895,3 +895,12 @@ register_kernel(
         capabilities=_SM90 | _SM10X | _SM120,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="gemm.merge_tile_stats",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.trie_head_projection:merge_tile_stats",
+        capabilities=_SM90 | _SM10X | _SM120,
+    )
+)

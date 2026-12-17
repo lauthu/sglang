@@ -291,6 +291,24 @@ def compiled_merge_lse(n_tiles: int, pack_tile_max: bool):
     )
 
 
+def merge_tile_stats(tile_stats: torch.Tensor, *, pack_tile_max: bool) -> torch.Tensor:
+    """Merge packed LM-head partials, appending tile maxima for vocab selection."""
+    if (
+        tile_stats.ndim != 2
+        or not tile_stats.is_cuda
+        or tile_stats.dtype != torch.int64
+        or not tile_stats.is_contiguous()
+        or tile_stats.shape[1] == 0
+    ):
+        raise ValueError("Expected contiguous CUDA int64 [rows, tiles] LM-head stats")
+    rows, n_tiles = tile_stats.shape
+    cols = 2 + n_tiles if pack_tile_max else 2
+    norm = torch.empty((rows, cols), dtype=torch.float32, device=tile_stats.device)
+    if rows:
+        compiled_merge_lse(n_tiles, pack_tile_max)(tile_stats, norm)
+    return norm
+
+
 def lm_head_gemm_supported_base(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -555,8 +573,13 @@ def fused_trie_head_project(
     num_codebooks: int = 3,
     logit_scale: Optional[float] = None,
     softcap: Optional[float] = None,
+    defer_merge: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass BF16 LM-head projection returning `(sid_logits [M, C], normalizer [M, 2])`."""
+    """Return SID logits [M, C] and the full-vocabulary normalizer [M, 2].
+
+    With defer_merge, return packed int64 (max, shifted exp sum) per tile
+    instead of the normalizer so selection can perform the row reduction.
+    """
     num_rows = hidden_states.shape[0]
     has_scale = logit_scale is not None and logit_scale != 1.0
     has_softcap = softcap is not None and softcap > 0.0
@@ -586,8 +609,6 @@ def fused_trie_head_project(
         softcap=softcap,
     )
 
-    normalizer = torch.empty(
-        (num_rows, 2), dtype=torch.float32, device=hidden_states.device
-    )
-    compiled_merge_lse(n_tiles, False)(tile_stats, normalizer)
-    return sid_logits, normalizer
+    if defer_merge:
+        return sid_logits, tile_stats
+    return sid_logits, merge_tile_stats(tile_stats, pack_tile_max=False)

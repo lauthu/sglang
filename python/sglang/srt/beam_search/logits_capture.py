@@ -48,6 +48,21 @@ class BeamLogitsCapture(msgspec.Struct):
     tail_normalizer: Optional[torch.Tensor] = None
     # Only unsampled views of the decode graph's persistent outputs qualify.
     is_graph_output: bool = False
+    # A single beam group consumes all rows in projection order.
+    projection_tile_stats: Optional[torch.Tensor] = None
+
+    def ensure_normalizers(self, *, pack_tile_max: bool) -> None:
+        """Finish a deferred LM-head reduction once if fused selection declines."""
+        if self.projection_tile_stats is None:
+            return
+        from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+
+        norm = merge_tile_stats(self.projection_tile_stats, pack_tile_max=pack_tile_max)
+        n = self.leader_logits.shape[0]
+        self.leader_normalizer, self.tail_normalizer = norm[:n], norm[n:]
+        self.projection_tile_stats = None
+        # The new normalizer is transient, so replay must stage its inputs.
+        self.is_graph_output = False
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:
@@ -92,7 +107,19 @@ def capture_pre_sample_logits(
         logits = logits_output.next_token_logits
         logits_output.next_token_logits = logits[:n]
         normalizer = logits_output.beam_normalizer
-        if is_beam_only_batch(batch):
+        stats = logits_output.beam_tile_stats
+        beam_only = is_beam_only_batch(batch)
+        if stats is not None and (n != 1 or not beam_only):
+            # A padded graph can cover several smaller groups. Merge once
+            # before splitting the rows and preserve the usual batch layout.
+            from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+
+            normalizer = merge_tile_stats(
+                stats, pack_tile_max=forward_batch.beam.trie_levels is None
+            )
+            stats = None
+            can_run_cuda_graph = False  # transient normalizer
+        if beam_only:
             # Unsampled, so views stay valid.
             logits_output.beam = BeamLogitsCapture(
                 leader_logits=logits[:n],
@@ -100,6 +127,7 @@ def capture_pre_sample_logits(
                 leader_normalizer=normalizer[:n] if normalizer is not None else None,
                 tail_normalizer=normalizer[n:] if normalizer is not None else None,
                 is_graph_output=can_run_cuda_graph and batch.forward_mode.is_decode(),
+                projection_tile_stats=stats,
             )
         else:
             leader_rows = [e.leader_idx for e in batch.beam_tail.entries]
@@ -116,6 +144,7 @@ def capture_pre_sample_logits(
                 ),
             )
         logits_output.beam_normalizer = None
+        logits_output.beam_tile_stats = None
         if logits_output.hidden_states is not None:
             logits_output.hidden_states = logits_output.hidden_states[:n]
         forward_batch.positions = forward_batch.positions[:n]

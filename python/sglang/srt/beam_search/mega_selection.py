@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""CuTe-DSL Two-Stage MegaBeamSelection runtime hooks (`SGLANG_ENABLE_BEAM_MEGA_SELECTION`).
+"""Two-stage MegaBeamSelection runtime hooks (`SGLANG_ENABLE_BEAM_MEGA_SELECTION`).
 
 Owns the non-trie Stage-1 LM-head dispatch (`beam_vocab_logits`) and the Stage-2
 batched coordinator adapters (`MegaBeamSelector` and `MegaVocabBeamSelector`).
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
         CuteTrieSelection,
         TrieWorkspacePool,
     )
+    from sglang.kernels.ops.sampling.mega_vocab_select import CuteVocabSelection
+    from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
@@ -49,6 +51,57 @@ def mega_selection_enabled() -> bool:
         and torch.version.hip is None
         and is_cuda()
     )
+
+
+def _single_kernel_enabled(vocab_size: Optional[int], *, trie: bool) -> bool:
+    # The reduction tree currently covers exactly 1187 full 128-column K1 tiles.
+    if vocab_size != 151936:
+        return False
+    width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
+    if width is not None and not 1 < width <= (2048 if trie else 256):
+        return False
+    if not envs.SGLANG_ENABLE_BEAM_SINGLE_KERNEL.get() or not mega_selection_enabled():
+        return False
+    from sglang.kernels.arch import current_arch
+
+    return current_arch().is_sm(12, 0)
+
+
+def _prepare_single_kernel(
+    vocab_size: Optional[int], *, trie: bool, device: Optional[torch.device] = None
+) -> bool:
+    """Calibrate FP32 reductions at startup, outside the scheduler's launch half."""
+    if not _single_kernel_enabled(vocab_size, trie=trie):
+        return False
+    from sglang.kernels.ops.sampling._single_beam import get_reduction_mode
+
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if get_reduction_mode(device, pack_tile_max=not trie) is not None:
+        return True
+    logger.warning(
+        "No unique matching beam reduction on %s, using staged selection", device
+    )
+    return False
+
+
+def defer_mega_merge(
+    hidden: torch.Tensor, metadata: LogitsMetadata, *, trie: bool, vocab_size: int
+) -> bool:
+    """Only single-group decode can consume packed stats directly.
+
+    Group boundaries are known after replay. Keep the regular K2 in larger
+    fixed-width graphs so batched selection can still bind their outputs.
+    """
+    if (
+        not hidden.is_cuda
+        or not metadata.forward_mode.is_decode()
+        or not _single_kernel_enabled(vocab_size, trie=trie)
+    ):
+        return False
+    rows = hidden.shape[0]
+    width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
+    return (width is None or rows == width) and 1 < rows <= (2048 if trie else 256)
 
 
 def can_fuse_beam_vocab_logits(
@@ -77,7 +130,7 @@ def beam_vocab_logits(
     hidden_states: torch.Tensor,
     lm_head: VocabParallelEmbedding,
     logits_metadata: LogitsMetadata,
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
     """Fused BF16 LM-head + online LSE + tile-max for non-trie beam decode batches."""
     from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -118,14 +171,19 @@ def beam_vocab_logits(
         if flat.numel() >= numel:
             out_buf = flat[:numel].view(hidden_states.shape[0], processor.vocab_size)
 
-    return fused_vocab_head_project(
+    deferred = not has_softcap and defer_mega_merge(
+        hidden_states, logits_metadata, trie=False, vocab_size=processor.vocab_size
+    )
+    logits, stats = fused_vocab_head_project(
         hidden_states,
         lm_head.weight,
         vocab_size=processor.vocab_size,
         logit_scale=processor.logit_scale,
         softcap=processor.final_logit_softcapping,
         out_logits=out_buf,
+        defer_merge=deferred,
     )
+    return (logits, None, stats) if deferred else (logits, stats, None)
 
 
 class MegaSelectStep(msgspec.Struct, frozen=True):
@@ -197,7 +255,9 @@ class MegaBeamSelector:
 
     is_trie: bool = True
 
-    def __init__(self, trie: BeamTrieConstraint) -> None:
+    def __init__(
+        self, trie: BeamTrieConstraint, *, vocab_size: Optional[int] = None
+    ) -> None:
         from sglang.kernels.ops.sampling.mega_beam_select import trie_decode_width_limit
 
         self._trie = trie
@@ -224,6 +284,26 @@ class MegaBeamSelector:
             else 0
         )
         self._no_finish = _NoFinishFieldsCache()
+        self._single_metadata = {}
+        if _prepare_single_kernel(vocab_size, trie=True, device=trie.root_mask.device):
+            from sglang.kernels.ops.sampling._single_beam_trie import (
+                build_single_trie_metadata,
+            )
+
+            # Static masks and CSR are immutable for the selector's lifetime.
+            # Build the search index here, before the first request.
+            for depth in (1, 2):
+                masks = self._child_masks[depth]
+                self._single_metadata[depth] = build_single_trie_metadata(
+                    child_masks=masks,
+                    sparse_csr=(
+                        self._sparse_level2 if depth == 2 and masks is None else None
+                    ),
+                    codebook_size=codebook_size,
+                )
+            # The scheduler can launch decode on a different stream. Publish
+            # both immutable indices once, before handing off to that stream.
+            torch.cuda.current_stream(trie.root_mask.device).synchronize()
 
     def can_select(self, group: BeamGroup) -> bool:
         depth = group.num_generated
@@ -350,6 +430,25 @@ class MegaBeamSelector:
             workspace=workspace,
         )
 
+    def try_select_single(self, step, group, **inputs) -> Optional[CuteTrieSelection]:
+        metadata = self._single_metadata.get(step.depth)
+        if metadata is None:
+            return None
+        from sglang.kernels.ops.sampling._single_beam_trie import try_select_single_trie
+
+        config = self._trie.config
+        masks = self._child_masks[step.depth]
+        return try_select_single_trie(
+            **inputs,
+            metadata=metadata,
+            prefix_codes=group.trie_prefix_codes,
+            depth=step.depth,
+            codebook_size=config.codebook_size,
+            token_start=config.token_start_for_depth(step.depth),
+            child_masks=masks,
+            sparse_csr=self._sparse_level2 if masks is None else None,
+        )
+
     def group_results(
         self,
         step: MegaSelectStep,
@@ -400,6 +499,7 @@ class MegaVocabBeamSelector:
         )
 
         self._vocab_size = int(vocab_size)
+        self._single_ready = _prepare_single_kernel(self._vocab_size, trie=False)
         # Token IDs are encoded as parent * vocab_size + token in int32.
         self._width_limit = min(MAX_VOCAB_BEAM_WIDTH, (2**31 - 1) // vocab_size)
         self._no_finish = _NoFinishFieldsCache()
@@ -479,6 +579,27 @@ class MegaVocabBeamSelector:
             kv_len=step.kv_len,
         )
 
+        return self.group_results(step, groups, selected)
+
+    def try_select_single(self, step, group, **inputs) -> Optional[CuteVocabSelection]:
+        if not self._single_ready:
+            return None
+        from sglang.kernels.ops.sampling._single_beam_vocab import (
+            try_select_single_vocab,
+        )
+
+        return try_select_single_vocab(
+            **inputs,
+            first_step=False,
+            stop_token_ids=None if step.final else [group.stop_token_ids],
+        )
+
+    def group_results(
+        self,
+        step: MegaSelectStep,
+        groups: Sequence[BeamGroup],
+        selected: CuteVocabSelection,
+    ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
         results = []
         for i, group in enumerate(groups):
             beams = slice(selected.offsets[i], selected.offsets[i + 1])
@@ -525,3 +646,37 @@ class MegaVocabBeamSelector:
                 )
             )
         return results, selected.tokens
+
+
+def try_single_decode(
+    selector: Union[MegaBeamSelector, MegaVocabBeamSelector],
+    step: MegaSelectStep,
+    group: BeamGroup,
+    capture: BeamLogitsCapture,
+    req_to_token: torch.Tensor,
+) -> Optional[Tuple[List[MegaGroupResult], torch.Tensor]]:
+    """Consume K1 views in place. A declined launch leaves KV untouched."""
+    stats = capture.projection_tile_stats
+    if stats is None or step.depth == 0 or stats.shape[0] != group.beam_width:
+        return None
+    remaps = step.kv_len > 0 and not step.final
+    selected = selector.try_select_single(
+        step,
+        group,
+        leader_logits=capture.leader_logits,
+        leader_tile_stats=stats[:1],
+        leader_rows=[0],
+        tail_logits=capture.tail_logits,
+        tail_tile_stats=stats[1:],
+        tail_starts=[0],
+        beam_widths=[group.beam_width],
+        cum_logprobs=group.frontier_cum_logprobs,
+        final=step.final,
+        req_to_token=req_to_token if remaps else None,
+        kv_rows=group.all_rows if remaps else None,
+        kv_starts=[group.prompt_len] if remaps else None,
+        kv_len=step.kv_len,
+    )
+    if selected is None:
+        return None
+    return selector.group_results(step, [group], selected)

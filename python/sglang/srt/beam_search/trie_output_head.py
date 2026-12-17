@@ -23,7 +23,10 @@ import torch
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
 from sglang.kernels.ops.gemm.sm120_bf16 import Sm120Bf16Linear, linear_bf16_quack
-from sglang.srt.beam_search.mega_selection import mega_selection_enabled
+from sglang.srt.beam_search.mega_selection import (
+    defer_mega_merge,
+    mega_selection_enabled,
+)
 from sglang.srt.beam_search.trie_config import (
     TrieOutputHeadConfig,
     get_beam_trie_config,
@@ -44,7 +47,8 @@ logger = logging.getLogger(__name__)
 
 class BeamTrieHeadOutput(msgspec.Struct, frozen=True):
     logits: torch.Tensor
-    normalizer: torch.Tensor
+    normalizer: Optional[torch.Tensor]
+    tile_stats: Optional[torch.Tensor] = None
 
 
 def configure_model_trie_output_heads(
@@ -102,8 +106,8 @@ def beam_trie_logits(
     hidden_states: torch.Tensor,
     lm_head: VocabParallelEmbedding,
     logits_metadata: LogitsMetadata,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Logits and full-vocabulary normalizer of a processor with a trie head.
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Logits and full-vocabulary normalizer or deferred LM-head tile stats.
     Dense rows keep LM-head rounding like the compact head, so they bypass the
     logits buffer."""
     head_output = compute_beam_trie_logits(
@@ -113,8 +117,8 @@ def beam_trie_logits(
         logits = processor._get_logits(
             hidden_states, lm_head, logits_metadata, use_logits_buffer=False
         )
-        return logits, None
-    return head_output.logits, head_output.normalizer
+        return logits, None, None
+    return head_output.logits, head_output.normalizer, head_output.tile_stats
 
 
 def compute_beam_trie_logits(
@@ -160,7 +164,13 @@ def compute_beam_trie_logits(
         if fused_trie_head_projection_supported(
             hidden_states, lm_head.weight, depths, output_head.vocab_size
         ):
-            logits, normalizer = fused_trie_head_project(
+            deferred = defer_mega_merge(
+                hidden_states,
+                logits_metadata,
+                trie=True,
+                vocab_size=output_head.vocab_size,
+            )
+            logits, stats = fused_trie_head_project(
                 hidden_states,
                 lm_head.weight,
                 depths,
@@ -170,8 +180,11 @@ def compute_beam_trie_logits(
                 num_codebooks=output_head.config.num_codebooks,
                 logit_scale=processor.logit_scale,
                 softcap=processor.final_logit_softcapping,
+                defer_merge=deferred,
             )
-            return BeamTrieHeadOutput(logits=logits, normalizer=normalizer)
+            if deferred:
+                return BeamTrieHeadOutput(logits, normalizer=None, tile_stats=stats)
+            return BeamTrieHeadOutput(logits, normalizer=stats)
 
     def project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return _project_lm_head(processor, hidden, weight)

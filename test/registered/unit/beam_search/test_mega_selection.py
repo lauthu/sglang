@@ -342,6 +342,60 @@ class TestMegaSelection(CustomTestCase):
                 req.beam_group.pending_orphans[0].old_mapping.shape, (2, i + 1)
             )
 
+    def test_single_decode_preserves_kv_on_layout_fallback(self):
+        # A fallback normalizer is temporary. Replaying a direct graph bound
+        # to it on the next decode would read stale scores.
+        from sglang.kernels.arch import current_arch
+
+        if not current_arch().is_sm(12, 0):
+            self.skipTest("Single-group cooperative decode requires SM120")
+        width = 32
+        trie = _make_trie(sparse_level2=True)
+        gen = torch.Generator(device="cuda").manual_seed(23)
+        logits = torch.randn((width, CODEBOOK), generator=gen, device="cuda")
+        pairs = torch.rand((width, 1187, 2), generator=gen, device="cuda")
+        pairs[..., 1].mul_(127).add_(1)
+        stats = pairs.view(torch.int64).squeeze(-1)
+        prefix = torch.arange(width, device="cuda").view(width, 1)
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+            envs.SGLANG_ENABLE_BEAM_SINGLE_KERNEL.override(True),
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(width),
+        ):
+            selector = MegaBeamSelector(trie, vocab_size=151936)
+
+        def run(detach_tail):
+            coord, (req,) = _setup(trie, [width], mega_enabled=False)
+            coord._mega_selector = selector
+            cache = coord._trie_selection_graph_cache = TrieSelectionGraphCache()
+            group = req.beam_group
+            group.num_generated = 1
+            group.frontier_cum_logprobs = logits[:, 0].contiguous()
+            group.trie_prefix_codes = prefix
+            req.kv.kv_committed_len = PROMPT_LEN + 1
+            coord._spawn_member_rows(group, req)
+            capture = BeamLogitsCapture(
+                leader_logits=logits[:1],
+                tail_logits=logits[1:].clone() if detach_tail else logits[1:],
+                projection_tile_stats=stats,
+                is_graph_output=True,
+            )
+            tail = BeamTail(1, [BeamTailEntry(group, 0, 0, width - 1)])
+            self.assertEqual(coord._mega_select_decode(tail, capture, 1), {0})
+            self.assertEqual(cache.replays, int(detach_tail))
+            self.assertEqual(capture.is_graph_output, not detach_tail)
+            self.assertEqual(len(group.pending_orphans), 1)
+            return (
+                coord.future_map.tokens,
+                group.frontier_cum_logprobs.view(torch.int32),
+                group.trie_prefix_codes,
+                coord.req_to_token_pool.req_to_token,
+                group.pending_orphans[0].old_mapping,
+            )
+
+        for direct, fallback in zip(run(False), run(True), strict=True):
+            self.assertTrue(torch.equal(direct, fallback))
+
     def test_trie_graph_replay_preserves_pending_state_per_group(self):
         # Move the eager-only group from last to first on replay. The captured
         # widths stay (8, 16, 8), but leader and tail offsets, KV rows, prompt

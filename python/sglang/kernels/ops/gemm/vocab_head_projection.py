@@ -33,9 +33,9 @@ import torch
 from sglang.kernels.ops.gemm.trie_head_projection import (
     LM_HEAD_TILE_N,
     build_lm_head_epilogue_mod,
-    compiled_merge_lse,
     launch_lm_head_gemm,
     lm_head_gemm_supported_base,
+    merge_tile_stats,
 )
 
 
@@ -69,8 +69,13 @@ def fused_vocab_head_project(
     logit_scale: Optional[float] = None,
     softcap: Optional[float] = None,
     out_logits: Optional[torch.Tensor] = None,
+    defer_merge: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass non-trie BF16 LM-head projection returning `(logits [M, V], norm_and_tmax [M, 2 + n_tiles])`."""
+    """Return logits [M, V] and normalizer with tile maxima [M, 2 + n_tiles].
+
+    With defer_merge, return packed int64 (max, shifted exp sum) per tile
+    instead of the normalizer so selection can perform the row reduction.
+    """
     num_rows = hidden_states.shape[0]
     has_scale = logit_scale is not None and logit_scale != 1.0
     has_softcap = softcap is not None and softcap > 0.0
@@ -106,8 +111,6 @@ def fused_vocab_head_project(
         softcap=softcap,
     )
 
-    norm_and_tmax = torch.empty(
-        (num_rows, 2 + n_tiles), dtype=torch.float32, device=hidden_states.device
-    )
-    compiled_merge_lse(n_tiles, True)(tile_stats, norm_and_tmax)
-    return logits, norm_and_tmax
+    if defer_merge:
+        return logits, tile_stats
+    return logits, merge_tile_stats(tile_stats, pack_tile_max=True)

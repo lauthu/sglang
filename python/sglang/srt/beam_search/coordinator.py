@@ -58,7 +58,10 @@ from sglang.srt.beam_search.joint_select import (
     joint_select,
     select_final_topk,
 )
-from sglang.srt.beam_search.mega_selection import mega_selection_enabled
+from sglang.srt.beam_search.mega_selection import (
+    mega_selection_enabled,
+    try_single_decode,
+)
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
@@ -163,7 +166,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             if use_mega:
                 from sglang.srt.beam_search.mega_selection import MegaBeamSelector
 
-                self._mega_selector = MegaBeamSelector(self.trie_constraint)
+                self._mega_selector = MegaBeamSelector(
+                    self.trie_constraint, vocab_size=self.model_config.vocab_size
+                )
             if envs.SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH.get():
                 from sglang.srt.beam_search.selection_cuda_graph import (
                     TrieSelectionGraphCache,
@@ -491,6 +496,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return
         capture = logits_output.beam
         mega_selected = self._mega_select_decode(tail, capture, batch.forward_iter)
+        if not mega_selected and capture.projection_tile_stats is not None:
+            # The group may have failed can_select before any launch.
+            capture.ensure_normalizers(pack_tile_max=self.trie_constraint is None)
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if (
@@ -562,8 +570,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         selector = self._mega_selector
         if selector is None or not capture.leader_logits.is_cuda:
             return set()
+        deferred = capture.projection_tile_stats is not None
         if selector.is_trie:
-            if capture.leader_normalizer is None or capture.tail_normalizer is None:
+            if not deferred and (
+                capture.leader_normalizer is None or capture.tail_normalizer is None
+            ):
                 return set()
         elif not selector.can_select_logits(capture.leader_logits):
             return set()
@@ -618,7 +629,22 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             )
             req_to_token = self.req_to_token_pool.req_to_token
             tail_starts = [tail.entries[gi].start for gi in entry_ids]
-            if use_graph:
+            single = None
+            if deferred:
+                # Deferred stats belong to an unsampled, single-group capture.
+                if len(tail.entries) == 1 and tail_starts == [0]:
+                    single = try_single_decode(
+                        selector, step, groups[0], capture, req_to_token
+                    )
+                if single is None:
+                    capture.ensure_normalizers(pack_tile_max=not selector.is_trie)
+                    leader_norm, tail_norm = (
+                        capture.leader_normalizer,
+                        capture.tail_normalizer,
+                    )
+            if single is not None:
+                results, next_tokens = single
+            elif use_graph:
                 results, next_tokens = graph_cache.select_batched(
                     selector,
                     step,

@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -29,6 +30,55 @@ def _decode_batch(reqs, members=2):
 
 
 class TestLogitsCapture(CustomTestCase):
+    def test_deferred_merge_preserves_rows_and_invalidates_direct_replay(self):
+        # A normalizer allocated after model replay must never be bound to a
+        # selection graph as if it were a persistent model output.
+        for leaders, trie in [
+            ([True], True),
+            ([True, True], False),
+            ([False, True], True),
+        ]:
+            with self.subTest(leaders=leaders, trie=trie):
+                batch, tail = _decode_batch([_req(x) for x in leaders])
+                n = len(leaders)
+                rows = n + tail
+                stats = torch.zeros((rows, 3), dtype=torch.int64)
+                logits = torch.randn((rows, 8))
+                output = LogitsProcessorOutput(
+                    next_token_logits=logits, beam_tile_stats=stats
+                )
+                forward = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    positions=torch.zeros(rows),
+                    beam=SimpleNamespace(
+                        trie_levels=torch.ones(rows) if trie else None
+                    ),
+                )
+                norm = torch.randn((rows, 2 if trie else 5))
+                merge = Mock(return_value=norm)
+                module = "sglang.kernels.ops.gemm.trie_head_projection"
+                with patch.dict(
+                    "sys.modules", {module: SimpleNamespace(merge_tile_stats=merge)}
+                ):
+                    capture_pre_sample_logits(
+                        batch, forward, output, can_run_cuda_graph=True
+                    )
+                    capture = output.beam
+                    self.assertIsNone(output.beam_tile_stats)
+                    if n == 1:
+                        self.assertIs(capture.projection_tile_stats, stats)
+                        self.assertIsNone(capture.leader_normalizer)
+                        self.assertTrue(capture.is_graph_output)
+                        capture.ensure_normalizers(pack_tile_max=not trie)
+                    self.assertIsNone(capture.projection_tile_stats)
+                    self.assertFalse(capture.is_graph_output)
+                    self.assertTrue(
+                        torch.equal(capture.leader_normalizer, norm[:n][leaders])
+                    )
+                    self.assertTrue(torch.equal(capture.tail_normalizer, norm[n:]))
+                    capture.ensure_normalizers(pack_tile_max=not trie)
+                    merge.assert_called_once_with(stats, pack_tile_max=not trie)
+
     def test_mixed_decode_capture_survives_in_place_sampling(self):
         batch, num_tail = _decode_batch([_req(False), _req(True)])
         logits = torch.randn((2 + num_tail, 4))
