@@ -785,7 +785,12 @@ class TpModelWorker(BaseTpWorker):
                     can_run_graph=can_run_cuda_graph,
                 )
 
-            capture_pre_sample_logits(batch, forward_batch, logits_output)
+            capture_pre_sample_logits(
+                batch,
+                forward_batch,
+                logits_output,
+                can_run_cuda_graph=can_run_cuda_graph and folded is None,
+            )
 
             if is_verify:
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.

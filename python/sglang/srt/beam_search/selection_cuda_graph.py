@@ -132,8 +132,33 @@ def _pack(target, parts):
         torch.cat(parts, out=target)
 
 
+def _model_output_key(capture, widths):
+    # BeamTail entries are ordered, with contiguous member slices. A bucket
+    # that covers every leader and member already has the packed layout.
+    if not capture.is_graph_output or len(widths) != capture.leader_logits.size(0):
+        return None
+    if capture.tail_logits.size(0) != sum(widths) - len(widths):
+        return None
+    views = (
+        capture.leader_logits,
+        capture.tail_logits,
+        capture.leader_normalizer,
+        capture.tail_normalizer,
+    )
+    if not all(t.is_contiguous() for t in views):
+        return None
+    if (
+        capture.leader_normalizer.dtype != torch.float32
+        or capture.tail_normalizer.dtype != torch.float32
+    ):
+        return None
+    # A recapture or a different graph variant can change pointers without
+    # changing batch shape. data_ptr includes the offset of each view.
+    return tuple((t.data_ptr(), t.shape, t.dtype) for t in views)
+
+
 class _CapturedMegaSelection:
-    """One packed decode bucket. Only the pool table and trie persist across requests."""
+    """One decode bucket with borrowed model outputs or private staging buffers."""
 
     is_mega = True
 
@@ -144,6 +169,7 @@ class _CapturedMegaSelection:
         widths,
         capture,
         req_to_token,
+        direct: bool,
     ):
         from sglang.kernels.ops.sampling.mega_beam_select import TrieWorkspacePool
 
@@ -151,16 +177,26 @@ class _CapturedMegaSelection:
         count, total = len(widths), sum(widths)
         self.leader_rows = list(range(count))
         self.tail_starts = list(accumulate((w - 1 for w in widths), initial=0))[:-1]
-        self.leaders = capture.leader_logits.new_zeros(
-            (count, capture.leader_logits.size(1))
-        )
-        self.tails = self.leaders.new_zeros((total - count, self.leaders.size(1)))
-        self.leader_norm = capture.leader_normalizer.new_zeros(
-            (count, capture.leader_normalizer.size(1))
-        )
-        self.tail_norm = self.leader_norm.new_zeros(
-            (total - count, self.leader_norm.size(1))
-        )
+        self.direct = direct
+        if direct:
+            # Retain the views whose addresses the graph records. The forward
+            # stream orders selection before the next model replay. All four
+            # inputs are read-only, including during scratch KV warmup.
+            self.leaders = capture.leader_logits
+            self.tails = capture.tail_logits
+            self.leader_norm = capture.leader_normalizer
+            self.tail_norm = capture.tail_normalizer
+        else:
+            self.leaders = capture.leader_logits.new_zeros(
+                (count, capture.leader_logits.size(1))
+            )
+            self.tails = self.leaders.new_zeros((total - count, self.leaders.size(1)))
+            self.leader_norm = capture.leader_normalizer.new_zeros(
+                (count, capture.leader_normalizer.size(1))
+            )
+            self.tail_norm = self.leader_norm.new_zeros(
+                (total - count, self.leader_norm.size(1))
+            )
         self.prefix = torch.zeros((total, step.depth), device=device, dtype=torch.int64)
         self.cumulative = torch.zeros(total, device=device, dtype=torch.float32)
         self.workspace = TrieWorkspacePool(device, static_descriptors=True)
@@ -197,9 +233,7 @@ class _CapturedMegaSelection:
             lambda: execute(self.req_to_token), warmup=lambda: execute(scratch)
         )
 
-    def replay(self, groups, capture, leader_rows, tail_starts, all_rows):
-        from sglang.kernels.ops.sampling.beam_selection import snapshot_selection
-
+    def _stage_model_outputs(self, capture, leader_rows, tail_starts, groups):
         # Mixed steps and eager-only groups can leave gaps in the model output.
         # Pack those slices so the graph does not depend on scheduler positions.
         if (
@@ -221,6 +255,12 @@ class _CapturedMegaSelection:
             _pack(self.tails, [capture.tail_logits[s] for s in tails])
             _pack(self.leader_norm, [capture.leader_normalizer[s] for s in leaders])
             _pack(self.tail_norm, [capture.tail_normalizer[s] for s in tails])
+
+    def replay(self, groups, capture, leader_rows, tail_starts, all_rows):
+        from sglang.kernels.ops.sampling.beam_selection import snapshot_selection
+
+        if not self.direct:
+            self._stage_model_outputs(capture, leader_rows, tail_starts, groups)
         _pack(self.cumulative, [g.frontier_cum_logprobs for g in groups])
         _pack(self.prefix, [g.trie_prefix_codes for g in groups])
         if self.kv_rows is not None:
@@ -305,6 +345,7 @@ class TrieSelectionGraphCache:
         widths = tuple(g.beam_width for g in groups)
         logits, norm = capture.leader_logits, capture.leader_normalizer
         table = req_to_token if step.kv_len > 0 else None
+        model_outputs = _model_output_key(capture, widths)
         key = (
             selector,
             step,
@@ -315,10 +356,18 @@ class TrieSelectionGraphCache:
             logits.size(1),
             norm.dtype,
             norm.size(1),
+            model_outputs,
             None if table is None else (table.data_ptr(), table.shape, table.stride()),
         )
         captured = self._get_or_capture(
-            _CapturedMegaSelection, key, selector, step, widths, capture, table
+            _CapturedMegaSelection,
+            key,
+            selector,
+            step,
+            widths,
+            capture,
+            table,
+            model_outputs is not None,
         )
         selected = captured.replay(groups, capture, leader_rows, tail_starts, all_rows)
         self.replays += 1

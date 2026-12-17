@@ -350,30 +350,52 @@ class TestMegaSelection(CustomTestCase):
         n = len(widths)
         trie = _make_trie(sparse_level2=True)
 
-        def decode_capture(gen, depth):
+        def decode_capture(gen, depth, logits, norm, static):
             full = torch.randn((sum(widths), VOCAB), generator=gen, device="cuda")
             start = trie.config.token_start_for_depth(depth)
-            logits = full[:, start : start + CODEBOOK].contiguous()
+            logits.copy_(full[:, start : start + CODEBOOK])
             maxima = full.amax(dim=1)
-            norm = torch.stack((maxima, full.logsumexp(dim=1) - maxima), dim=1)
+            norm[:, 0] = maxima
+            norm[:, 1] = full.logsumexp(dim=1) - maxima
             return BeamLogitsCapture(
                 leader_logits=logits[:n],
                 tail_logits=logits[n:],
                 leader_normalizer=norm[:n],
                 tail_normalizer=norm[n:],
+                is_graph_output=static,
             )
 
-        def run(mega, cache):
+        def check_inputs(graph, capture, direct):
+            self.assertEqual(graph.direct, direct)
+            if direct:
+                for bound, source in (
+                    (graph.leaders, capture.leader_logits),
+                    (graph.tails, capture.tail_logits),
+                    (graph.leader_norm, capture.leader_normalizer),
+                    (graph.tail_norm, capture.tail_normalizer),
+                ):
+                    self.assertEqual(bound.data_ptr(), source.data_ptr())
+
+        def run(mega, cache, direct):
+            # First reuse the same graph addresses with new data, then change
+            # the logits and normalizer offsets independently in the same storage.
+            slots = [(0, 0), (0, 0), (1, 0), (1, 1)] if direct else [(0, 0), (1, 1)]
+            logits = torch.empty((2, sum(widths), CODEBOOK), device="cuda")
+            norms = torch.empty((2, sum(widths), 2), device="cuda")
             gen = torch.Generator(device="cuda").manual_seed(42)
-            coord, reqs = _setup(trie, widths * 2, mega_enabled=mega)
+            coord, reqs = _setup(trie, widths * len(slots), mega_enabled=mega)
             coord._trie_selection_graph_cache = cache
-            for base, active in ((0, reqs[:n]), (3, reqs[n:][::-1])):
+            for k, (z, m) in enumerate(slots):
+                base = 3 * k
+                active = reqs[k * n : (k + 1) * n]
+                if not direct and k:
+                    active.reverse()
                 pre = torch.randn((n, VOCAB), generator=gen, device="cuda")
                 prefill = SimpleNamespace(beam=BeamLogitsCapture(leader_logits=pre))
                 entries, offset = [], 0
                 for i, req in enumerate(active):
                     group = req.beam_group
-                    if group.beam_width == 12:
+                    if not direct and group.beam_width == 12:
                         group.stop_token_ids = torch.tensor([0], device="cuda")
                     group.prompt_len = PROMPT_LEN + i
                     req.kv.kv_committed_len = req.kv.kv_allocated_len = group.prompt_len
@@ -387,8 +409,15 @@ class TestMegaSelection(CustomTestCase):
                     batch = SimpleNamespace(
                         beam_tail=BeamTail(n, entries), forward_iter=base + depth
                     )
-                    output = SimpleNamespace(beam=decode_capture(gen, depth))
-                    coord.select_and_relay_decode(batch, output)
+                    # A stop group leaves a gap even for static model outputs.
+                    capture = decode_capture(
+                        gen, depth, logits[z], norms[m], static=direct or k > 0
+                    )
+                    coord.select_and_relay_decode(batch, SimpleNamespace(beam=capture))
+                    if mega and cache is not None:
+                        check_inputs(
+                            next(reversed(cache.graphs.values())), capture, direct
+                        )
 
             states = []
             for req in reqs:
@@ -409,20 +438,23 @@ class TestMegaSelection(CustomTestCase):
                 )
             return states, coord.req_to_token_pool.req_to_token, coord.future_map.tokens
 
-        for mega in (False, True):
-            with self.subTest(mega=mega):
+        for mega, direct, expected in (
+            (False, False, (4, 12)),
+            (True, False, (2, 4)),
+            (True, True, (6, 8)),
+        ):
+            with self.subTest(mega=mega, direct=direct):
                 cache = TrieSelectionGraphCache()
-                eager = run(mega, None)
+                eager = run(mega, None, direct)
                 with patch(
                     "sglang.srt.beam_search.coordinator.remap_kv_mapping",
                     wraps=remap_kv_mapping,
                 ) as remap:
-                    actual = run(mega, cache)
+                    actual = run(mega, cache, direct)
                 # Both the batched Mega graph and its eager fallback fuse D1 KV.
                 self.assertEqual(remap.call_count, 0 if mega else 2 * n)
                 # Mega replays once per step and batch. The baseline still
                 # replays once per eligible group and captures per width.
-                expected = (2, 4) if mega else (4, 12)
                 self.assertEqual((cache.captures, cache.replays), expected)
                 self.assertEqual({g.is_mega for g in cache.graphs.values()}, {mega})
                 torch.testing.assert_close(actual, eager, atol=0, rtol=0)
