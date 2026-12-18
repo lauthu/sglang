@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bitwise comparisons of single-launch decode with staged CuTe selection."""
+"""Bitwise comparisons of single-launch trie selection with staged CuTe selection."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+from sglang.kernels.ops.sampling import _single_beam_trie
+from sglang.kernels.ops.sampling._single_beam import supported_arch
 from sglang.kernels.ops.sampling._single_beam_trie import (
+    _PREFILL_CALIBRATION,
     build_single_trie_metadata,
+    prepare_trie_prefill,
     try_select_single_trie,
 )
 from sglang.kernels.ops.sampling.mega_beam_select import cutedsl_select_trie_beams
@@ -20,24 +24,146 @@ register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 class TestSingleBeamTrie(CustomTestCase):
     def setUp(self):
-        if not current_arch().is_sm(12, 0):
-            self.skipTest("Cooperative decode requires SM120")
+        if not torch.cuda.is_available() or not supported_arch():
+            self.skipTest("Cooperative beam selection requires SM90, SM100 or SM120")
 
-    def _check(self, depth, widths, c, *, sparse=False, subset=False):
-        # A different depth may occupy four rows between the first two
-        # requests. K1 retains that request, the decode bucket excludes it.
+    def _assert_selection(self, out, ref):
+        self.assertIsNotNone(out)
+        self.assertEqual(out.offsets, ref.offsets)
+        self.assertEqual(out.row_offsets, ref.row_offsets)
+        for name in (
+            "tokens",
+            "parent_idx",
+            "cum_logprobs",
+            "prefix_codes",
+            "old_kv",
+            "new_kv",
+        ):
+            actual, expected = getattr(out, name), getattr(ref, name)
+            if expected is None:
+                self.assertIsNone(actual)
+            else:
+                self.assertTrue(
+                    torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)),
+                    name,
+                )
+
+    def _check_root(self, c, widths, *, final=False, empty=False, vocab_size=151936):
+        # Include leaders outside this launch, in reverse request order.
+        leaders = [11, 1][: len(widths)]
+        start = 32000
+        gen = torch.Generator(device="cuda").manual_seed(1219)
+        mask = torch.zeros((1, c), device="cuda", dtype=torch.bool)
+        if not empty:
+            mask[:, 7::2] = True
+        metadata = build_single_trie_metadata(codebook_size=c, child_masks=mask)
+        self.assertIsNotNone(metadata)
+        logits = torch.randn((12, vocab_size), device="cuda", generator=gen)
+        self.assertTrue(prepare_trie_prefill(logits.device, vocab_size))
+        priors = torch.randn(len(widths), device="cuda", generator=gen)
+        args = dict(
+            leader_rows=leaders,
+            beam_widths=widths,
+            depth=0,
+            final=final,
+            codebook_size=c,
+            token_start=start,
+            child_masks=mask,
+        )
+
+        candidate = dict(
+            **args,
+            metadata=metadata,
+            cum_logprobs=priors.split(1),
+            leader_logits=logits,
+        )
+        self.assertIsNone(
+            try_select_single_trie(
+                **dict(
+                    candidate, leader_logits=logits[:, start : start + c].contiguous()
+                )
+            )
+        )
+        self.assertIsNone(
+            try_select_single_trie(
+                **candidate,
+                leader_tile_stats=priors.new_empty((12, 1), dtype=torch.int64),
+            )
+        )
+        with patch.dict(_PREFILL_CALIBRATION, clear=True):
+            self.assertIsNone(try_select_single_trie(**candidate))
+
+        def compare(out):
+            compact = logits[:, start : start + c].contiguous()
+            lse = torch.cat([torch.logsumexp(x, dim=-1) for x in logits.split(1)])
+            ref = cutedsl_select_trie_beams(
+                **args,
+                leader_logits=compact,
+                leader_normalizer=torch.nn.functional.pad(lse[:, None], (1, 0)),
+                cum_logprobs=priors,
+                prefix_codes=priors.new_empty((len(widths), 0), dtype=torch.int64),
+            )
+            self._assert_selection(out, ref)
+
+        compare(try_select_single_trie(**candidate))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = try_select_single_trie(**candidate)
+        # Raw FP32 logits can differ by 1 ULP yet tie after subtracting logsumexp.
+        # More ties than the rank buffer can hold force index refinement.
+        logits.zero_()
+        logits[:, start + 7] = 1.0
+        logits[:, start + 9] = 1.0 + 2**-23
+        graph.replay()
+        compare(out)
+        # A dead parent and a model-masked legal child have distinct fallback
+        # behavior. W > C also duplicates the best code with a -inf score.
+        logits[:, start + 7 : start + c : 4] = -torch.inf
+        priors[0] = -torch.inf
+        graph.replay()
+        compare(out)
+
+    def test_prepare_prefill(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.assertFalse(prepare_trie_prefill(device, 2047))
+        self.assertFalse(prepare_trie_prefill(device, 2**21 + 1))
+        state = torch.cuda.get_rng_state(device)
+        with patch.dict(_PREFILL_CALIBRATION, clear=True):
+            self.assertTrue(prepare_trie_prefill(device, 151936))
+            with patch.object(_single_beam_trie, "_try_select_prefill") as select:
+                # Return an obviously wrong score to check that calibration
+                # detects a mismatch for a new V and caches a rejection.
+                select.return_value.cum_logprobs = torch.zeros(2, device=device)
+                self.assertTrue(prepare_trie_prefill(device, 151936))
+                select.assert_not_called()
+                self.assertFalse(prepare_trie_prefill(device, 151937))
+                self.assertTrue(select.called)
+                select.reset_mock()
+                self.assertFalse(prepare_trie_prefill(device, 151937))
+                select.assert_not_called()
+        self.assertTrue(torch.equal(state, torch.cuda.get_rng_state(device)))
+
+    def test_prefill(self):
+        self._check_root(8192, [2000, 19])
+        self._check_root(256, [1800, 37])
+        self._check_root(256, [1800], final=True, empty=True)
+        self._check_root(256, [128, 17], vocab_size=128257)
+
+    def _check(self, depth, widths, c, *, sparse=False, subset=False, tiles=1187):
+        # K1 retains requests in other chunks and at other depths.
+        # Neither the leaders nor the tails in this launch need be adjacent.
         w = sum(widths)
-        physical = w + (4 if subset else 0)
+        physical = w + 4 * int(subset)
         leaders = len(widths) + int(subset)
         leader_rows = []
         tail_starts = []
         tail = 0
         for i, width in enumerate(widths):
-            leader_rows.append(i + int(subset and i > 0))
+            leader_rows.append(i + (int(subset) if i > 0 else 0))
             tail_starts.append(tail)
             tail += width - 1
             if subset and i == 0:
-                tail += 3
+                tail += 3 * int(subset)
         device = torch.device("cuda", torch.cuda.current_device())
         gen = torch.Generator(device=device).manual_seed(72)
         final = depth == 2
@@ -71,7 +197,7 @@ class TestSingleBeamTrie(CustomTestCase):
         self.assertIsNotNone(meta)
         z = torch.randn((physical, c), device=device, generator=gen)
         prior = torch.randn(w, device=device, generator=gen)
-        pairs = torch.rand((physical, 1187, 2), device=device, generator=gen)
+        pairs = torch.rand((physical, tiles, 2), device=device, generator=gen)
         pairs[..., 1].mul_(127).add_(1)
         stats = pairs.view(torch.int64).squeeze(-1)
         table = torch.arange((w + 3) * 8, device=device, dtype=torch.int32).view(-1, 8)
@@ -112,26 +238,7 @@ class TestSingleBeamTrie(CustomTestCase):
                 tail_normalizer=norm[leaders:],
                 req_to_token=None if final else ref_table,
             )
-            self.assertEqual(out.offsets, ref.offsets)
-            self.assertEqual(out.row_offsets, ref.row_offsets)
-            for name in (
-                "tokens",
-                "parent_idx",
-                "cum_logprobs",
-                "prefix_codes",
-                "old_kv",
-                "new_kv",
-            ):
-                actual, expected = getattr(out, name), getattr(ref, name)
-                if expected is None:
-                    self.assertIsNone(actual)
-                else:
-                    self.assertTrue(
-                        torch.equal(
-                            actual.view(torch.uint8), expected.view(torch.uint8)
-                        ),
-                        name,
-                    )
+            self._assert_selection(out, ref)
             self.assertTrue(torch.equal(table, ref_table))
 
         # Non-adjacent K1 views must fall back before modifying KV.
@@ -219,6 +326,11 @@ class TestSingleBeamTrie(CustomTestCase):
         self._check(1, [2000, 32], 8192, subset=True)
         self._check(2, [1800, 19], 256, subset=True)
         self._check(2, [1800, 23], 8192, sparse=True, subset=True)
+
+    def test_variable_tiles_and_late_leaders(self):
+        self._check(1, [64, 19], 256, subset=10, tiles=1002)
+        self._check(2, [49, 21], 256, subset=8, tiles=1188)
+        self._check(2, [43, 13], 8192, sparse=True, subset=9, tiles=2000)
 
     def test_rejects_understated_csr_stride(self):
         # A row of 33 children would write into the next row if max_children

@@ -39,7 +39,7 @@ struct TrieParams {
   uint32_t* state;
   int32_t* codes;
   int64_t pitch;
-  int32_t c, row_stride, key_stride, token_start, mode;
+  int32_t c, row_stride, key_stride, token_start, mode, tiles;
   TrieGroup groups[kMaxGroups];
 };
 
@@ -68,6 +68,27 @@ SGL_DEVICE int32_t padding_slot(const int32_t* slots, int32_t degree, int32_t j)
   return lo + j;
 }
 
+// One block ranks 32 packed keys, with eight lanes per key. Only the
+// first lane of each in-range winner commits the output.
+template <int kLimit = kBins>
+SGL_DEVICE int32_t rank_trie_winner(const Key* winners, uint32_t kept, int32_t width, Shared& s, Key& mine) {
+  const int32_t t = threadIdx.x;
+  if (32 * blockIdx.x >= kept) return -1;
+  for (int i = t; i < kLimit; i += kBlock)
+    s.order[i] = i < kept ? winners[i] : 0;
+  __syncthreads();
+  const int32_t item = blockIdx.x * 32 + t / 8;
+  mine = s.order[item];
+  int32_t rank = 0;
+#pragma unroll 4
+  for (int j = t % 8; j < kLimit; j += 8)
+    rank += s.order[j] > mine;
+#pragma unroll
+  for (int d = 1; d < 8; d *= 2)
+    rank += __shfl_xor_sync(0xffffffffu, rank, d);
+  return t % 8 || item >= kept || rank >= width ? -1 : rank;
+}
+
 template <bool kFinal, bool kSparse>
 __global__ __launch_bounds__(kBlock, 4) void single_trie_kernel(const __grid_constant__ TrieParams p) {
   static_assert(!kSparse || kFinal);
@@ -92,7 +113,7 @@ __global__ __launch_bounds__(kBlock, 4) void single_trie_kernel(const __grid_con
   for (int32_t row = blockIdx.x; row < w; row += gridDim.x) {
     // K1 stores all leaders first. Candidate indices stay local to the request
     // even when this launch covers only a subset of the model batch.
-    const int32_t input = row ? g.tail + row - 1 : g.leader;
+    const int32_t input = beam_input_row(g, row);
     const int32_t beam = g.offset + row;
     const int32_t parent = parent_index<kFinal, kSparse>(p, g, row);
     const int32_t start = p.ptr[parent], degree = p.ptr[parent + 1] - start;
@@ -104,7 +125,7 @@ __global__ __launch_bounds__(kBlock, 4) void single_trie_kernel(const __grid_con
       s.offset = atomicAdd(state, static_cast<uint32_t>(count));
       if constexpr (!kFinal) p.old_kv[beam] = p.table[g.kv_rows[row] * p.pitch + g.kv_start];
     }
-    const float2 norm = reduce_row(p.stats + input * kNumTiles, s.warp, p.mode);
+    const float2 norm = reduce_row(p.stats + input * p.tiles, s.warp, p.mode, p.tiles);
     const int32_t base = s.offset;
     for (int32_t i = t; i < count; i += kBlock) {
       uint32_t key = neg;
@@ -135,22 +156,9 @@ __global__ __launch_bounds__(kBlock, 4) void single_trie_kernel(const __grid_con
   publish(s, state + 2);
   const uint32_t kept = select_topk(grid, keys, winners, state, -1, w, s);
 
-  // One block ranks 32 packed keys, with eight lanes per key. Only ranks
-  // strictly below width commit an output and a KV slot.
-  if (32 * blockIdx.x >= kept) return;
-  for (int i = t; i < kBins; i += kBlock)
-    s.order[i] = i < kept ? winners[i] : 0;
-  __syncthreads();
-  const int32_t item = blockIdx.x * 32 + t / 8;
-  const Key mine = s.order[item];
-  int32_t rank = 0;
-#pragma unroll 4
-  for (int j = t % 8; j < kBins; j += 8)
-    rank += s.order[j] > mine;
-#pragma unroll
-  for (int d = 1; d < 8; d *= 2)
-    rank += __shfl_xor_sync(0xffffffffu, rank, d);
-  if (t % 8 || item >= kept || rank >= w) return;
+  Key mine;
+  const int32_t rank = rank_trie_winner(winners, kept, w, s, mine);
+  if (rank < 0) return;
   const uint32_t key = mine >> 32;
   const int32_t flat = static_cast<int32_t>(~static_cast<uint32_t>(mine));
   const int32_t row = flat / p.row_stride;
@@ -213,10 +221,12 @@ bool launch_trie(
   SymbolicSize rows{"input_rows"}, width{"beam_rows"}, codebook{"codebook"}, entries{"entries"};
   TensorMatcher({rows, codebook}).with_dtype<float>().with_device<kDLGPU>(device).verify(logits);
   const auto n = rows.unwrap(), c = codebook.unwrap();
-  CHECK_HOST(c > 0 && c <= 8192 && n > 0 && n <= INT32_MAX / c && n <= INT32_MAX / kNumTiles);
+  CHECK_HOST(c > 0 && c <= 8192 && n > 0 && n <= INT32_MAX / c);
   CHECK_HOST(0 <= mode && mode < 27 && token_start >= 0 && token_start <= INT32_MAX - c);
   CHECK_HOST(row_stride > 0 && row_stride <= 16384);
-  TensorMatcher({rows, kNumTiles}).with_dtype<int64_t>().with_device(device).ensure_alignment(8).verify(stats);
+  SymbolicSize tiles{"tiles"};
+  TensorMatcher({rows, tiles}).with_dtype<int64_t>().with_device(device).ensure_alignment(8).verify(stats);
+  CHECK_HOST(tiles.unwrap() > 0 && n <= INT32_MAX / tiles.unwrap());
   TensorMatcher({width}).with_dtype<float>().with_device(device).verify(scores);
   TensorMatcher({width}).with_dtype<int64_t>().with_device(device).verify(tokens).verify(parents);
   TensorMatcher({entries}).with_dtype<int32_t>().with_device(device).verify(children);
@@ -310,12 +320,11 @@ bool launch_trie(
   p.row_stride = row_stride;
   p.token_start = token_start;
   p.mode = mode;
+  p.tiles = static_cast<int32_t>(tiles.unwrap());
 
   constexpr auto kernel = single_trie_kernel<kFinal, kSparse>;
   const auto dev = device.unwrap();
-  const auto blocks = init_once(dev.device_id, [=]() {
-    return std::min(capacity(kernel, dev), static_cast<int32_t>(4 * runtime::get_sm_count(dev.device_id)));
-  });
+  const auto blocks = init_once(dev.device_id, [=]() { return capacity(kernel, dev); });
   const int32_t per_group = blocks / groups;
   if (per_group < kBins / 32) return false;
   LaunchKernel(dim3(per_group, groups), kBlock, dev).enable_cooperative()(kernel, p);

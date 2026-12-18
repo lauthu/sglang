@@ -1,28 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM120 cooperative selection from the model batch's projection and tile stats."""
+"""Cooperative selection from the model batch's projection and tile stats."""
 
 from __future__ import annotations
 
+import logging
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import msgspec
 import torch
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, make_cpp_args
 from sglang.kernels.ops.sampling._single_beam import (
     MAX_GROUPS,
-    NUM_TILES,
     get_reduction_mode,
     group_tensors,
     load_single_beam_jit,
     projection_pair,
+    supported_arch,
     valid,
 )
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
+
+logger = logging.getLogger(__name__)
 
 _Csr = tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
 
@@ -74,13 +77,16 @@ def build_single_trie_metadata(
 ) -> _TrieMetadata | None:
     """Compact one immutable, validated trie level once, before serving."""
     c = codebook_size
-    if not (1 < c <= 8192) or (child_masks is None) == (sparse_csr is None):
+    root = child_masks is not None and child_masks.shape == (1, c)
+    if (child_masks is None) == (sparse_csr is None) or not 1 < c <= (
+        16384 if root else 8192
+    ):
         return None
     source = child_masks if child_masks is not None else sparse_csr[0]
     if (
         not source.is_cuda
         or source.device.index != torch.cuda.current_device()
-        or not current_arch().is_sm(12, 0)
+        or not supported_arch()
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
@@ -121,7 +127,7 @@ def build_single_trie_metadata(
         if (
             source.dtype != torch.bool
             or not source.is_contiguous()
-            or source.shape not in ((c, c), (c * c, c))
+            or source.shape not in ((1, c), (c, c), (c * c, c))
             or source.numel() > 8192**2
         ):
             return None
@@ -134,6 +140,10 @@ def build_single_trie_metadata(
         children = torch.cat(
             [m.nonzero(as_tuple=True)[1].int() for m in source.split(chunk)]
         )
+        if root:
+            # A root is one row. Append masked codes in physical order so
+            # D0 can read precisely the first W - degree padding slots.
+            children = torch.cat([children, (~source[0]).nonzero().flatten().int()])
         slots = rank = None
     return _TrieMetadata(
         source, sparse_csr, ptr, children, slots, rank, c, stride, max_degree
@@ -151,18 +161,176 @@ def _trie_module(final: bool, sparse: bool):
     )
 
 
+@cache_once
+def _trie_prefill_module():
+    return load_single_beam_jit(
+        "single_beam_trie_prefill",
+        cuda_files=["sampling/single_beam_trie_prefill.cuh"],
+        cuda_wrappers=[("select", "single_beam::launch_trie_prefill")],
+    )
+
+
+_PREFILL_CALIBRATION: dict[tuple[torch.device, int], bool] = {}
+
+
+def _supports_prefill_tree(device: torch.device, vocab_size: int) -> bool:
+    if not 2048 <= vocab_size <= 2**21:
+        return False
+    props = torch.cuda.get_device_properties(device)
+    blocks = props.multi_processor_count * (
+        props.max_threads_per_multi_processor // 512
+    )
+    return vocab_size <= 255 * 512 or (vocab_size + 8191) // 8192 <= blocks
+
+
+def _probe_trie_prefill(device: torch.device, vocab_size: int) -> bool:
+    # No model data or catalog is needed. The only valid code has logit and
+    # prior zero, so the first returned score exposes the entire LSE, before
+    # subtraction from a nonzero logit can hide rounding differences.
+    mask = torch.tensor([[True, False]], device=device)
+    metadata = build_single_trie_metadata(codebook_size=2, child_masks=mask)
+    if metadata is None:
+        return False
+    gen = torch.Generator(device=device).manual_seed(1218)
+    prior = torch.zeros(1, device=device, dtype=torch.float32)
+    matches = []
+    # Bound temporary logits to 16 MiB. Include both ordinary rows and rows
+    # whose exp sum is near one, where log rounding hides fewer differences.
+    chunk = min(8, (4 << 20) // vocab_size)
+    for first in range(0, 16, chunk):
+        x = torch.randn(
+            (min(chunk, 16 - first), vocab_size),
+            device=device,
+            dtype=torch.float32,
+            generator=gen,
+        )
+        if first >= 8:
+            x.sub_(math.log(vocab_size) + 1)
+        x[1::2, ::7] = -torch.inf
+        x[:, 0] = 0
+        for i in range(len(x)):
+            # Exactly the same 256-thread tree and JIT instantiation as D0.
+            # Beam width only affects candidate selection and output ranking.
+            out = _try_select_prefill(metadata, x, [i], [2], prior, 0, False)
+            if out is None:
+                return False
+            ref = prior - torch.logsumexp(x[i : i + 1], dim=-1)
+            matches.append(
+                out.cum_logprobs[:1].view(torch.int32) == ref.view(torch.int32)
+            )
+    return bool(torch.cat(matches).all().item())
+
+
+def prepare_trie_prefill(device: torch.device, vocab_size: int) -> bool:
+    """Admit D0 only when its FP32 reduction matches this PyTorch installation."""
+    if (
+        not isinstance(device, torch.device)
+        or device.type != "cuda"
+        or not isinstance(vocab_size, int)
+    ):
+        return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if device.index != torch.cuda.current_device():
+        return False
+    key = device, vocab_size
+    if key not in _PREFILL_CALIBRATION:
+        if (
+            not supported_arch()
+            or torch.cuda.is_current_stream_capturing()
+            or not _supports_prefill_tree(device, vocab_size)
+        ):
+            return False
+        try:
+            _PREFILL_CALIBRATION[key] = _probe_trie_prefill(device, vocab_size)
+        except (OSError, RuntimeError) as exc:
+            logger.warning("Could not calibrate trie prefill on %s: %s", device, exc)
+            _PREFILL_CALIBRATION[key] = False
+    return _PREFILL_CALIBRATION[key]
+
+
+def _try_select_prefill(
+    metadata,
+    leader_logits,
+    leader_rows,
+    beam_widths,
+    cum_logprobs,
+    token_start,
+    final,
+):
+    device = leader_logits.device
+    c = metadata.codebook_size
+    groups = len(beam_widths)
+    rows, columns = leader_logits.shape
+    if (
+        metadata.source.shape != (1, c)
+        or not valid(leader_logits, device, torch.float32, (rows, columns))
+        or rows * columns >= 2**31
+        or columns == c
+        or columns < token_start + c
+    ):
+        return None
+    offsets = [0]
+    layout = []
+    for width, leader in zip(beam_widths, leader_rows, strict=True):
+        if not (1 < width <= 2048 and 0 <= leader < rows):
+            return None
+        offsets.append(offsets[-1] + width)
+        layout.extend((width, leader))
+    priors = group_tensors(cum_logprobs, [1] * groups, device, torch.float32)
+    if priors is None:
+        return None
+    module = _trie_prefill_module()
+    if module is None:
+        return None
+    from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
+
+    w = offsets[-1]
+    try:
+        out = CuteTrieSelection(
+            tokens=leader_logits.new_empty((w,), dtype=torch.int64),
+            parent_idx=leader_logits.new_empty((w,), dtype=torch.int64),
+            cum_logprobs=leader_logits.new_empty((w,)),
+            prefix_codes=(
+                None if final else leader_logits.new_empty((w, 1), dtype=torch.int64)
+            ),
+            old_kv=None,
+            new_kv=None,
+            offsets=offsets,
+            row_offsets=list(range(groups + 1)),
+        )
+        scratch = out.tokens.new_empty((groups * (2 + 4 * 2048 + c + 256),))
+    except torch.cuda.OutOfMemoryError:
+        return None
+    ok = module.select(
+        leader_logits,
+        priors,
+        metadata.children,
+        metadata.source.view(torch.uint8),
+        out.tokens,
+        out.parent_idx,
+        out.cum_logprobs,
+        out.prefix_codes,
+        scratch,
+        metadata.max_degree,
+        layout,
+        token_start,
+    )
+    return out if ok else None
+
+
 def try_select_single_trie(
     *,
     metadata: _TrieMetadata | None,
     leader_logits: torch.Tensor,
-    leader_tile_stats: torch.Tensor,
+    leader_tile_stats: torch.Tensor | None = None,
     leader_rows: Sequence[int],
-    tail_logits: torch.Tensor | None,
-    tail_tile_stats: torch.Tensor | None,
-    tail_starts: Sequence[int] | None,
+    tail_logits: torch.Tensor | None = None,
+    tail_tile_stats: torch.Tensor | None = None,
+    tail_starts: Sequence[int] | None = None,
     beam_widths: Sequence[int],
     cum_logprobs: torch.Tensor | Sequence[torch.Tensor],
-    prefix_codes: torch.Tensor | Sequence[torch.Tensor],
+    prefix_codes: torch.Tensor | Sequence[torch.Tensor] | None = None,
     depth: int,
     codebook_size: int,
     token_start: int,
@@ -176,8 +344,8 @@ def try_select_single_trie(
 ) -> CuteTrieSelection | None:
     """Return None before modifying KV on unsupported layouts.
 
-    Supports SM120 groups of 2..2048 beams each, FP32 compact logits, packed
-    statistics for 151936 tokens, dense D1 with one KV slot or final D2.
+    D0 uses full FP32 logits calibrated by prepare_trie_prefill. D1
+    (one KV slot) and final D2 read packed statistics directly from K1.
     """
     device = leader_logits.device
     c = codebook_size
@@ -187,17 +355,51 @@ def try_select_single_trie(
         or metadata.codebook_size != c
         or metadata.source.device != device
         or device.index != torch.cuda.current_device()
-        or (depth, final, kv_len) not in ((1, False, 1), (2, True, 0))
         or not 1 <= groups <= MAX_GROUPS
         or len(leader_rows) != groups
+        or leader_logits.ndim != 2
+        or groups > leader_logits.shape[0]
+        or not 0 <= token_start <= 2**31 - 1 - c
+    ):
+        return None
+    if depth == 0:
+        if (
+            child_masks is not metadata.source
+            or sparse_csr is not None
+            or not _PREFILL_CALIBRATION.get((device, leader_logits.shape[1]), False)
+            or any(
+                t is not None
+                for t in (
+                    leader_tile_stats,
+                    tail_logits,
+                    tail_tile_stats,
+                    tail_starts,
+                    req_to_token,
+                    kv_rows,
+                    kv_starts,
+                )
+            )
+            or kv_len
+        ):
+            return None
+        return _try_select_prefill(
+            metadata,
+            leader_logits,
+            leader_rows,
+            beam_widths,
+            cum_logprobs,
+            token_start,
+            final,
+        )
+    if (
+        (depth, final, kv_len) not in ((1, False, 1), (2, True, 0))
         or tail_starts is None
         or len(tail_starts) != groups
         or tail_logits is None
-        or leader_logits.ndim != 2
         or tail_logits.ndim != 2
-        or groups > leader_logits.shape[0]
         or leader_tile_stats is None
-        or leader_tile_stats.shape != (len(leader_logits), NUM_TILES)
+        or leader_tile_stats.ndim != 2
+        or leader_tile_stats.shape[0] != len(leader_logits)
     ):
         return None
     sparse = sparse_csr is not None
@@ -235,7 +437,8 @@ def try_select_single_trie(
         offsets.append(offsets[-1] + width)
         layout.extend((width, leader, leaders + tail, 0 if final else kv_starts[i]))
     w = offsets[-1]
-    if w > rows:
+    tiles = leader_tile_stats.shape[1]
+    if w > rows or tiles == 0 or rows * max(c, tiles) >= 2**31:
         return None
 
     priors = group_tensors(cum_logprobs, beam_widths, device, torch.float32)
@@ -261,11 +464,11 @@ def try_select_single_trie(
             return None
     logits = projection_pair(leader_logits, tail_logits, rows, c, torch.float32, device)
     stats = projection_pair(
-        leader_tile_stats, tail_tile_stats, rows, NUM_TILES, torch.int64, device
+        leader_tile_stats, tail_tile_stats, rows, tiles, torch.int64, device
     )
     if logits is None or stats is None:
         return None
-    mode = get_reduction_mode(device, False)
+    mode = get_reduction_mode(device, False, tiles)
     if mode is None:
         return None
     module = _trie_module(final, sparse)
@@ -273,16 +476,6 @@ def try_select_single_trie(
         return None
     from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
 
-    out = CuteTrieSelection(
-        tokens=prefixes[0].new_empty((w,)),
-        parent_idx=prefixes[0].new_empty((w,)),
-        cum_logprobs=priors[0].new_empty((w,)),
-        prefix_codes=None if final else prefixes[0].new_empty((w, 2)),
-        old_kv=None if final else req_to_token.new_empty((w, 1)),
-        new_kv=None if final else req_to_token.new_empty((w, 1)),
-        offsets=offsets,
-        row_offsets=offsets,
-    )
     # The first ceil(width / lower) rows may add up to "lower" padding
     # keys each, strictly fewer than 2 * width in total. Only the CSR code
     # lookup table still needs one int32 per original physical slot.
@@ -291,6 +484,16 @@ def try_select_single_trie(
     if sparse:
         words += w * metadata.stride // 2
     try:
+        out = CuteTrieSelection(
+            tokens=prefixes[0].new_empty((w,)),
+            parent_idx=prefixes[0].new_empty((w,)),
+            cum_logprobs=priors[0].new_empty((w,)),
+            prefix_codes=None if final else prefixes[0].new_empty((w, 2)),
+            old_kv=None if final else req_to_token.new_empty((w, 1)),
+            new_kv=None if final else req_to_token.new_empty((w, 1)),
+            offsets=offsets,
+            row_offsets=offsets,
+        )
         scratch = prefixes[0].new_empty((words,))
     except torch.cuda.OutOfMemoryError:
         return None

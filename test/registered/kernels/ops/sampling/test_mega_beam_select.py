@@ -767,7 +767,13 @@ class TestMegaBeamSelect(CustomTestCase):
         for stats in (vocab_stats, trie_stats):
             got = cum + ((maxima - stats[:2, 0]) - stats[:2, 1])
             self.assertEqual(got.argmax().item(), ref.argmax().item())
-            torch.testing.assert_close(got, ref, atol=1e-6, rtol=0)
+            # A common shift must leave the relative normalizer bit-identical.
+            # On SM100 the original projection rounds both rows 1.43e-6
+            # away from ATen. Check the shift independently of that offset.
+            self.assertTrue(torch.equal(stats[:2, 0], maxima))
+            self.assertTrue(torch.equal(stats[0, 1], stats[1, 1]))
+            sm100 = torch.cuda.get_device_capability() == (10, 0)
+            torch.testing.assert_close(got, ref, atol=2e-6 if sm100 else 1e-6, rtol=0)
 
     def test_vocab_compile_cache_stays_constant_across_128_kv_steps(self):
         """Advancing `kv_len` across 128 decode steps must reuse a single compiled bookend

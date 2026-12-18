@@ -127,24 +127,43 @@ SGL_DEVICE void choose(const uint32_t* hist, uint32_t need, Shared& s) {
   __syncthreads();
 }
 
+// The native vocabulary path ranks logits within each parent before
+// normalization. Different raw logits can have identical rounded scores.
+struct RawOrder {
+  uint32_t* values;
+  uint32_t* winners;
+  int row_size;
+};
+
+SGL_DEVICE Key raw_key(uint32_t raw, Key k) {
+  return (Key(raw) << 32) | static_cast<uint32_t>(k);
+}
+
 // state contains the compact length, the winner count (initially zero), and
 // six histograms. The producer computes the first histogram while generating
 // keys. All blocks in a segment must reach this point, including blocks with no inputs.
 // Returns an unsorted superset of the top w containing at most kBins keys.
-template <int kMinPass = 2>
-SGL_DEVICE uint32_t
-select_topk(Segment& grid, const Key* keys, Key* winners, uint32_t* state, int32_t n, uint32_t w, Shared& s) {
+template <int kMinPass = 2, bool kNative = false>
+SGL_DEVICE uint32_t select_topk(
+    Segment& grid,
+    const Key* keys,
+    Key* winners,
+    uint32_t* state,
+    int32_t n,
+    uint32_t w,
+    Shared& s,
+    RawOrder raw = {}) {
   const int first = blockIdx.x * kBlock + threadIdx.x, stride = gridDim.x * kBlock;
   grid.sync();
   if (n < 0) n = static_cast<int32_t>(state[0]);
 
   uint32_t need = w, kept = w;
   Key cutoff = 0;
-  // Descend through the sortable score, then the inverted flat index if the
-  // boundary tie is too big. Unique indices guarantee termination at 64 bits.
+  // Stop at the full score for native logits. Other paths break ties
+  // directly by the inverted flat index.
   constexpr int shifts[] = {53, 42, 32, 21, 10, 0};
 #pragma unroll 1
-  for (int pass = 0; pass < 6; ++pass) {
+  for (int pass = 0; pass < (kNative ? 3 : 6); ++pass) {
     const int shift = shifts[pass];
     uint32_t* h = state + 2 + pass * kBins;
     if (pass) {
@@ -165,11 +184,69 @@ select_topk(Segment& grid, const Key* keys, Key* winners, uint32_t* state, int32
     kept = w - need + s.equal;
     if (pass + 1 >= kMinPass && kept <= kBins) break;
   }
+  Key row_top = 0, raw_cutoff = 0;
+  if constexpr (kNative) {
+    // Only a boundary tie exceeding the winner buffer needs more passes.
+    // First isolate one parent. Its contiguous range [cutoff, row_top]
+    // is the only part of the global ordering that needs the raw key.
+    if (kept > kBins) {
+      uint32_t* h = state + 2 + 3 * kBins;
+      reset_hist(s);
+      for (int i = first; i < n; i += stride) {
+        const Key k = keys[i];
+        if (k >> 32 == cutoff >> 32) {
+          const uint32_t parent = ~static_cast<uint32_t>(k) / raw.row_size;
+          atomicAdd(s.hist + (255 - parent), 1u);
+        }
+      }
+      publish(s, h);
+      grid.sync();
+      choose(h, need, s);
+      need = s.need;
+      kept = w - need + s.equal;
+      row_top = cutoff | ~((255u - s.digit) * raw.row_size);
+      cutoff = row_top - (raw.row_size - 1);
+
+      // Within that parent, use descending raw logit and ascending index.
+      // Recycle earlier score histograms only on this deep tie path.
+#pragma unroll 1
+      for (int pass = 0; pass < 6 && kept > kBins; ++pass) {
+        h = state + 2 + ((pass + 4) % 6) * kBins;
+        if (pass >= 2) {
+          for (int i = first; i < kBins; i += stride)
+            h[i] = 0;
+          grid.sync();
+        }
+        reset_hist(s);
+        const int shift = shifts[pass];
+        const int previous = pass ? shifts[pass - 1] : 64;
+        const Key mask = pass ? ~Key(0) << previous : 0;
+        const uint32_t digit_mask = (1u << (previous - shift)) - 1;
+        for (int i = first; i < n; i += stride) {
+          const Key k = keys[i];
+          if (k < cutoff || k > row_top) continue;
+          const Key x = raw_key(raw.values[i], k);
+          if ((x & mask) == raw_cutoff) atomicAdd(s.hist + ((x >> shift) & digit_mask), 1u);
+        }
+        publish(s, h);
+        grid.sync();
+        choose(h, need, s);
+        raw_cutoff |= Key(s.digit) << shift;
+        need = s.need;
+        kept = w - need + s.equal;
+      }
+    }
+  }
   for (int i = first; i < n; i += stride) {
     const Key k = keys[i];
-    if (k >= cutoff) {
-      const uint32_t pos = atomicAdd(state + 1, 1u);
-      if (pos < kept) winners[pos] = k;
+    if (k < cutoff) continue;
+    if constexpr (kNative) {
+      if (k <= row_top && raw_key(raw.values[i], k) < raw_cutoff) continue;
+    }
+    const uint32_t pos = atomicAdd(state + 1, 1u);
+    if (pos < kept) {
+      winners[pos] = k;
+      if constexpr (kNative) raw.winners[pos] = raw.values[i];
     }
   }
   grid.sync();

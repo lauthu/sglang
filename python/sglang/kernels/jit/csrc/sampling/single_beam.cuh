@@ -13,6 +13,13 @@ namespace sglang::single_beam {
 constexpr int kNumTiles = 1187;
 constexpr int kReductionThreads = 256;
 
+// Input rows are in K1 order, with all leaders followed by member tails.
+// Output offsets are local to this launch, even for non-adjacent requests.
+template <typename Group>
+SGL_DEVICE int32_t beam_input_row(const Group& g, int32_t row) {
+  return row == 0 ? g.leader : g.tail + (row - 1);
+}
+
 template <typename Kernel>
 int32_t capacity(Kernel kernel, DLDevice device) {
   int supported;
@@ -44,14 +51,20 @@ SGL_DEVICE float2 butterfly(float2 v, int mode) {
   return v;
 }
 
+template <int Tiles = 0>
+SGL_DEVICE float2 reduce_lane(const float2* __restrict__ stats, int mode, int tiles = Tiles) {
+  float2 v = make_float2(-CUDART_INF_F, 0.f);
+#pragma unroll(Tiles == 0 ? 1 : (Tiles + kReductionThreads - 1) / kReductionThreads)
+  for (int i = threadIdx.x; i < tiles; i += kReductionThreads)
+    v = merge_pair(v, stats[i], mode);
+  return v;
+}
+
 // All 256 threads participate. The caller supplies scratch for eight warps.
-SGL_DEVICE float2 reduce_row(const float2* __restrict__ stats, float2* warp, int mode) {
+SGL_DEVICE float2 reduce_row(const float2* __restrict__ stats, float2* warp, int mode, int tiles = kNumTiles) {
   const int t = threadIdx.x;
   const float2 empty = make_float2(-CUDART_INF_F, 0.f);
-  float2 v = empty;
-#pragma unroll
-  for (int i = t; i < kNumTiles; i += kReductionThreads)
-    v = merge_pair(v, stats[i], mode % 3);
+  float2 v = tiles == kNumTiles ? reduce_lane<kNumTiles>(stats, mode % 3) : reduce_lane(stats, mode % 3, tiles);
   v = butterfly<5>(v, mode / 3 % 3);
   if (t % 32 == 0) warp[t / 32] = v;
   __syncthreads();

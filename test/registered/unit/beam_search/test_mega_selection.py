@@ -24,7 +24,9 @@ from sglang.srt.beam_search.batch_tail import BeamTail, BeamTailEntry
 from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.beam_search.fork import remap_kv_mapping
-from sglang.srt.beam_search.forward_inputs import asks_logits_in_lm_head_dtype
+from sglang.srt.beam_search.forward_inputs import (
+    asks_logits_in_lm_head_dtype,
+)
 from sglang.srt.beam_search.joint_select import FinalSelect
 from sglang.srt.beam_search.logits_capture import (
     BeamLogitsCapture,
@@ -33,6 +35,8 @@ from sglang.srt.beam_search.logits_capture import (
 from sglang.srt.beam_search.mega_selection import (
     MegaBeamSelector,
     MegaVocabBeamSelector,
+    _prepare_single_kernel,
+    _uses_tiled_vocab_head,
     defer_mega_merge,
 )
 from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
@@ -303,7 +307,16 @@ class TestMegaSelection(CustomTestCase):
                     envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega),
                 ):
                     out = compute_beam_trie_logits(processor, hidden, lm_head, metadata)
-                    scores = out.logits[:2, 0] - out.normalizer[:2].sum(dim=1)
+                    normalizer = out.normalizer
+                    if normalizer is None:
+                        from sglang.kernels.ops.gemm.trie_head_projection import (
+                            merge_tile_stats,
+                        )
+
+                        normalizer = merge_tile_stats(
+                            out.tile_stats, pack_tile_max=False
+                        )
+                    scores = out.logits[:2, 0] - normalizer[:2].sum(dim=1)
                     self.assertEqual(scores.argmax().item(), 1)
                     torch.testing.assert_close(scores, expected, atol=5e-6, rtol=0)
 
@@ -362,8 +375,8 @@ class TestMegaSelection(CustomTestCase):
             self.assertEqual(pending.old_mapping.shape, (2, i + 1))
 
     def test_batched_vocab_decode_groups_kv_lengths_and_routes_stops(self):
-        if torch.cuda.get_device_capability() != (12, 0):
-            self.skipTest("Cooperative decode requires SM120")
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
+            self.skipTest("Cooperative decode requires SM90, SM100 or SM120")
         from sglang.kernels.ops.sampling import _single_beam_vocab
 
         widths, depths = (2, 3, 3), (1, 2, 1)
@@ -374,6 +387,8 @@ class TestMegaSelection(CustomTestCase):
             envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
         ):
             coord._mega_selector = MegaVocabBeamSelector(151936)
+            # This fixture explicitly supplies tiled K1 outputs on every SM.
+            coord._mega_selector._single_ready = _prepare_single_kernel(151936)
         # K1 rows are [A0 B0 C0 A1 B1 B2 C1 C2]. A1 finishes on token
         # 13 and both A survivors come from A0. B and C reverse their rows.
         groups = [r.beam_group for r in batch.reqs]
@@ -428,11 +443,131 @@ class TestMegaSelection(CustomTestCase):
         self.assertEqual(first.fin_tokens[0].item(), 13)
         self.assertEqual(first.fin_parent_idx[0].item(), 1)
 
-    def test_batched_decode_follows_mega(self):
-        from sglang.kernels.arch import current_arch
+    def test_large_batch_preserves_k1_rows_and_partial_fallback(self):
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
+            self.skipTest("Cooperative selection requires SM90, SM100 or SM120")
+        from sglang.kernels.ops.sampling import _single_beam_vocab
 
-        if not current_arch().is_sm(12, 0):
-            self.skipTest("Cooperative decode requires SM120")
+        n, width, vocab = 10, 33, 32008
+        coord, batch = _decode_batch(None, (width,) * n, (1, 2) * (n // 2))
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+            envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
+        ):
+            coord._mega_selector = MegaVocabBeamSelector(vocab)
+        logits = torch.zeros((width * n, vocab), dtype=torch.bfloat16, device="cuda")
+        rows = torch.arange(width * n, device="cuda")
+        logits[rows, rows] = 8
+        padded = torch.nn.functional.pad(logits.float(), (0, 120), value=-torch.inf)
+        tiles = padded.view(width * n, -1, 128)
+        maxima = tiles.amax(-1)
+        sums = (tiles - maxima.unsqueeze(-1)).exp().sum(-1)
+        capture = BeamLogitsCapture(
+            leader_logits=logits[:n],
+            tail_logits=logits[n:],
+            projection_tile_stats=torch.stack((maxima, sums), dim=-1)
+            .view(torch.int64)
+            .squeeze(-1),
+        )
+        launch = _single_beam_vocab.try_select_single_vocab
+        accepted = []
+
+        def declining_launch(**kwargs):
+            leaders = kwargs["leader_rows"]
+            if len(leaders) > 4 or 8 in leaders:
+                return None
+            self.assertIs(kwargs["leader_logits"], capture.leader_logits)
+            self.assertTrue(kwargs["native_decode"])
+            accepted.extend(leaders)
+            return launch(**kwargs)
+
+        with patch.object(
+            _single_beam_vocab, "try_select_single_vocab", side_effect=declining_launch
+        ):
+            coord.select_and_relay_decode(batch, SimpleNamespace(beam=capture))
+        self.assertEqual(accepted, [0, 2, 4, 6, 1, 3, 5, 7, 9])
+        for i, req in enumerate(batch.reqs):
+            group = req.beam_group
+            self.assertEqual(group.num_generated, 2 + i % 2)
+            self.assertEqual(len(group.pending_orphans), 1)
+            self.assertCountEqual(
+                coord.future_map.tokens[group.all_rows].tolist(),
+                [i, *range(n + i * (width - 1), n + (i + 1) * (width - 1))],
+            )
+
+    def test_prefill_skips_unready_leaders_and_preserves_relay(self):
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
+            self.skipTest("Cooperative selection requires SM90, SM100 or SM120")
+        from sglang.kernels.ops.sampling import _single_beam_trie, _single_beam_vocab
+
+        widths = (2, 3, 4, 5) * 3
+        gen = torch.Generator(device="cuda").manual_seed(42)
+        logits = torch.randn((len(widths), VOCAB), device="cuda", generator=gen)
+        for trie in (_make_trie(), None):
+            with (
+                envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+                envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
+            ):
+                selector = (
+                    MegaBeamSelector(trie, vocab_size=VOCAB)
+                    if trie
+                    else MegaVocabBeamSelector(VOCAB)
+                )
+            module, fn = (
+                (_single_beam_trie, "try_select_single_trie")
+                if trie
+                else (_single_beam_vocab, "try_select_single_vocab")
+            )
+
+            def run():
+                coord, reqs = _setup(trie, widths, mega_enabled=False)
+                coord._num_live_groups = len(widths)
+                coord._mega_selector = selector
+                for i, req in enumerate(reqs):
+                    req.is_retracted = i == 2
+                    req.finished = lambda: False
+                    if trie is None:
+                        req.beam_group.device_history = False
+                        if i == 0:
+                            req.beam_group.max_new_tokens = 1
+                batch = SimpleNamespace(
+                    reqs=reqs,
+                    beam_tail=None,
+                    forward_iter=4,
+                    forward_mode=ForwardMode.EXTEND,
+                    spec_algorithm=SimpleNamespace(is_none=lambda: True),
+                )
+                out = LogitsProcessorOutput(next_token_logits=logits)
+                capture_pre_sample_logits(batch, batch, out)
+                coord.maybe_select_and_relay(
+                    batch, SimpleNamespace(logits_output=out), chunked_req=reqs[5]
+                )
+                selected = []
+                for i, req in enumerate(reqs):
+                    g = req.beam_group
+                    self.assertEqual(g.num_generated, int(i not in (2, 5)))
+                    if g.num_generated:
+                        sel = g.last_staged_selection()
+                        selected.append(
+                            (
+                                msgspec.structs.asdict(sel),
+                                g.trie_prefix_codes,
+                                req.output_ids,
+                            )
+                        )
+                return selected, coord.future_map.tokens
+
+            with patch.object(selector, "can_fuse_prefill", return_value=False):
+                expected = run()
+            with patch.object(module, fn, wraps=getattr(module, fn)) as launch:
+                actual = run()
+            self.assertEqual(launch.call_count, 2 if trie else 3)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_batched_decode_follows_mega(self):
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
+            self.skipTest("Cooperative decode requires SM90, SM100 or SM120")
         hidden = torch.empty((8 * 2048 + 1, 64), dtype=torch.bfloat16, device="cuda")
         metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE)
 
@@ -453,18 +588,49 @@ class TestMegaSelection(CustomTestCase):
                 self.assertTrue(deferred(codebook=codebook, rows=512))
                 self.assertTrue(deferred(codebook=codebook, rows=8 * 256))
                 self.assertFalse(deferred(codebook=codebook, rows=257))
-                self.assertFalse(deferred(codebook=codebook, rows=9 * 256))
+                self.assertTrue(deferred(codebook=codebook, rows=9 * 256))
             with envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None):
                 self.assertTrue(deferred(rows=257))
-                self.assertFalse(deferred(rows=8 * 256 + 1))
+                self.assertTrue(deferred(rows=8 * 256 + 1))
                 self.assertTrue(deferred(codebook=8192, rows=8 * 2048))
-                self.assertFalse(deferred(codebook=8192, rows=8 * 2048 + 1))
+                self.assertTrue(deferred(codebook=8192, rows=8 * 2048 + 1))
             with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(False):
                 self.assertFalse(deferred())
                 self.assertFalse(deferred(codebook=8192))
+            # The existing tiled head and the native GEMM have different
+            # rounding. This choice affects K1 only, not selector admission.
+            self.assertEqual(
+                _uses_tiled_vocab_head(151936, 8 * 256),
+                torch.cuda.get_device_capability() == (12, 0),
+            )
+            self.assertFalse(_uses_tiled_vocab_head(151936, 9 * 256))
+            self.assertFalse(_uses_tiled_vocab_head(32008, 256))
             with envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(False):
-                self.assertFalse(deferred())
+                self.assertFalse(_uses_tiled_vocab_head(151936, 256))
+                self.assertFalse(
+                    asks_logits_in_lm_head_dtype(
+                        _DenseModelConfig, runs_shared_context_attention=False
+                    )
+                )
                 self.assertTrue(deferred(codebook=8192))
+
+    def test_prefill_is_independent_of_decode_calibration(self):
+        from sglang.kernels.ops.sampling import _single_beam_trie
+
+        trie = _make_trie()
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+            patch(
+                "sglang.srt.beam_search.mega_selection._prepare_single_kernel",
+                return_value=False,
+            ),
+            patch.object(_single_beam_trie, "prepare_trie_prefill", return_value=True),
+            patch.object(
+                _single_beam_trie, "build_single_trie_metadata", return_value=object()
+            ),
+        ):
+            selector = MegaBeamSelector(trie, vocab_size=151936)
+        self.assertEqual(list(selector._single_metadata), [0])
 
     def test_trie_index_oom_preserves_other_depth_and_original_csr(self):
         trie = _make_trie(sparse_level2=True)
@@ -474,8 +640,12 @@ class TestMegaSelection(CustomTestCase):
                 return_value=True,
             ),
             patch(
+                "sglang.kernels.ops.sampling._single_beam_trie.prepare_trie_prefill",
+                return_value=True,
+            ),
+            patch(
                 "sglang.kernels.ops.sampling._single_beam_trie.build_single_trie_metadata",
-                side_effect=[object(), torch.cuda.OutOfMemoryError()],
+                side_effect=[object(), object(), torch.cuda.OutOfMemoryError()],
             ),
         ):
             selector = MegaBeamSelector(trie, vocab_size=151936)
@@ -484,8 +654,8 @@ class TestMegaSelection(CustomTestCase):
         self.assertIs(selector._sparse_level2[2], trie.level2_sparse.values)
 
     def test_batched_trie_mixed_depth_and_partial_fallback(self):
-        if torch.cuda.get_device_capability() != (12, 0):
-            self.skipTest("Cooperative decode requires SM120")
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
+            self.skipTest("Cooperative decode requires SM90, SM100 or SM120")
         from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
         from sglang.kernels.ops.sampling import _single_beam_trie
 
@@ -724,6 +894,7 @@ class TestMegaSelection(CustomTestCase):
                 out_dec = LogitsProcessorOutput(
                     next_token_logits=logits_f,
                     beam_normalizer=norm_f,
+                    beam_tile_stats=head_out.tile_stats,
                 )
                 batch_dec = SimpleNamespace(
                     beam_tail=BeamTail(num_base_rows=len(reqs), entries=entries),
@@ -927,7 +1098,7 @@ class TestMegaSelection(CustomTestCase):
             self.assertEqual(req.beam_group.num_generated, 3)
             self.assertEqual(len(req.beam_group._pending_steps), 3)
 
-    def test_non_trie_vocab_two_stage_pipeline_matches_default(self):
+    def test_non_trie_native_decode_matches_default(self):
         from quack.gemm_interface import gemm_out
 
         def _quack_project(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -965,7 +1136,10 @@ class TestMegaSelection(CustomTestCase):
         ]
 
         def _run_vocab(mega: bool):
-            with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega):
+            with (
+                envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega),
+                envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
+            ):
                 pool = _ReqToTokenPool(len(MIXED_WIDTHS))
 
                 class _VocabCfg:
@@ -1049,25 +1223,20 @@ class TestMegaSelection(CustomTestCase):
                     dummy_ids = torch.zeros(
                         total_decode_rows, dtype=torch.int64, device="cuda"
                     )
-                    if mega:
-                        out_dec = processor(
-                            dummy_ids,
-                            decode_h[tick - 1],
-                            lm_head,
-                            LogitsMetadata(
-                                forward_mode=ForwardMode.DECODE,
-                                logits_in_lm_head_dtype=True,
-                                next_token_logits_buffer=None,
-                            ),
-                        )
-                        # This small test vocabulary uses the original decode selector.
-                        self.assertIsNone(out_dec.beam_normalizer)
-                        self.assertIsNone(out_dec.beam_tile_stats)
-                    else:
-                        logits_d = _quack_project(decode_h[tick - 1], lm_head.weight)
-                        out_dec = LogitsProcessorOutput(
-                            next_token_logits=logits_d, beam_normalizer=None
-                        )
+                    # Compare both selectors on the same model projection.
+                    # The native and CuTe GEMMs can round differently.
+                    out_dec = processor(
+                        dummy_ids,
+                        decode_h[tick - 1],
+                        lm_head,
+                        LogitsMetadata(
+                            forward_mode=ForwardMode.DECODE,
+                            logits_in_lm_head_dtype=True,
+                            next_token_logits_buffer=None,
+                        ),
+                    )
+                    self.assertIsNone(out_dec.beam_normalizer)
+                    self.assertIsNone(out_dec.beam_tile_stats)
                     batch_dec = SimpleNamespace(
                         beam_tail=BeamTail(num_base_rows=len(reqs), entries=entries),
                         forward_mode=ForwardMode.DECODE,
@@ -1085,7 +1254,24 @@ class TestMegaSelection(CustomTestCase):
                     req.beam_group.commit_pending()
                 return coordinator, reqs
 
-        coord_mega, reqs_mega = _run_vocab(mega=True)
+        from sglang.kernels.ops.sampling import _single_beam_vocab
+
+        with patch.object(
+            _single_beam_vocab,
+            "try_select_single_vocab",
+            wraps=_single_beam_vocab.try_select_single_vocab,
+        ) as launch:
+            coord_mega, reqs_mega = _run_vocab(mega=True)
+        if torch.cuda.get_device_capability() in ((9, 0), (10, 0), (12, 0)):
+            # Mixed batches still use the native selector for small top-k.
+            self.assertEqual(
+                [
+                    c.kwargs["beam_widths"]
+                    for c in launch.call_args_list
+                    if c.kwargs.get("native_decode")
+                ],
+                [[100, 64], [100, 64]],
+            )
         coord_ref, reqs_ref = _run_vocab(mega=False)
 
         self.assertTrue(
@@ -1177,6 +1363,8 @@ class TestMegaSelection(CustomTestCase):
                 )
                 self.assertEqual(out.next_token_logits.dtype, torch.bfloat16)
                 self.assertIsNone(out.beam_normalizer)
+                # A 256-column head uses the ordinary projection even
+                # when the cooperative selector is enabled.
                 self.assertIsNone(out.beam_tile_stats)
 
         # 3. `enable_lm_head_output_fp32=True`: must bypass BF16-rounding fused Stage-1

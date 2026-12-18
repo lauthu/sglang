@@ -321,7 +321,8 @@ for _kind in ("trie", "vocab"):
             backend=KernelBackend.JIT,
             target=f"sglang.kernels.ops.sampling._single_beam_{_kind}:try_select_single_{_kind}",
             capabilities=frozenset(
-                {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}
+                CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+                for sm in ((9, 0), (10, 0), (12, 0))
             ),
         )
     )

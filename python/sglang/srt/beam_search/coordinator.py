@@ -59,8 +59,10 @@ from sglang.srt.beam_search.joint_select import (
     select_final_topk,
 )
 from sglang.srt.beam_search.mega_selection import (
+    launch_mega_segments,
     mega_selection_enabled,
     try_mega_decode,
+    try_mega_prefill,
 )
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
@@ -395,6 +397,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     capture.leader_rows if capture is not None else ()
                 )
             }
+            leaders = []
             for i, req in enumerate(batch.reqs):
                 group = req.beam_group
                 if (
@@ -410,8 +413,15 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     "beam leader prefill logits were not captured pre-sample "
                     "(worker capture_pre_sample_logits wiring)"
                 )
+                leaders.append((req, leader_pos[i]))
+            selected = try_mega_prefill(self._mega_selector, leaders, capture)
+            for req, pos in leaders:
                 self.select_leader_prefill(
-                    req, leader_pos[i], logits_output, tick=batch.forward_iter
+                    req,
+                    pos,
+                    logits_output,
+                    tick=batch.forward_iter,
+                    selected=selected.get(pos),
                 )
 
     def select_leader_prefill(
@@ -420,12 +430,27 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         pos: int,
         logits_output: LogitsProcessorOutput,
         tick: int = 0,
+        selected: Optional[MegaGroupResult] = None,
     ) -> None:
         """Launch half of the leader's prefill tick: first selection, member-row
         spawn, and the relay overwrite (the sampled token is void)."""
         group: BeamGroup = req.beam_group
         final = group.next_step_is_final()
-        next_tokens = self._mega_select_prefill(group, pos, logits_output.beam, tick)
+        # D0 borrows a prior allocated by the scheduler. Once we advance,
+        # the group only owns the new scores. Protect the borrowed storage
+        # from reuse on the scheduler stream until this forward completes.
+        prior = group.frontier_cum_logprobs
+        if not final and prior.is_cuda:
+            prior.record_stream(torch.cuda.current_stream(prior.device))
+        if selected is not None:
+            self._advance_mega(group, selected, tick)
+            next_tokens = (
+                selected.selection.tokens if final else selected.selection.next_tokens
+            )
+        else:
+            next_tokens = self._mega_select_prefill(
+                group, pos, logits_output.beam, tick
+            )
         if next_tokens is None:
             top_logprobs, top_tokens = self.group_topk_logprobs(
                 group,
@@ -563,11 +588,22 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def _mega_select_decode(self, tail, capture, tick: int) -> set:
         selector = self._mega_selector
-        if selector is None or capture.projection_tile_stats is None:
+        if selector is None or capture.tail_logits is None:
             return set()
         from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
 
-        if len(tail.entries) > MAX_GROUPS or capture.tail_logits is None:
+        # A variable-width batch may use the tiled head even above the
+        # old request limit. The entire batch previously used the native
+        # normalizer, regardless of how many groups share each step.
+        native = capture.projection_tile_stats is None or (
+            self.trie_constraint is None and len(tail.entries) > MAX_GROUPS
+        )
+        if native and (
+            self.trie_constraint is not None
+            or not self._use_fast_vocab_selection
+            or capture.leader_normalizer is not None
+            or capture.leader_logits.dtype != selector._native_dtype
+        ):
             return set()
         entries_by_step = {}
         for gi, entry in enumerate(tail.entries):
@@ -576,26 +612,29 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 group.retired
                 or group.state != BeamGroupState.DECODING
                 or entry.end - entry.start != group.beam_width - 1
+                # The native small-k topk sort has a different tie order.
+                or (native and group.beam_width <= 32)
                 or not selector.can_select(group)
             ):
                 continue
             step = selector.next_step(group)
             entries_by_step.setdefault(step, []).append(gi)
 
-        selected = set()
-        for step, entry_ids in entries_by_step.items():
-            groups = [tail.entries[gi].group for gi in entry_ids]
-            output = try_mega_decode(
+        def select(step, entry_ids):
+            return try_mega_decode(
                 selector,
                 step,
-                groups,
+                [tail.entries[gi].group for gi in entry_ids],
                 capture,
                 entry_ids,
                 [tail.entries[gi].start for gi in entry_ids],
                 self.req_to_token_pool.req_to_token,
+                native_decode=native,
             )
-            if output is None:
-                continue
+
+        selected = set()
+        for step, entry_ids, output in launch_mega_segments(entries_by_step, select):
+            groups = [tail.entries[gi].group for gi in entry_ids]
             results, next_tokens = output
             for group, result in zip(groups, results):
                 self._advance_mega(group, result, tick)
