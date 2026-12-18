@@ -7,10 +7,11 @@ from collections.abc import Sequence
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.sampling._single_beam import (
     NUM_TILES,
     get_reduction_mode,
+    load_single_beam_jit,
     projection_pair,
     valid,
 )
@@ -22,7 +23,7 @@ _STATE_WORDS = 2 + 6 * _BINS
 
 @cache_once
 def _module():
-    return load_jit(
+    return load_single_beam_jit(
         "single_beam_vocab",
         cuda_files=["sampling/single_beam_vocab.cuh"],
         cuda_wrappers=[("select", "single_beam::select_vocab")],
@@ -107,6 +108,9 @@ def try_select_single_vocab(
     mode = get_reduction_mode(device, True)
     if mode is None:
         return None
+    module = _module()
+    if module is None:
+        return None
 
     # Keys are reused between the tile and token rounds. The workspace also
     # holds winners, per-row norms and two independent int32 histogram sets.
@@ -115,7 +119,7 @@ def try_select_single_vocab(
     out = stats.new_empty((2 * n + 2,))
     scores = cum_logprobs.new_empty((n,))
     kv = req_to_token.new_empty((2, w, kv_len)) if remap else None
-    if not _module().select(
+    if not module.select(
         logits,
         stats,
         cum_logprobs,

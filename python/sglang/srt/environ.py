@@ -810,10 +810,9 @@ class Envs:
     # Replay trie decode selection separately from the model graph. With Mega
     # enabled, batch compatible groups and capture KV remapping with selection.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
-    # Run Two-Stage MegaBeamSelection (CuTe-DSL fused LM-head projection + CuTe-DSL trie or vocab selection).
+    # Enable MegaBeamSelection for trie and full-vocabulary beams, including
+    # cooperative selection for eligible single-group decode on SM120.
     SGLANG_ENABLE_BEAM_MEGA_SELECTION = EnvBool(False)
-    # Fuse the post-projection work for single-group MegaBeamSelection on SM120.
-    SGLANG_ENABLE_BEAM_SINGLE_KERNEL = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
     # Beam width of the shared-context beam graphs; a variable-width kernel needs none.

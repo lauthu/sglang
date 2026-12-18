@@ -10,10 +10,11 @@ import msgspec
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import cache_once, make_cpp_args
 from sglang.kernels.ops.sampling._single_beam import (
     NUM_TILES,
     get_reduction_mode,
+    load_single_beam_jit,
     projection_pair,
     valid,
 )
@@ -135,7 +136,7 @@ def build_single_trie_metadata(
 @cache_once
 def _trie_module(final: bool, sparse: bool):
     args = make_cpp_args(final, sparse)
-    return load_jit(
+    return load_single_beam_jit(
         "single_beam_trie",
         *args,
         cuda_files=["sampling/single_beam_trie.cuh"],
@@ -232,6 +233,9 @@ def try_select_single_trie(
     mode = get_reduction_mode(device, False)
     if mode is None:
         return None
+    module = _trie_module(final, sparse)
+    if module is None:
+        return None
     from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
 
     out = CuteTrieSelection(
@@ -249,7 +253,7 @@ def try_select_single_trie(
     capacity = w * metadata.stride
     words = 1 + 4 * 2048 + capacity + (capacity // 2 if sparse else 0)
     scratch = prefix_codes.new_empty((words,))
-    ok = _trie_module(final, sparse).select(
+    ok = module.select(
         logits,
         stats,
         prefix_codes,

@@ -3,18 +3,32 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
+logger = logging.getLogger(__name__)
+
 NUM_TILES = 1187
 _MODES: dict[tuple[torch.device, bool], int | None] = {}
 
 
+def load_single_beam_jit(name, *args, **kwargs):
+    # Each module factory caches an unavailable build as well as a success.
+    # A launch may write KV, so only handle failures before calling the kernel.
+    try:
+        return load_jit(name, *args, **kwargs)
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Could not load %s, using staged beam selection: %s", name, exc)
+        return None
+
+
 @cache_once
 def _probe_module():
-    return load_jit(
+    return load_single_beam_jit(
         "single_beam_probe",
         cuda_files=["sampling/single_beam_probe.cuh"],
         cuda_wrappers=[("probe", "single_beam::probe")],
@@ -23,6 +37,10 @@ def _probe_module():
 
 def _calibrate(device: torch.device, pack_tile_max: bool) -> int | None:
     from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+
+    module = _probe_module()
+    if module is None:
+        return None
 
     # Three contraction choices at each of the thread, warp and CTA levels.
     # Use a private generator so enabling this path never perturbs sampling.
@@ -35,7 +53,7 @@ def _calibrate(device: torch.device, pack_tile_max: bool) -> int | None:
     stats = pairs.view(torch.int64).squeeze(-1)
     ref = merge_tile_stats(stats, pack_tile_max=pack_tile_max)
     got = pairs.new_empty((27, len(stats), 2))
-    _probe_module().probe(stats, got)
+    module.probe(stats, got)
     matches = (
         (got.view(torch.int32) == ref[:, :2].view(torch.int32)).all(dim=(1, 2)).tolist()
     )

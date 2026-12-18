@@ -53,14 +53,30 @@ def mega_selection_enabled() -> bool:
     )
 
 
-def _single_kernel_enabled(vocab_size: Optional[int], *, trie: bool) -> bool:
+def _single_kernel_enabled(
+    vocab_size: Optional[int],
+    *,
+    trie_codebook_size: Optional[int],
+    rows: Optional[int] = None,
+) -> bool:
     # The reduction tree currently covers exactly 1187 full 128-column K1 tiles.
     if vocab_size != 151936:
         return False
-    width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-    if width is not None and not 1 < width <= (2048 if trie else 256):
+    # Keep K2 in the model graph when no trie level can use the compact index.
+    trie = trie_codebook_size is not None
+    if trie and not 1 < trie_codebook_size <= 8192:
         return False
-    if not envs.SGLANG_ENABLE_BEAM_SINGLE_KERNEL.get() or not mega_selection_enabled():
+    width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
+    if rows is not None and width is not None and rows != width:
+        return False
+    size = width if rows is None else rows
+    if size is not None and not 1 < size <= (2048 if trie else 256):
+        return False
+    if not mega_selection_enabled():
+        return False
+    if not trie and not envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get():
+        # Only shared-context batches request the BF16 vocabulary projection.
+        # Skip startup calibration when no decode can supply its tile stats.
         return False
     from sglang.kernels.arch import current_arch
 
@@ -68,16 +84,19 @@ def _single_kernel_enabled(vocab_size: Optional[int], *, trie: bool) -> bool:
 
 
 def _prepare_single_kernel(
-    vocab_size: Optional[int], *, trie: bool, device: Optional[torch.device] = None
+    vocab_size: Optional[int],
+    *,
+    trie_codebook_size: Optional[int] = None,
+    device: Optional[torch.device] = None,
 ) -> bool:
     """Calibrate FP32 reductions at startup, outside the scheduler's launch half."""
-    if not _single_kernel_enabled(vocab_size, trie=trie):
+    if not _single_kernel_enabled(vocab_size, trie_codebook_size=trie_codebook_size):
         return False
     from sglang.kernels.ops.sampling._single_beam import get_reduction_mode
 
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    if get_reduction_mode(device, pack_tile_max=not trie) is not None:
+    if get_reduction_mode(device, pack_tile_max=trie_codebook_size is None) is not None:
         return True
     logger.warning(
         "No unique matching beam reduction on %s, using staged selection", device
@@ -86,22 +105,24 @@ def _prepare_single_kernel(
 
 
 def defer_mega_merge(
-    hidden: torch.Tensor, metadata: LogitsMetadata, *, trie: bool, vocab_size: int
+    hidden: torch.Tensor,
+    metadata: LogitsMetadata,
+    *,
+    vocab_size: int,
+    trie_codebook_size: Optional[int] = None,
 ) -> bool:
     """Only single-group decode can consume packed stats directly.
 
     Group boundaries are known after replay. Keep the regular K2 in larger
     fixed-width graphs so batched selection can still bind their outputs.
     """
-    if (
-        not hidden.is_cuda
-        or not metadata.forward_mode.is_decode()
-        or not _single_kernel_enabled(vocab_size, trie=trie)
-    ):
-        return False
-    rows = hidden.shape[0]
-    width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-    return (width is None or rows == width) and 1 < rows <= (2048 if trie else 256)
+    return (
+        hidden.is_cuda
+        and metadata.forward_mode.is_decode()
+        and _single_kernel_enabled(
+            vocab_size, trie_codebook_size=trie_codebook_size, rows=hidden.shape[0]
+        )
+    )
 
 
 def can_fuse_beam_vocab_logits(
@@ -172,7 +193,7 @@ def beam_vocab_logits(
             out_buf = flat[:numel].view(hidden_states.shape[0], processor.vocab_size)
 
     deferred = not has_softcap and defer_mega_merge(
-        hidden_states, logits_metadata, trie=False, vocab_size=processor.vocab_size
+        hidden_states, logits_metadata, vocab_size=processor.vocab_size
     )
     logits, stats = fused_vocab_head_project(
         hidden_states,
@@ -285,7 +306,9 @@ class MegaBeamSelector:
         )
         self._no_finish = _NoFinishFieldsCache()
         self._single_metadata = {}
-        if _prepare_single_kernel(vocab_size, trie=True, device=trie.root_mask.device):
+        if _prepare_single_kernel(
+            vocab_size, trie_codebook_size=codebook_size, device=trie.root_mask.device
+        ):
             from sglang.kernels.ops.sampling._single_beam_trie import (
                 build_single_trie_metadata,
             )
@@ -294,13 +317,23 @@ class MegaBeamSelector:
             # Build the search index here, before the first request.
             for depth in (1, 2):
                 masks = self._child_masks[depth]
-                self._single_metadata[depth] = build_single_trie_metadata(
-                    child_masks=masks,
-                    sparse_csr=(
-                        self._sparse_level2 if depth == 2 and masks is None else None
-                    ),
-                    codebook_size=codebook_size,
-                )
+                try:
+                    self._single_metadata[depth] = build_single_trie_metadata(
+                        child_masks=masks,
+                        sparse_csr=(
+                            self._sparse_level2
+                            if depth == 2 and masks is None
+                            else None
+                        ),
+                        codebook_size=codebook_size,
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    # The compact index is optional and can exceed the size of
+                    # the source CSR. Keep the original masks or CSR available.
+                    logger.warning(
+                        "Not enough memory for trie index at depth %d, using staged selection",
+                        depth,
+                    )
             # The scheduler can launch decode on a different stream. Publish
             # both immutable indices once, before handing off to that stream.
             torch.cuda.current_stream(trie.root_mask.device).synchronize()
@@ -499,7 +532,7 @@ class MegaVocabBeamSelector:
         )
 
         self._vocab_size = int(vocab_size)
-        self._single_ready = _prepare_single_kernel(self._vocab_size, trie=False)
+        self._single_ready = _prepare_single_kernel(self._vocab_size)
         # Token IDs are encoded as parent * vocab_size + token in int32.
         self._width_limit = min(MAX_VOCAB_BEAM_WIDTH, (2**31 - 1) // vocab_size)
         self._no_finish = _NoFinishFieldsCache()

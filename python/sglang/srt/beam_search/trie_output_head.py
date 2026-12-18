@@ -167,8 +167,8 @@ def compute_beam_trie_logits(
             deferred = defer_mega_merge(
                 hidden_states,
                 logits_metadata,
-                trie=True,
                 vocab_size=output_head.vocab_size,
+                trie_codebook_size=output_head.config.codebook_size,
             )
             logits, stats = fused_trie_head_project(
                 hidden_states,

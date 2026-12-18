@@ -33,6 +33,7 @@ from sglang.srt.beam_search.logits_capture import (
 from sglang.srt.beam_search.mega_selection import (
     MegaBeamSelector,
     MegaVocabBeamSelector,
+    defer_mega_merge,
 )
 from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
 from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
@@ -342,7 +343,54 @@ class TestMegaSelection(CustomTestCase):
                 req.beam_group.pending_orphans[0].old_mapping.shape, (2, i + 1)
             )
 
-    def test_single_decode_preserves_kv_on_layout_fallback(self):
+    def test_single_group_decode_follows_mega(self):
+        from sglang.kernels.arch import current_arch
+
+        if not current_arch().is_sm(12, 0):
+            self.skipTest("Single-group cooperative decode requires SM120")
+        hidden = torch.empty((512, 64), dtype=torch.bfloat16, device="cuda")
+        metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE)
+
+        def deferred(*, codebook=None, rows=256):
+            return defer_mega_merge(
+                hidden[:rows], metadata, vocab_size=151936, trie_codebook_size=codebook
+            )
+
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+            envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(256),
+        ):
+            self.assertTrue(deferred())
+            self.assertTrue(deferred(codebook=8192))
+            self.assertFalse(deferred(codebook=16384))
+            self.assertFalse(deferred(rows=512))
+            self.assertFalse(deferred(codebook=8192, rows=512))
+            with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(False):
+                self.assertFalse(deferred())
+                self.assertFalse(deferred(codebook=8192))
+            with envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(False):
+                self.assertFalse(deferred())
+                self.assertTrue(deferred(codebook=8192))
+
+    def test_single_trie_index_oom_keeps_staged_selection(self):
+        trie = _make_trie(sparse_level2=True)
+        with (
+            patch(
+                "sglang.srt.beam_search.mega_selection._prepare_single_kernel",
+                return_value=True,
+            ),
+            patch(
+                "sglang.kernels.ops.sampling._single_beam_trie.build_single_trie_metadata",
+                side_effect=[object(), torch.cuda.OutOfMemoryError()],
+            ),
+        ):
+            selector = MegaBeamSelector(trie, vocab_size=151936)
+        self.assertIsNotNone(selector._single_metadata[1])
+        self.assertIsNone(selector._single_metadata.get(2))
+        self.assertIs(selector._sparse_level2[2], trie.level2_sparse.values)
+
+    def test_single_decode_preserves_kv_on_fallback(self):
         # A fallback normalizer is temporary. Replaying a direct graph bound
         # to it on the next decode would read stale scores.
         from sglang.kernels.arch import current_arch
@@ -359,12 +407,11 @@ class TestMegaSelection(CustomTestCase):
         prefix = torch.arange(width, device="cuda").view(width, 1)
         with (
             envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
-            envs.SGLANG_ENABLE_BEAM_SINGLE_KERNEL.override(True),
             envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(width),
         ):
             selector = MegaBeamSelector(trie, vocab_size=151936)
 
-        def run(detach_tail):
+        def run(*, detach_tail=False, fallback=False):
             coord, (req,) = _setup(trie, [width], mega_enabled=False)
             coord._mega_selector = selector
             cache = coord._trie_selection_graph_cache = TrieSelectionGraphCache()
@@ -382,8 +429,8 @@ class TestMegaSelection(CustomTestCase):
             )
             tail = BeamTail(1, [BeamTailEntry(group, 0, 0, width - 1)])
             self.assertEqual(coord._mega_select_decode(tail, capture, 1), {0})
-            self.assertEqual(cache.replays, int(detach_tail))
-            self.assertEqual(capture.is_graph_output, not detach_tail)
+            self.assertEqual(cache.replays, int(fallback))
+            self.assertEqual(capture.is_graph_output, not fallback)
             self.assertEqual(len(group.pending_orphans), 1)
             return (
                 coord.future_map.tokens,
@@ -393,8 +440,16 @@ class TestMegaSelection(CustomTestCase):
                 group.pending_orphans[0].old_mapping,
             )
 
-        for direct, fallback in zip(run(False), run(True), strict=True):
-            self.assertTrue(torch.equal(direct, fallback))
+        direct = run()
+        detached = run(detach_tail=True, fallback=True)
+        with patch(
+            "sglang.kernels.ops.sampling._single_beam_trie._trie_module",
+            return_value=None,
+        ):
+            unavailable = run(fallback=True)
+        for expected, a, b in zip(direct, detached, unavailable, strict=True):
+            self.assertTrue(torch.equal(expected, a))
+            self.assertTrue(torch.equal(expected, b))
 
     def test_trie_graph_replay_preserves_pending_state_per_group(self):
         # Move the eager-only group from last to first on replay. The captured
