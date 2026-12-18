@@ -313,12 +313,12 @@ register_kernel(
     )
 )
 
-# These selectors consume unmerged K1 statistics and may decline a launch.
+# Cooperative prefill and decode selectors can decline before launch.
 for _kind in ("trie", "vocab"):
     register_kernel(
         KernelSpec(
             op=f"sampling.try_select_single_{_kind}",
-            backend=KernelBackend.JIT,
+            backend=KernelBackend.CUTE_DSL,
             target=f"sglang.kernels.ops.sampling._single_beam_{_kind}:try_select_single_{_kind}",
             capabilities=frozenset(
                 CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)

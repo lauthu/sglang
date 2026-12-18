@@ -6,17 +6,16 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
+from functools import cache
 from typing import TYPE_CHECKING
 
 import msgspec
 import torch
 
-from sglang.kernels.jit.utils import cache_once, make_cpp_args
 from sglang.kernels.ops.sampling._single_beam import (
     MAX_GROUPS,
     get_reduction_mode,
     group_tensors,
-    load_single_beam_jit,
     projection_pair,
     supported_arch,
     valid,
@@ -150,24 +149,53 @@ def build_single_trie_metadata(
     )
 
 
-@cache_once
-def _trie_module(final: bool, sparse: bool):
-    args = make_cpp_args(final, sparse)
-    return load_single_beam_jit(
-        "single_beam_trie",
-        *args,
-        cuda_files=["sampling/single_beam_trie.cuh"],
-        cuda_wrappers=[("select", f"single_beam::launch_trie<{args}>")],
-    )
+_DECODE_KERNELS = {}
 
 
-@cache_once
-def _trie_prefill_module():
-    return load_single_beam_jit(
-        "single_beam_trie_prefill",
-        cuda_files=["sampling/single_beam_trie_prefill.cuh"],
-        cuda_wrappers=[("select", "single_beam::launch_trie_prefill")],
+def _trie_module(device: torch.device, final: bool, sparse: bool):
+    key = device, final, sparse
+    if key in _DECODE_KERNELS:
+        return _DECODE_KERNELS[key]
+    # Calibration of the row reduction alone does not warm the selector.
+    # A cold capture must not compile or disable subsequent eager launches.
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    from sglang.kernels.ops.sampling._cute_beam import compile_beam
+    from sglang.kernels.ops.sampling._cute_beam_trie import TrieDecode
+
+    op = TrieDecode(final, sparse)
+    # Eight groups need 8 * 64 resident CTAs. On smaller GPUs such as
+    # H100 PCIe, D1 needs a tighter register budget to avoid two launches.
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    min_blocks = 5 if not final and sms < 128 else 0
+    _DECODE_KERNELS[key] = compile_beam(
+        op.single_trie_kernel, op.NUM_PARAMS, device, min_blocks_per_mp=min_blocks
     )
+    return _DECODE_KERNELS[key]
+
+
+@cache
+def _trie_prefill_module(device: torch.device):
+    from sglang.kernels.ops.sampling._cute_beam import compile_beam
+    from sglang.kernels.ops.sampling._cute_beam_trie import TriePrefill
+
+    op = TriePrefill()
+    return compile_beam(op.single_trie_prefill_kernel, op.NUM_PARAMS, device)
+
+
+def _addresses(tensors):
+    return [0 if t is None else t.data_ptr() for t in tensors]
+
+
+def _scratch_addresses(scratch, groups, num_keys):
+    # Private per launch. State is in int32 words, winners and keys in uint64.
+    from sglang.kernels.ops.sampling._cute_beam_radix import STATE_SIZE
+
+    state = scratch.data_ptr()
+    winners = state + groups * STATE_SIZE * 4
+    keys = winners + groups * 2048 * 8
+    return [state, winners, keys, keys + num_keys * 8]
 
 
 _PREFILL_CALIBRATION: dict[tuple[torch.device, int], bool] = {}
@@ -263,25 +291,26 @@ def _try_select_prefill(
     groups = len(beam_widths)
     rows, columns = leader_logits.shape
     if (
-        metadata.source.shape != (1, c)
+        not valid(metadata.source, device, torch.bool, (1, c))
+        or not 2048 <= columns <= 2**21
+        or not 0 <= metadata.max_degree <= c
         or not valid(leader_logits, device, torch.float32, (rows, columns))
         or rows * columns >= 2**31
-        or columns == c
+        or columns <= c
         or columns < token_start + c
     ):
         return None
     offsets = [0]
-    layout = []
     for width, leader in zip(beam_widths, leader_rows, strict=True):
         if not (1 < width <= 2048 and 0 <= leader < rows):
             return None
         offsets.append(offsets[-1] + width)
-        layout.extend((width, leader))
     priors = group_tensors(cum_logprobs, [1] * groups, device, torch.float32)
     if priors is None:
         return None
-    module = _trie_prefill_module()
-    if module is None:
+    module = _trie_prefill_module(device)
+    blocks = max((min(c, 2048) + 31) // 32, (columns + 8191) // 8192)
+    if module is None or blocks * groups > module.capacity:
         return None
     from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
 
@@ -302,21 +331,26 @@ def _try_select_prefill(
         scratch = out.tokens.new_empty((groups * (2 + 4 * 2048 + c + 256),))
     except torch.cuda.OutOfMemoryError:
         return None
-    ok = module.select(
-        leader_logits,
-        priors,
-        metadata.children,
-        metadata.source.view(torch.uint8),
-        out.tokens,
-        out.parent_idx,
-        out.cum_logprobs,
-        out.prefix_codes,
-        scratch,
-        metadata.max_degree,
-        layout,
-        token_start,
+    params = _addresses(
+        (
+            leader_logits,
+            metadata.children,
+            metadata.source,
+            out.tokens,
+            out.parent_idx,
+            out.cum_logprobs,
+            out.prefix_codes,
+        )
     )
-    return out if ok else None
+    params.extend(_scratch_addresses(scratch, groups, groups * c))
+    params.extend((columns, c, metadata.max_degree, token_start))
+    for i in range(groups):
+        params.extend(
+            (priors[i].data_ptr(), leader_rows[i], beam_widths[i], offsets[i])
+        )
+    params.extend([0] * ((MAX_GROUPS - groups) * 4))
+    module.launch(params, (blocks, groups))
+    return out
 
 
 def try_select_single_trie(
@@ -353,6 +387,9 @@ def try_select_single_trie(
     if (
         metadata is None
         or metadata.codebook_size != c
+        or not 1 < c <= (16384 if depth == 0 else 8192)
+        or not 0 < metadata.stride <= 16384
+        or not 0 <= metadata.max_degree <= metadata.stride
         or metadata.source.device != device
         or device.index != torch.cuda.current_device()
         or not 1 <= groups <= MAX_GROUPS
@@ -408,6 +445,7 @@ def try_select_single_trie(
             not final
             or child_masks is not None
             or metadata.csr is None
+            or metadata.stride % 2
             or any(a is not b for a, b in zip(metadata.csr[:3], sparse_csr[:3]))
             or metadata.csr[3] != sparse_csr[3]
         ):
@@ -415,13 +453,13 @@ def try_select_single_trie(
     elif (
         child_masks is not metadata.source
         or metadata.csr is not None
-        or child_masks.shape != (c**depth, c)
+        or metadata.stride != c
+        or not valid(child_masks, device, torch.bool, (c**depth, c))
     ):
         return None
     # Pass the small group table by value. K1 views stay in their original
     # layout, while prefixes, cumulative scores and KV rows are group-major.
     offsets = [0]
-    layout = []
     leaders = leader_logits.shape[0]
     rows = leaders + tail_logits.shape[0]
     if not final and (kv_starts is None or len(kv_starts) != groups):
@@ -435,7 +473,6 @@ def try_select_single_trie(
         ):
             return None
         offsets.append(offsets[-1] + width)
-        layout.extend((width, leader, leaders + tail, 0 if final else kv_starts[i]))
     w = offsets[-1]
     tiles = leader_tile_stats.shape[1]
     if w > rows or tiles == 0 or rows * max(c, tiles) >= 2**31:
@@ -459,7 +496,10 @@ def try_select_single_trie(
             or req_to_token.ndim != 2
             or req_to_token.shape[0] < w
             or not valid(req_to_token, device, torch.int32, req_to_token.shape)
-            or any(not 0 <= start < req_to_token.shape[1] for start in kv_starts)
+            or any(
+                not 0 <= start < min(req_to_token.shape[1], 2**31)
+                for start in kv_starts
+            )
         ):
             return None
     logits = projection_pair(leader_logits, tail_logits, rows, c, torch.float32, device)
@@ -469,10 +509,12 @@ def try_select_single_trie(
     if logits is None or stats is None:
         return None
     mode = get_reduction_mode(device, False, tiles)
-    if mode is None:
+    if mode is None or not 0 <= mode < 27:
         return None
-    module = _trie_module(final, sparse)
-    if module is None:
+    module = _trie_module(device, final, sparse)
+    # Each block ranks 32 winners. Decline before modifying the KV table
+    # so the coordinator can retry the same projection in smaller segments.
+    if module is None or module.capacity // groups < 2048 // 32:
         return None
     from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
 
@@ -497,29 +539,40 @@ def try_select_single_trie(
         scratch = prefixes[0].new_empty((words,))
     except torch.cuda.OutOfMemoryError:
         return None
-    ok = module.select(
-        logits,
-        stats,
-        prefixes,
-        priors,
-        metadata.ptr,
-        metadata.children,
-        metadata.slots,
-        metadata.rank,
-        None if sparse else child_masks.view(torch.uint8),
-        req_to_token,
-        indices,
-        out.tokens,
-        out.parent_idx,
-        out.cum_logprobs,
-        out.prefix_codes,
-        out.old_kv,
-        out.new_kv,
-        scratch,
-        metadata.stride,
-        metadata.max_degree,
-        layout,
-        token_start,
-        mode,
+    params = _addresses(
+        (
+            logits,
+            stats,
+            metadata.ptr,
+            metadata.children,
+            metadata.slots,
+            metadata.rank,
+            child_masks,
+            req_to_token,
+            out.tokens,
+            out.parent_idx,
+            out.cum_logprobs,
+            out.prefix_codes,
+            out.old_kv,
+            out.new_kv,
+        )
     )
-    return out if ok else None
+    params.extend(_scratch_addresses(scratch, groups, w * key_stride))
+    pitch = 0 if final else req_to_token.shape[1]
+    params.extend((pitch, c, metadata.stride, key_stride, token_start, mode, tiles))
+    for i in range(groups):
+        params.extend(
+            (
+                prefixes[i].data_ptr(),
+                priors[i].data_ptr(),
+                0 if final else indices[i].data_ptr(),
+                beam_widths[i],
+                leader_rows[i],
+                leaders + tail_starts[i],
+                0 if final else kv_starts[i],
+                offsets[i],
+            )
+        )
+    params.extend([0] * ((MAX_GROUPS - groups) * 8))
+    module.launch(params, (module.capacity // groups, groups))
+    return out

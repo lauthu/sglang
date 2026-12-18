@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Segmented radix selection for the cooperative CuTe beam kernels.
+
+One grid row owns one request. Each CTA publishes the first score histogram
+while producing keys. Every CTA then independently finds the boundary digit
+from the same histogram, so no separate threshold broadcast is needed.
+
+Counts fit Int32. A request has at most 2048 * 16384 trie slots or
+ceil(INT32_MAX / 128) + 255 vocabulary tiles. Keys need unsigned ordering
+across the FP32 sign boundary, including after a load inside a dynamic loop.
+"""
+
+from __future__ import annotations
+
+import cutlass
+import cutlass.cute as cute
+from cutlass import Int32, Int64, Uint32, Uint64, const_expr
+from cutlass.cutlass_dsl import T, dsl_user_op
+
+from sglang.kernels.ops.sampling.cutedsl_radix_topk import (
+    _asm,
+    fp32_to_sortable_u32,
+    shfl_up_add_scan_i32,
+    sortable_u32_to_fp32,
+)
+
+sortable = fp32_to_sortable_u32
+decode = sortable_u32_to_fp32
+
+BLOCK = 256
+BINS = 2048
+# Compacted length, winner count, six digit histograms, padding, barrier.
+STATE_SIZE = 4 + 6 * BINS
+
+
+@dsl_user_op
+def _grid_barrier_address(*, loc=None, ip=None) -> Int64:
+    # CUDA cooperative_groups/details/driver_abi.h defines the grid workspace
+    # as {size, barrier}, with its address in envreg1 (high) and envreg2 (low).
+    return Int64(
+        _asm(
+            T.i64(),
+            "{ .reg .u32 lo, hi; mov.u32 lo, %envreg2; mov.u32 hi, %envreg1; "
+            "mov.b64 $0, {lo, hi}; add.u64 $0, $0, 4; }",
+            "=l",
+            [],
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def segment_sync(state, phase):
+    """Initialize across the grid, then rendezvous only within a request."""
+    x, y, _ = cute.arch.block_idx()
+    blocks, groups, _ = cute.arch.grid_dim()
+    cute.arch.sync_threads()
+    if cute.arch.thread_idx()[0] == 0:
+        if phase == 0:
+            # The per-request state is still being cleared. Use CUDA's grid
+            # barrier for this first rendezvous. The sum of the increments
+            # toggles the high bit exactly when the last block arrives.
+            barrier = cute.make_ptr(
+                Int32, _grid_barrier_address(), cute.AddressSpace.gmem, assumed_align=4
+            )
+            increment = Int32(1)
+            if (x == 0) & (y == 0):
+                increment = Int32(Uint32(0x80000001) - Uint32(blocks * groups))
+            before = cute.arch.atomic_add(
+                barrier, increment, sem="release", scope="gpu"
+            )
+            observed = cute.arch.load(barrier, Int32, sem="acquire", scope="gpu")
+            while (observed ^ before) >= 0:
+                observed = cute.arch.load(barrier, Int32, sem="acquire", scope="gpu")
+        else:
+            # Different requests can take different numbers of passes.
+            # A monotone target avoids racing a reset against late readers.
+            counter = state.iterator + (STATE_SIZE - 1)
+            cute.arch.atomic_add(counter, Int32(1), sem="acq_rel", scope="gpu")
+            arrived = cute.arch.load(counter, Int32, sem="acquire", scope="gpu")
+            while arrived < blocks * phase:
+                arrived = cute.arch.load(counter, Int32, sem="acquire", scope="gpu")
+    cute.arch.sync_threads()
+    return phase + 1
+
+
+@cute.jit
+def raw_key(raw, key):
+    return (Uint64(raw) << Uint64(32)) | Uint64(Uint32(key))
+
+
+@cute.jit
+def reset_hist(hist):
+    t = cute.arch.thread_idx()[0]
+    for j in cutlass.range_constexpr(8):
+        hist[t + j * BLOCK] = Int32(0)
+    cute.arch.sync_threads()
+
+
+@cute.jit
+def add_hist(hist, digit):
+    cute.arch.atomic_add(
+        hist.iterator + Int32(digit), Int32(1), sem="relaxed", scope="cta"
+    )
+
+
+@cute.jit
+def publish(hist, state, offset=2):
+    cute.arch.sync_threads()
+    t = cute.arch.thread_idx()[0]
+    for j in cutlass.range_constexpr(8):
+        i = t + j * BLOCK
+        count = hist[i]
+        if count != 0:
+            cute.arch.atomic_add(
+                state.iterator + (offset + i), count, sem="relaxed", scope="gpu"
+            )
+
+
+@cute.jit
+def _choose(state, offset, need, hist, aux):
+    """Return the descending boundary digit, remaining rank and bin size."""
+    t = cute.arch.thread_idx()[0]
+    warp = t // 32
+    for j in cutlass.range_constexpr(8):
+        k = t + j * BLOCK
+        hist[k] = state[offset + BINS - 1 - k]
+    cute.arch.sync_threads()
+
+    counts = cute.make_rmem_tensor(8, Int32)
+    total = Int32(0)
+    for j in cutlass.range_constexpr(8):
+        count = hist[8 * t + j]
+        counts[j] = count
+        total += count
+    inclusive = shfl_up_add_scan_i32(total)
+    if t % 32 == 31:
+        aux[warp] = inclusive
+    cute.arch.sync_threads()
+
+    before = inclusive - total
+    for j in cutlass.range_constexpr(8):
+        if warp > j:
+            before += aux[j]
+    if (before < need) & (need <= before + total):
+        remaining = need - before
+        for j in cutlass.range_constexpr(8):
+            if (remaining > 0) & (remaining <= counts[j]):
+                aux[8] = BINS - 1 - (8 * t + j)
+                aux[9] = remaining
+                aux[10] = counts[j]
+            remaining -= counts[j]
+    cute.arch.sync_threads()
+    return aux[8], aux[9], aux[10]
+
+
+@cute.jit
+def _refine(
+    keys,
+    state,
+    n,
+    w,
+    hist,
+    aux,
+    phase,
+    need,
+    kept,
+    min_pass: cutlass.Constexpr,
+    passes: cutlass.Constexpr,
+    raw=None,
+    lower=None,
+    upper=None,
+):
+    """Consume 11/11/10 bits of each 32-bit half, most significant first."""
+    first = cute.arch.block_idx()[0] * BLOCK + cute.arch.thread_idx()[0]
+    stride = cute.arch.grid_dim()[0] * BLOCK
+    prefix = Uint64(0)
+    index = Int32(0)
+    while (index < passes) & ((index < min_pass) | (kept > BINS)):
+        # Together these give 53, 42, 32, 21, 10, 0.
+        shift = ((5 - index) * 32) // 3
+        previous = ((6 - index) * 32) // 3
+        slot = index
+        if const_expr(raw is not None):
+            # Raw digits start after the three score passes and the parent
+            # pass. The last four slots recycle earlier score histograms.
+            slot = (index + 4) % 6
+        offset = 2 + slot * BINS
+        if const_expr(raw is not None):
+            if index >= 2:
+                i = first
+                while i < BINS:
+                    state[offset + i] = Int32(0)
+                    i += stride
+                phase = segment_sync(state, phase)
+
+        # The producer has already populated the first score histogram.
+        if index > (0 if const_expr(raw is None) else -1):
+            reset_hist(hist)
+            mask = Uint64(0)
+            if index > 0:
+                mask = (~Uint64(0)) << Uint64(previous)
+            digit_mask = (Int32(1) << (previous - shift)) - 1
+            i = first
+            while i < n:
+                key = Uint64(keys[i])
+                if const_expr(raw is not None):
+                    if (key >= lower) & (key <= upper):
+                        ordered = raw_key(raw[i], key)
+                        if (ordered & mask) == prefix:
+                            add_hist(hist, Int32(ordered >> Uint64(shift)) & digit_mask)
+                else:
+                    if (key & mask) == prefix:
+                        add_hist(hist, Int32(key >> Uint64(shift)) & digit_mask)
+                i += stride
+            publish(hist, state, offset)
+            phase = segment_sync(state, phase)
+        digit, need, equal = _choose(state, offset, need, hist, aux)
+        prefix = prefix | (Uint64(digit) << Uint64(shift))
+        kept = w - need + equal
+        index += 1
+    return prefix, need, kept, phase
+
+
+@cute.jit
+def select_topk(
+    keys,
+    winners,
+    state,
+    n,
+    w,
+    hist,
+    aux,
+    phase,
+    min_pass: cutlass.Constexpr = 2,
+    raw_values=None,
+    raw_winners=None,
+    row_size=None,
+):
+    """Collect an unsorted superset of the top w, with at most BINS keys."""
+    first = cute.arch.block_idx()[0] * BLOCK + cute.arch.thread_idx()[0]
+    stride = cute.arch.grid_dim()[0] * BLOCK
+    phase = segment_sync(state, phase)
+    if n < 0:
+        n = state[0]
+
+    # Native vocabulary search orders by score, parent, raw logit and index.
+    # For all other paths the inverted flat index resolves score ties.
+    cutoff, need, kept, phase = _refine(
+        keys,
+        state,
+        n,
+        w,
+        hist,
+        aux,
+        phase,
+        w,
+        w,
+        min_pass,
+        3 if const_expr(raw_values is not None) else 6,
+    )
+    row_top = Uint64(0)
+    raw_cutoff = Uint64(0)
+    if const_expr(raw_values is not None):
+        if kept > BINS:
+            # Isolate the one parent that contains the boundary score tie.
+            offset = Int32(2 + 3 * BINS)
+            reset_hist(hist)
+            i = first
+            while i < n:
+                key = Uint64(keys[i])
+                if (key >> Uint64(32)) == (cutoff >> Uint64(32)):
+                    parent = Int32(~Uint32(key)) // row_size
+                    add_hist(hist, 255 - parent)
+                i += stride
+            publish(hist, state, offset)
+            phase = segment_sync(state, phase)
+            digit, need, equal = _choose(state, offset, need, hist, aux)
+            kept = w - need + equal
+            row_top = cutoff | Uint64(~Uint32((255 - digit) * row_size))
+            cutoff = row_top - Uint64(row_size - 1)
+            raw_cutoff, need, kept, phase = _refine(
+                keys,
+                state,
+                n,
+                w,
+                hist,
+                aux,
+                phase,
+                need,
+                kept,
+                0,
+                6,
+                raw_values,
+                cutoff,
+                row_top,
+            )
+
+    i = first
+    while i < n:
+        key = Uint64(keys[i])
+        take = key >= cutoff
+        if const_expr(raw_values is not None):
+            if take & (key <= row_top):
+                take = raw_key(raw_values[i], key) >= raw_cutoff
+        if take:
+            pos = cute.arch.atomic_add(
+                state.iterator + 1, Int32(1), sem="relaxed", scope="gpu"
+            )
+            if pos < kept:
+                winners[pos] = key
+                if const_expr(raw_values is not None):
+                    raw_winners[pos] = raw_values[i]
+        i += stride
+    phase = segment_sync(state, phase)
+    return kept, phase

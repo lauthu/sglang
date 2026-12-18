@@ -5,17 +5,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from functools import cache
 from itertools import accumulate
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, make_cpp_args
+from sglang.kernels.ops.sampling._cute_beam_radix import BINS, STATE_SIZE
 from sglang.kernels.ops.sampling._single_beam import (
     MAX_GROUPS,
     NUM_TILES,
     get_reduction_mode,
     group_tensors,
-    load_single_beam_jit,
     num_tiles,
     projection_pair,
     supported_arch,
@@ -28,32 +28,25 @@ from sglang.kernels.ops.sampling.mega_vocab_select import (
 
 logger = logging.getLogger(__name__)
 
-_BINS = 2048
-_STATE_WORDS = 4 + 6 * _BINS
 _PREFILL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _NATIVE_READY: set[tuple[torch.device, torch.dtype, int]] = set()
 _RAW_MODES: dict[tuple[torch.device, torch.dtype], int | None] = {}
 
 
-@cache_once
-def _module(dtype: torch.dtype, default_vocab: bool, first: bool, native: bool = False):
-    args = make_cpp_args(dtype, default_vocab, first, native)
-    wrappers = [("select", f"single_beam::select_vocab<{args}>")]
-    if first:
-        wrappers.append(("probe", f"single_beam::raw_probe<{make_cpp_args(dtype)}>"))
-    if native:
-        wrappers.append(
-            ("probe_norm", f"single_beam::probe_norm<{make_cpp_args(dtype)}>")
-        )
-    return load_single_beam_jit(
-        "single_beam_vocab",
-        *args,
-        cuda_files=["sampling/single_beam_vocab.cuh"],
-        cuda_wrappers=wrappers,
-    )
+@cache
+def _module(
+    dtype: torch.dtype,
+    default_vocab: bool,
+    first: bool,
+    native: bool,
+    aligned: bool,
+    device_id: int,
+):
+    from sglang.kernels.ops.sampling._cute_beam_vocab import VocabKernel
+
+    return VocabKernel(dtype, default_vocab, first, native, aligned, device_id)
 
 
-@cache_once
 def prepare_native_decode(
     device: torch.device, dtype: torch.dtype, vocab: int, row_logsumexp
 ) -> bool:
@@ -69,9 +62,14 @@ def prepare_native_decode(
     ):
         return False
 
-    module = _module(dtype, vocab == NUM_TILES * 128, False, True)
-    if module is None:
-        return False
+    return _calibrate_native(device, dtype, vocab, row_logsumexp)
+
+
+@cache
+def _calibrate_native(device, dtype, vocab, row_logsumexp):
+    module = _module(
+        dtype, vocab == NUM_TILES * 128, False, True, vocab % 16 == 0, device.index
+    )
     try:
         gen = torch.Generator(device=device).manual_seed(1218)
         rows = min(96, (1 << 24) // vocab)
@@ -162,8 +160,8 @@ def prepare_vocab_prefill(
         return False
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    module = _module(dtype, False, True)
-    return module is not None and _raw_mode(module, device, dtype) is not None
+    module = _module(dtype, False, True, False, False, device.index)
+    return _raw_mode(module, device, dtype) is not None
 
 
 def try_select_single_vocab(
@@ -196,7 +194,7 @@ def try_select_single_vocab(
     if (
         not 1 <= groups <= MAX_GROUPS
         or len(leader_rows) != groups
-        or any(not 1 < width <= (_BINS if first_step else 256) for width in beam_widths)
+        or any(not 1 < width <= (BINS if first_step else 256) for width in beam_widths)
         or leader_logits.ndim != 2
         or groups > leader_logits.shape[0]
         or not leader_logits.is_cuda
@@ -306,55 +304,58 @@ def try_select_single_vocab(
                     return None
                 stop_lengths[i] = ids.numel()
                 stops.append(ids)
-    # The CUDA kernel reads individual logits and aligned float2 statistics.
-    # A partial last tile needs no extra row padding or vector alignment.
+    # The last tile needs no padding, even for the scalar native layout.
     if logits.data_ptr() % logits.element_size() or (
         stats is not None and stats.data_ptr() % 8
     ):
         return None
     layout = []
-    workspace = groups * (_BINS + _STATE_WORDS + (tiles if first_step else 0))
+    workspace = 0
     for i, width in enumerate(beam_widths):
         count = parents[i] * tiles
         target = width * (2 if stop_lengths[i] else 1)
         if (
             not 0 <= leader_rows[i] < leaders
             or not target <= parents[i] * vocab < 2**31
-            or target > _BINS
+            or target > BINS
         ):
             return None
         capacity = max(count, 128 * min(count, target))
-        workspace += capacity + parents[i]
-        if native_decode:
-            workspace += (capacity + _BINS + 1) // 2
-        layout.extend(
+        layout.append(
             (
                 width,
                 leader_rows[i],
-                tail_starts[i],
+                leaders + tail_starts[i],
                 stop_lengths[i],
                 kv_starts[i] if remap else 0,
+                workspace,
+                offsets[i],
             )
         )
+        workspace += capacity + parents[i] + BINS + STATE_SIZE
+        if first_step:
+            workspace += tiles
+        if native_decode:
+            workspace += (capacity + BINS + 1) // 2
     module = _module(
         logits.dtype,
         not first_step and vocab == NUM_TILES * 128,
         first_step,
         native_decode,
+        native_decode and vocab % 16 == 0,
+        device.index,
     )
-    if module is None:
-        return None
     if first_step:
         mode = _raw_mode(module, device, logits.dtype)
     elif native_decode:
         mode = 0
     else:
         mode = get_reduction_mode(device, True, tiles)
-    if mode is None:
+    if mode is None or not 0 <= mode < (54 if first_step else 27):
         return None
 
-    # Keys are reused between the tile and token rounds. The workspace also
-    # holds winners, per-row norms and two independent int32 histogram sets.
+    # Keys are reused between tile and token rounds. Two independent int32
+    # histogram sets occupy STATE_SIZE words in the int64 scratch buffer.
     n = 3 * w if stops else w
     try:
         scratch = logits.new_empty((workspace,), dtype=torch.int64)
@@ -377,7 +378,6 @@ def try_select_single_vocab(
         scores,
         scratch,
         layout,
-        leaders,
         mode,
     ):
         return None

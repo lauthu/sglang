@@ -1,0 +1,475 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-launch CuTe DSL beam selection for the three trie levels.
+
+Each request owns one row of the cooperative grid. The per-request scores,
+prefixes and KV rows are independent allocations. Pass their addresses by
+value so selection can consume the original projection without a pack kernel.
+"""
+
+import math
+
+import cutlass
+from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64, const_expr, cute
+
+from sglang.kernels.ops.sampling._cute_beam import (
+    add_rn,
+    group_arg,
+    reduce_row,
+    sub_rn,
+    view,
+)
+from sglang.kernels.ops.sampling._cute_beam_radix import (
+    STATE_SIZE,
+    add_hist,
+    decode,
+    publish,
+    reset_hist,
+    segment_sync,
+    select_topk,
+    sortable,
+)
+from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
+
+_BLOCK = 256
+_BINS = 2048
+_DECODE_BASE = 25
+_DECODE_STRIDE = 8
+_ROOT_BASE = 15
+_ROOT_STRIDE = 4
+
+
+@cute.jit
+def _pack(key, slot):
+    return (Uint64(key) << Uint64(32)) | Uint64(Uint32(0xFFFFFFFF) - Uint32(slot))
+
+
+@cute.jit
+def _rank(winners, kept, width, order, limit: cutlass.Constexpr):
+    """Rank 32 packed keys per block, using eight lanes per key."""
+    t = cute.arch.thread_idx()[0]
+    bx = cute.arch.block_idx()[0]
+    dest = Int32(-1)
+    mine = Uint64(0)
+    if bx * 32 < kept:
+        for j in cutlass.range_constexpr(limit // _BLOCK):
+            i = t + j * _BLOCK
+            v = Uint64(0)
+            if i < kept:
+                v = Uint64(winners[i])
+            order[i] = v
+        cute.arch.sync_threads()
+        item = bx * 32 + t // 8
+        mine = Uint64(order[item])
+        rank = Int32(0)
+        for j in cutlass.range(limit // 8, unroll=4):
+            rank = rank + Int32(Uint64(order[8 * j + t % 8]) > mine)
+        for d in cutlass.range_constexpr(3):
+            rank = rank + cute.arch.shuffle_sync_bfly(rank, offset=1 << d)
+        if (t % 8 == 0) & (item < kept) & (rank < width):
+            dest = rank
+    return dest, Uint32(mine >> Uint64(32)), Int32(Uint32(0xFFFFFFFF) - Uint32(mine))
+
+
+@cute.jit
+def _parent(prefix, row, c, index, final: cutlass.Constexpr, sparse: cutlass.Constexpr):
+    if const_expr(not final):
+        parent = Int32(prefix[row])
+    else:
+        parent = Int32(prefix[2 * row]) * c + Int32(prefix[2 * row + 1])
+        if const_expr(sparse):
+            # Each pair stores the rank at the start of a 32-prefix word
+            # and the bitmap for that word. Missing AB maps to row zero.
+            word = 2 * (parent >> 5)
+            bits = Uint32(index[word + 1])
+            bit = Uint32(1) << Uint32(parent & 31)
+            parent = Int32(0)
+            if (bits & bit) != Uint32(0):
+                before = cute.arch.popc(bits & (bit - Uint32(1)))
+                parent = index[word] + Int32(before) + 1
+    return parent
+
+
+@cute.jit
+def _padding_slot(slots, start, degree, j):
+    # Invert the rank of the j-th gap. slots[i] - i counts preceding gaps.
+    lo = Int32(0)
+    hi = degree
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if slots[start + mid] - mid <= j:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo + j
+
+
+class TrieDecode:
+    """D1 always remaps one KV slot. Final D2 uses dense or CSR children."""
+
+    NUM_PARAMS = _DECODE_BASE + _DECODE_STRIDE * MAX_GROUPS
+
+    def __init__(self, final: bool, sparse: bool):
+        self.final = final
+        self.sparse = sparse
+
+    @cute.kernel
+    def single_trie_kernel(self, params: tuple):
+        t = cute.arch.thread_idx()[0]
+        bx, group, _ = cute.arch.block_idx()
+        blocks = cute.arch.grid_dim()[0]
+        first = bx * _BLOCK + t
+        stride = blocks * _BLOCK
+
+        logits = view(params[0], Float32)
+        stats = view(params[1], Float32)
+        ptr = view(params[2], Int32)
+        children = view(params[3], Int32)
+        slots = view(params[4], Int32)
+        index = view(params[5], Int32)
+        mask = view(params[6], Uint8)
+        table = view(params[7], Int32)
+        tokens = view(params[8], Int64)
+        parents = view(params[9], Int64)
+        scores = view(params[10], Float32)
+        out_prefix = view(params[11], Int64)
+        old_kv = view(params[12], Int32)
+        new_kv = view(params[13], Int32)
+        pitch = params[18]
+        c = Int32(params[19])
+        row_stride = Int32(params[20])
+        key_stride = Int32(params[21])
+        token_start = Int32(params[22])
+        mode = Int32(params[23])
+        tiles = Int32(params[24])
+
+        prefix = view(group_arg(params, _DECODE_BASE, _DECODE_STRIDE, group), Int64)
+        cum = view(group_arg(params, _DECODE_BASE + 1, _DECODE_STRIDE, group), Float32)
+        kv_rows = view(
+            group_arg(params, _DECODE_BASE + 2, _DECODE_STRIDE, group), Int64
+        )
+        width = Int32(group_arg(params, _DECODE_BASE + 3, _DECODE_STRIDE, group))
+        leader = Int32(group_arg(params, _DECODE_BASE + 4, _DECODE_STRIDE, group))
+        tail = Int32(group_arg(params, _DECODE_BASE + 5, _DECODE_STRIDE, group))
+        kv_start = group_arg(params, _DECODE_BASE + 6, _DECODE_STRIDE, group)
+        offset = Int32(group_arg(params, _DECODE_BASE + 7, _DECODE_STRIDE, group))
+        state = view(params[14] + Int64(group * STATE_SIZE * 4), Int32)
+        winners = view(params[15] + Int64(group * _BINS * 8), Uint64)
+        keys = view(params[16] + Int64(offset * key_stride) * Int64(8), Uint64)
+        codes = view(params[17] + Int64(offset * row_stride) * Int64(4), Int32)
+
+        smem = cutlass.memory.SmemAllocator()
+        order = smem.allocate_tensor(Uint64, cute.make_layout(_BINS), byte_alignment=16)
+        hist = cute.recast_tensor(order, Int32)
+        warp = smem.allocate_tensor(Float32, cute.make_layout(16), byte_alignment=8)
+        aux = smem.allocate_tensor(Int32, cute.make_layout(11), byte_alignment=4)
+        base = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
+
+        # Reset private state inside the launch so graph replay needs no memset.
+        neg = sortable(Float32(-math.inf))
+        lower = min(width, min(c, row_stride))
+        for i in cutlass.range(first, STATE_SIZE, stride):
+            state[i] = Int32(0)
+        reset_hist(hist)
+        phase = segment_sync(state, Int32(0))
+        for row in cutlass.range(bx, width, blocks):
+            src = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
+            parent = _parent(prefix, row, c, index, self.final, self.sparse)
+            start = ptr[parent]
+            degree = ptr[parent + 1] - start
+            # Only the first ceil(width / lower) rows need masked slots.
+            # All later padding loses to these keys on (score, -flat).
+            count = Int32(
+                cutlass.select_(row * lower < width, max(degree, lower), degree)
+            )
+            prior = cum[row]
+            if t == 0:
+                base[0] = cute.arch.atomic_add(
+                    state.iterator, count, sem="relaxed", scope="gpu"
+                )
+                if const_expr(not self.final):
+                    old_kv[offset + row] = table[kv_rows[row] * pitch + kv_start]
+            mx, lse = reduce_row(stats, src * tiles, warp, mode, tiles)
+            pos = base[0]
+            for i in cutlass.range(t, count, _BLOCK):
+                key = neg
+                slot = Int32(0)
+                code = Int32(0)
+                if i < degree:
+                    code = children[start + i]
+                    if const_expr(self.sparse):
+                        slot = slots[start + i]
+                    else:
+                        slot = code
+                    z = logits[src * c + code]
+                    if prior != Float32(-math.inf):
+                        key = sortable(add_rn(prior, sub_rn(sub_rn(z, mx), lse)))
+                    if const_expr(self.sparse):
+                        code = Int32(
+                            cutlass.select_(
+                                z == Float32(-math.inf), children[start], code
+                            )
+                        )
+                else:
+                    if const_expr(self.sparse):
+                        slot = _padding_slot(slots, start, degree, i - degree)
+                        if degree > 0:
+                            code = children[start]
+                    else:
+                        slot = _padding_slot(children, start, degree, i - degree)
+                flat = row * row_stride + slot
+                if const_expr(self.sparse):
+                    codes[flat] = code
+                keys[pos + i] = _pack(key, flat)
+                add_hist(hist, Int32(key >> Uint32(21)))
+            cute.arch.sync_threads()
+        publish(hist, state)
+        kept, phase = select_topk(
+            keys, winners, state, Int32(-1), width, hist, aux, phase
+        )
+        rank, key, flat = _rank(winners, kept, width, order, _BINS)
+        if rank >= 0:
+            row = flat // row_stride
+            dest = offset + rank
+            if const_expr(self.sparse):
+                code = codes[flat]
+            else:
+                code = flat % row_stride
+                if key == neg:
+                    parent = _parent(prefix, row, c, index, self.final, self.sparse)
+                    if (cum[row] != Float32(-math.inf)) | (
+                        mask[parent * c + code] == Uint8(0)
+                    ):
+                        start = ptr[parent]
+                        code = Int32(0)
+                        if start < ptr[parent + 1]:
+                            code = children[start]
+            tokens[dest] = Int64(token_start + code)
+            parents[dest] = Int64(row)
+            scores[dest] = decode(key)
+            if const_expr(not self.final):
+                out_prefix[2 * dest] = prefix[row]
+                out_prefix[2 * dest + 1] = Int64(code)
+                kv = old_kv[offset + row]
+                new_kv[dest] = kv
+                table[kv_rows[rank] * pitch + kv_start] = kv
+
+
+@cute.jit
+def _max(a, b):
+    return Float32(cutlass.select_(cute.math.isnan(b) | (b > a), b, a))
+
+
+@cute.jit
+def _warp_max(m):
+    for j in cutlass.range_constexpr(5):
+        m = _max(m, cute.arch.shuffle_sync_down(m, offset=16 >> j))
+    return m
+
+
+@cute.jit
+def _block_max(x, warp):
+    t = cute.arch.thread_idx()[0]
+    m = _warp_max(x)
+    if t % 32 == 0:
+        warp[t // 32] = m
+    cute.arch.sync_threads()
+    if t < 32:
+        v = Float32(-math.inf)
+        if t < 8:
+            v = warp[t]
+        v = _warp_max(v)
+        if t == 0:
+            warp[0] = v
+    cute.arch.sync_threads()
+    return warp[0]
+
+
+@cute.jit
+def _block_sum(x, scratch):
+    # ATen reduces by descending offsets. Only thread zero consumes the sum.
+    t = cute.arch.thread_idx()[0]
+    for j in cutlass.range_constexpr(3):
+        step = 128 >> j
+        if (t >= step) & (t < 2 * step):
+            scratch[t] = x
+        cute.arch.sync_threads()
+        if t < step:
+            x = add_rn(x, scratch[t + step])
+    if t < 32:
+        for j in cutlass.range_constexpr(5):
+            x = add_rn(x, cute.arch.shuffle_sync_down(x, offset=16 >> j))
+    return x
+
+
+@cute.jit
+def _partial(row, n, shift, lane, stride):
+    # The ATen exp buffer is aligned even if the source row is unaligned.
+    # Four independent sums reproduce its float4 accumulators exactly.
+    acc = cute.make_rmem_tensor(4, Float32)
+    acc.fill(Float32(0))
+    for i in cutlass.range(lane, n // 4, stride):
+        for j in cutlass.range_constexpr(4):
+            z = sub_rn(row[4 * i + j], shift)
+            acc[j] = add_rn(acc[j], cute.math.exp(z, fastmath=False))
+    if lane < n % 4:
+        z = sub_rn(row[n - n % 4 + lane], shift)
+        acc[0] = add_rn(acc[0], cute.math.exp(z, fastmath=False))
+    return add_rn(add_rn(add_rn(acc[0], acc[1]), acc[2]), acc[3])
+
+
+@cute.jit
+def _write_root(tokens, parents, scores, prefix, start, dest, code, score):
+    tokens[dest] = Int64(start + code)
+    parents[dest] = Int64(0)
+    scores[dest] = score
+    if prefix != Int64(0):
+        view(prefix, Int64)[dest] = Int64(code)
+
+
+class TriePrefill:
+    """D0 ranks raw logits, then subtracts the full-vocabulary normalizer."""
+
+    NUM_PARAMS = _ROOT_BASE + _ROOT_STRIDE * MAX_GROUPS
+
+    @cute.kernel
+    def single_trie_prefill_kernel(self, params: tuple):
+        t = cute.arch.thread_idx()[0]
+        bx, group, _ = cute.arch.block_idx()
+        blocks = cute.arch.grid_dim()[0]
+        first = bx * _BLOCK + t
+        stride = blocks * _BLOCK
+        cum = view(group_arg(params, _ROOT_BASE, _ROOT_STRIDE, group), Float32)
+        leader = Int32(group_arg(params, _ROOT_BASE + 1, _ROOT_STRIDE, group))
+        width = Int32(group_arg(params, _ROOT_BASE + 2, _ROOT_STRIDE, group))
+        offset = Int32(group_arg(params, _ROOT_BASE + 3, _ROOT_STRIDE, group))
+        columns = Int32(params[11])
+        c = Int32(params[12])
+        valid = Int32(params[13])
+        token_start = Int32(params[14])
+        row = view(params[0] + Int64(leader * columns) * Int64(4), Float32)
+        children = view(params[1], Int32)
+        mask = view(params[2], Uint8)
+        tokens = view(params[3], Int64)
+        parents = view(params[4], Int64)
+        scores = view(params[5], Float32)
+        prefix = params[6]
+        state = view(params[7] + Int64(group * STATE_SIZE * 4), Int32)
+        winners = view(params[8] + Int64(group * _BINS * 8), Uint64)
+        keys = view(params[9] + Int64(group * c * 8), Uint64)
+        partial = view(params[10] + Int64(group * 2 * _BLOCK * 4), Float32)
+
+        smem = cutlass.memory.SmemAllocator()
+        order = smem.allocate_tensor(Uint64, cute.make_layout(_BINS), byte_alignment=16)
+        hist = cute.recast_tensor(order, Int32)
+        warp = smem.allocate_tensor(Float32, cute.make_layout(16), byte_alignment=8)
+        scratch = smem.allocate_tensor(
+            Float32, cute.make_layout(_BLOCK), byte_alignment=4
+        )
+        aux = smem.allocate_tensor(Int32, cute.make_layout(11), byte_alignment=4)
+        best = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
+
+        target = min(width, c)
+        n = max(target, valid)
+        neg = sortable(Float32(-math.inf))
+        if n > _BINS:
+            for i in cutlass.range(first, STATE_SIZE, stride):
+                state[i] = Int32(0)
+            reset_hist(hist)
+        elif first == 0:
+            state[STATE_SIZE - 1] = Int32(0)
+        for i in cutlass.range(first, n, stride):
+            code = children[i]
+            key = neg
+            if i < valid:
+                key = sortable(row[token_start + code])
+            packed = _pack(key, code)
+            if n <= _BINS:
+                winners[i] = packed
+            else:
+                keys[i] = packed
+                add_hist(hist, Int32(key >> Uint32(21)))
+
+        # Reuse the initialization and first radix barriers to publish the
+        # full-vocabulary maximum, then the per-block exp sums.
+        m = Float32(-math.inf)
+        for i in cutlass.range(first, columns, stride):
+            m = _max(m, row[i])
+        m = _block_max(m, warp)
+        if t == 0:
+            partial[bx] = m
+            best[0] = Int32(-1)
+        phase = segment_sync(state, Int32(0))
+        m = Float32(-math.inf)
+        if t < blocks:
+            m = partial[t]
+        shift = _block_max(m, warp)
+        if (shift == Float32(math.inf)) | (shift == Float32(-math.inf)):
+            shift = Float32(0)
+
+        # ATen uses 512 logical threads. Emulate its first reduction step
+        # with two independent lanes per thread of our 256-thread CTA.
+        parts = Int32(1)
+        if columns > 255 * 512:
+            parts = (columns + 8191) // 8192
+        if bx < parts:
+            lane = bx * 512 + t
+            a = _partial(row, columns, shift, lane, parts * 512)
+            b = _partial(row, columns, shift, lane + _BLOCK, parts * 512)
+            value = _block_sum(add_rn(a, b), scratch)
+            if t == 0:
+                partial[_BLOCK + bx] = value
+        kept = n
+        if n > _BINS:
+            publish(hist, state)
+            kept, phase = select_topk(
+                keys, winners, state, n, target, hist, aux, phase, min_pass=1
+            )
+        else:
+            phase = segment_sync(state, phase)
+        piece = Float32(0)
+        if t < parts:
+            piece = partial[_BLOCK + t]
+        total = _block_sum(piece, scratch)
+        if t == 0:
+            warp[0] = add_rn(cute.math.log(total, fastmath=False), shift)
+        cute.arch.sync_threads()
+        lse = warp[0]
+        rank = Int32(-1)
+        key = neg
+        slot = Int32(0)
+        if kept <= 256:
+            rank, key, slot = _rank(winners, kept, target, order, 256)
+        else:
+            rank, key, slot = _rank(winners, kept, target, order, _BINS)
+        if rank >= 0:
+            prior = cum[0]
+            score = Float32(-math.inf)
+            if (prior != Float32(-math.inf)) & (key != neg):
+                score = add_rn(prior, sub_rn(decode(key), lse))
+            # A dead parent retains its legal child, while a padding slot
+            # uses the first child. Keep the exact mask fallback on -inf.
+            code = slot
+            if (key == neg) & (
+                (prior != Float32(-math.inf)) | (mask[slot] == Uint8(0))
+            ):
+                code = children[0]
+            _write_root(
+                tokens, parents, scores, prefix, token_start, offset + rank, code, score
+            )
+            if rank == 0:
+                best[0] = code
+        if target < width:
+            # Only the block containing rank zero needs to pad W > C.
+            cute.arch.sync_threads()
+            if best[0] >= 0:
+                for i in cutlass.range(target + t, width, _BLOCK):
+                    _write_root(
+                        tokens,
+                        parents,
+                        scores,
+                        prefix,
+                        token_start,
+                        offset + i,
+                        best[0],
+                        Float32(-math.inf),
+                    )
