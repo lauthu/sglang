@@ -16,6 +16,7 @@ from sglang.kernels.ops.sampling._single_beam_vocab import (
     prepare_vocab_prefill,
     try_select_single_vocab,
 )
+from sglang.srt.layers.logsumexp import row_logsumexp
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.beam_selection import reference_vocab
 from sglang.test.test_utils import CustomTestCase
@@ -176,7 +177,9 @@ class TestSingleBeamVocab(CustomTestCase):
             cum_logprobs=[piece.clone() for piece in cum.split(1)],
         )
         # Preparation must warm the selector itself as well as the probe.
-        self.assertTrue(prepare_vocab_prefill(logits.device, dtype))
+        self.assertTrue(
+            prepare_vocab_prefill(logits.device, dtype, vocab, row_logsumexp)
+        )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = try_select_single_vocab(**args)
@@ -186,9 +189,22 @@ class TestSingleBeamVocab(CustomTestCase):
         self._assert_equal(try_select_single_vocab(**args), expected)
 
     def test_prefill_from_logits(self):
-        self.assertTrue(prepare_vocab_prefill(torch.device("cuda")))
-        self.assertFalse(prepare_vocab_prefill(torch.device("cpu")))
-        self.assertFalse(prepare_vocab_prefill(torch.device("cuda"), torch.int32))
+        device = torch.device("cuda")
+        self.assertTrue(
+            prepare_vocab_prefill(device, torch.float32, 16384, row_logsumexp)
+        )
+        self.assertFalse(
+            prepare_vocab_prefill(
+                torch.device("cpu"), torch.float32, 16384, row_logsumexp
+            )
+        )
+        self.assertFalse(
+            prepare_vocab_prefill(device, torch.int32, 16384, row_logsumexp)
+        )
+        # The installed reference uses a different reduction for smaller widths.
+        self.assertFalse(
+            prepare_vocab_prefill(device, torch.float32, 8192, row_logsumexp)
+        )
         self._check_prefill(torch.float32, 151936)
         self._check_prefill(torch.bfloat16, 32000)
         self._check_prefill(torch.float16, 32769, final=True)
@@ -204,6 +220,16 @@ class TestSingleBeamVocab(CustomTestCase):
         )
         self.assertIsNone(try_select_single_vocab(**args))
         args["beam_widths"] = [256]
+        self.assertIsNone(try_select_single_vocab(**args))
+        backing = torch.zeros(16385, device="cuda")
+        self.assertTrue(
+            prepare_vocab_prefill(backing.device, backing.dtype, 16384, row_logsumexp)
+        )
+        # A contiguous view can still start in the middle of a vector.
+        args["leader_logits"] = backing[1:].view(1, -1)
+        self.assertIsNone(try_select_single_vocab(**args))
+        args["leader_logits"] = backing[:-1].view(1, -1)
+        self.assertIsNotNone(try_select_single_vocab(**args))
         self.assertIsNone(try_select_single_vocab(**args, kv_len=1))
         stats = self._packed_stats(args["leader_logits"])
         self.assertIsNone(try_select_single_vocab(**args, leader_tile_stats=stats))
@@ -211,7 +237,12 @@ class TestSingleBeamVocab(CustomTestCase):
     def test_oom_only_retries_before_launch(self):
         from sglang.srt.beam_search.mega_selection import launch_mega_segments
 
-        logits = torch.arange(512, device="cuda", dtype=torch.float32).view(2, 256)
+        logits = torch.arange(32768, device="cuda", dtype=torch.float32).view(2, 16384)
+        self.assertTrue(
+            prepare_vocab_prefill(
+                logits.device, logits.dtype, logits.size(1), row_logsumexp
+            )
+        )
         logits[1].neg_()
         priors = torch.zeros(2, device="cuda")
         attempts = []
@@ -253,7 +284,6 @@ class TestSingleBeamVocab(CustomTestCase):
     ):
         from sglang.srt.beam_search.coordinator import _rows_topk_logprobs
         from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
-        from sglang.srt.layers.logsumexp import row_logsumexp
 
         width = 64
         device = torch.device("cuda", torch.cuda.current_device())
@@ -366,7 +396,6 @@ class TestSingleBeamVocab(CustomTestCase):
     def test_native_mixed_width_graph_and_kv(self):
         from sglang.srt.beam_search.coordinator import _rows_topk_logprobs
         from sglang.srt.beam_search.joint_select import joint_select
-        from sglang.srt.layers.logsumexp import row_logsumexp
 
         device = torch.device("cuda", torch.cuda.current_device())
         dtype, vocab, widths = torch.float32, 32001, [33, 64]

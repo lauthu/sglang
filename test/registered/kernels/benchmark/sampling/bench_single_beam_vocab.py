@@ -1,22 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Eager vocabulary LM head through selection, including EOS and decode KV remap.
 
-BF16 decode models shared-context attention. At V=151936 the SM120 Mega
-path uses the tiled LM head. Other shapes and FP32 decode use native logits.
+BF16 decode models shared-context attention. Both selectors consume
+the original projection and its physical row stride.
 """
 
 import torch
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.benchmark import marker
-from sglang.kernels.ops.gemm.vocab_head_projection import (
-    fused_vocab_head_project,
-    fused_vocab_head_projection_supported,
-)
 from sglang.kernels.ops.sampling._single_beam import supported_arch
 from sglang.kernels.ops.sampling._single_beam_vocab import (
     prepare_native_decode,
-    prepare_tiled_decode,
     prepare_vocab_prefill,
     try_select_single_vocab,
 )
@@ -71,9 +65,11 @@ def benchmark(phase: str, groups: int, eos: bool, vocab: int, impl: str):
         weight[vocab - 291] = x[0] * 0.01
     stop = torch.tensor([vocab - 291] if eos else [], device="cuda", dtype=torch.int64)
     cum = tuple(
-        torch.zeros(1, device="cuda")
-        if first_step
-        else -torch.rand(width, device="cuda", generator=gen)
+        (
+            torch.zeros(1, device="cuda")
+            if first_step
+            else -torch.rand(width, device="cuda", generator=gen)
+        )
         for _ in range(groups)
     )
     rows = tuple(
@@ -82,33 +78,15 @@ def benchmark(phase: str, groups: int, eos: bool, vocab: int, impl: str):
     kv = torch.arange(count * 1024, device="cuda", dtype=torch.int32).view(count, 1024)
     prefix, kv_len = 128, 2
     single = impl == "single"
-    tiled = (
-        single
-        and dtype == torch.bfloat16
-        and current_arch().is_sm(12, 0)
-        and vocab == 151936
-    )
     if single:
-        if first_step:
-            ready = prepare_vocab_prefill(x.device, dtype)
-        elif tiled:
-            ready = fused_vocab_head_projection_supported(
-                x, weight, vocab
-            ) and prepare_tiled_decode(x.device, vocab)
-        else:
-            ready = prepare_native_decode(x.device, dtype, vocab, row_logsumexp)
+        prepare = prepare_vocab_prefill if first_step else prepare_native_decode
+        ready = prepare(x.device, dtype, vocab, row_logsumexp)
         if not ready:
             marker.skip(f"Unsupported or uncalibrated {phase} selector for V={vocab}")
 
     def run(x, weight, cum, stop, kv, rows):
-        stats = None
-        if tiled:
-            logits, stats = fused_vocab_head_project(
-                x, weight, vocab_size=vocab, defer_merge=True
-            )
-        else:
-            # Keep the physical row stride of the padded BF16 LM head.
-            logits = torch.nn.functional.linear(x, weight)[:, :vocab].to(dtype)
+        # Keep the physical row stride of the padded BF16 LM head.
+        logits = torch.nn.functional.linear(x, weight)[:, :vocab].to(dtype)
 
         if not single:
             results = []
@@ -135,13 +113,11 @@ def benchmark(phase: str, groups: int, eos: bool, vocab: int, impl: str):
             beam_widths=[width] * groups,
             cum_logprobs=cum,
             stop_token_ids=[stop] * groups,
-            native_decode=not first_step and not tiled,
+            native_decode=not first_step,
             tail_logits=None if first_step else logits[groups:],
-            tail_starts=None
-            if first_step
-            else [i * (width - 1) for i in range(groups)],
-            leader_tile_stats=None if stats is None else stats[:groups],
-            tail_tile_stats=None if stats is None else stats[groups:],
+            tail_starts=(
+                None if first_step else [i * (width - 1) for i in range(groups)]
+            ),
             req_to_token=None if first_step else kv,
             kv_rows=None if first_step else rows,
             kv_starts=None if first_step else [prefix] * groups,

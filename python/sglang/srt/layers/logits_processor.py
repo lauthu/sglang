@@ -314,9 +314,8 @@ class LogitsProcessorOutput:
     # selection; see beam_search.logits_capture.
     beam: Optional[BeamLogitsCapture] = None
     beam_normalizer: Optional[torch.Tensor] = None
-    # Decode only. Packed (FP32 max, FP32 shifted exp sum) per LM-head
-    # tile when selection will compute the normalizer.
-    beam_tile_stats: Optional[torch.Tensor] = None
+    # Fused trie decode retains the rounded BF16 logits for normalization.
+    beam_vocab_logits: Optional[torch.Tensor] = None
 
     ## Part 5: Customized Info
     customized_info: Optional[Dict[str, List[Any]]] = None
@@ -860,28 +859,13 @@ class LogitsProcessor(nn.Module):
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
             # Compute logits for both input and sampled tokens.
-            beam_normalizer = beam_tile_stats = None
+            beam_normalizer = beam_vocab_logits = None
             if self.beam_trie_output_head is None:
-                fused_vocab = None
-                if (
-                    logits_metadata.logits_in_lm_head_dtype
-                    and envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
-                ):
-                    from sglang.srt.beam_search.mega_selection import (
-                        beam_vocab_logits,
-                    )
-
-                    fused_vocab = beam_vocab_logits(
-                        self, pruned_states, lm_head, logits_metadata
-                    )
-                if fused_vocab is not None:
-                    logits, beam_normalizer, beam_tile_stats = fused_vocab
-                else:
-                    logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+                logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 
-                logits, beam_normalizer, beam_tile_stats = beam_trie_logits(
+                logits, beam_normalizer, beam_vocab_logits = beam_trie_logits(
                     self, pruned_states, lm_head, logits_metadata
                 )
             sampled_logits = (
@@ -895,7 +879,7 @@ class LogitsProcessor(nn.Module):
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
                 beam_normalizer=beam_normalizer,
-                beam_tile_stats=beam_tile_stats,
+                beam_vocab_logits=beam_vocab_logits,
             )
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(

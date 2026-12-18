@@ -16,6 +16,9 @@ from sglang.kernels.ops.sampling._single_beam_trie import (
     prepare_trie_prefill,
     try_select_single_trie,
 )
+from sglang.kernels.ops.sampling._single_trie_norm import prepare_trie_norm
+from sglang.srt.beam_search.trie_output_head import normalize_trie_logits
+from sglang.srt.layers.logsumexp import row_logsumexp
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.beam_selection import reference_trie
 from sglang.test.test_utils import CustomTestCase
@@ -150,7 +153,17 @@ class TestSingleBeamTrie(CustomTestCase):
         self._check_root(256, [1800], final=True, empty=True)
         self._check_root(256, [128, 17], vocab_size=128257)
 
-    def _check(self, depth, widths, c, *, sparse=False, subset=False, tiles=1187):
+    def _check(
+        self,
+        depth,
+        widths,
+        c,
+        *,
+        sparse=False,
+        subset=False,
+        tiles=1187,
+        retained_vocab=None,
+    ):
         # K1 retains requests in other chunks and at other depths.
         # Neither the leaders nor the tails in this launch need be adjacent.
         w = sum(widths)
@@ -196,11 +209,34 @@ class TestSingleBeamTrie(CustomTestCase):
             codebook_size=c, child_masks=mask, sparse_csr=csr
         )
         self.assertIsNotNone(meta)
-        z = torch.randn((physical, c), device=device, generator=gen)
-        prior = torch.randn(w, device=device, generator=gen)
-        pairs = torch.rand((physical, tiles, 2), device=device, generator=gen)
-        pairs[..., 1].mul_(127).add_(1)
-        stats = pairs.view(torch.int64).squeeze(-1)
+        if retained_vocab is None:
+            z = torch.randn((physical, c), device=device, generator=gen)
+            prior = torch.randn(w, device=device, generator=gen)
+            pairs = torch.rand((physical, tiles, 2), device=device, generator=gen)
+            pairs[..., 1].mul_(127).add_(1)
+            stats = pairs.view(torch.int64).squeeze(-1)
+            token_start = 32000
+        else:
+            self.assertTrue(prepare_trie_norm(device, retained_vocab, row_logsumexp))
+            self.assertTrue(
+                prepare_trie_decode(
+                    device,
+                    final=final,
+                    sparse=sparse,
+                    max_degree=meta.max_degree,
+                    width=min(widths),
+                    retain_logits=True,
+                )
+            )
+            stats = torch.randn(
+                (physical, retained_vocab),
+                device=device,
+                generator=gen,
+                dtype=torch.bfloat16,
+            )
+            token_start = 128
+            z = stats[:, token_start : token_start + c].float().contiguous()
+            prior = torch.randn(w, device=device, generator=gen)
         table = torch.arange((w + 3) * 8, device=device, dtype=torch.int32).view(-1, 8)
         ref_table = table.clone()
         rows = torch.randperm(w, device=device, generator=gen) + 1
@@ -215,7 +251,7 @@ class TestSingleBeamTrie(CustomTestCase):
             "depth": depth,
             "final": final,
             "codebook_size": c,
-            "token_start": 32000,
+            "token_start": token_start,
             "child_masks": mask,
             "sparse_csr": csr,
             "kv_rows": None if final else rows,
@@ -225,14 +261,38 @@ class TestSingleBeamTrie(CustomTestCase):
         candidate = dict(
             args,
             metadata=meta,
-            leader_tile_stats=stats[:leaders],
-            tail_tile_stats=stats[leaders:],
+            leader_tile_stats=stats[:leaders] if retained_vocab is None else None,
+            tail_tile_stats=stats[leaders:] if retained_vocab is None else None,
+            vocab_logits=stats if retained_vocab is not None else None,
             req_to_token=None if final else table,
         )
 
+        if retained_vocab is not None:
+            candidate["prepared_only"] = True
+            if not final:
+                # A short tail selects a different Triton reduction tree. Decline
+                # before writing any of this batch's KV slots.
+                short = stats[:, : 8192 + 128].contiguous()
+                self.assertFalse(
+                    prepare_trie_norm(device, short.shape[1], row_logsumexp)
+                )
+                self.assertIsNone(
+                    try_select_single_trie(
+                        **dict(
+                            candidate,
+                            vocab_logits=short,
+                        )
+                    )
+                )
+                self.assertTrue(torch.equal(table, ref_table))
+
         def compare(out):
             self.assertIsNotNone(out)
-            norm = merge_tile_stats(stats, pack_tile_max=False)
+            norm = (
+                normalize_trie_logits(stats)
+                if retained_vocab is not None
+                else merge_tile_stats(stats, pack_tile_max=False)
+            )
             ref = reference_trie(
                 **args,
                 leader_normalizer=norm[:leaders],
@@ -291,6 +351,13 @@ class TestSingleBeamTrie(CustomTestCase):
             graph.replay()
             compare(out)
 
+        if retained_vocab is not None:
+            # Alter only the last partial chunk, outside the SID range. Replaying
+            # must re-read it and fold logaddexp in the original 8K chunk order.
+            stats[::2, -1] = 20
+            replay()
+            return
+
         if len(widths) > 1:
             # Only the first group needs to refine tied scores into the
             # physical index. Independent barriers must tolerate extra passes.
@@ -321,6 +388,113 @@ class TestSingleBeamTrie(CustomTestCase):
         pairs[leader_rows[0], :, 1] = 0
         z[tail_starts[0] + leaders].zero_()
         replay()
+
+    def test_retained_vocab(self):
+        # Include physical rows owned by another launch between the two groups.
+        # A single 16K reduction or a different merge order changes score bits.
+        for depth, sparse, c, chunks in (
+            (1, False, 256, 1),
+            (2, False, 256, 2),
+            (2, True, 8192, 2),
+        ):
+            with self.subTest(depth=depth, sparse=sparse):
+                self._check(
+                    depth,
+                    [64, 48],
+                    c,
+                    sparse=sparse,
+                    subset=True,
+                    retained_vocab=chunks * 8192 + 4480,
+                )
+
+    def test_retained_logits_preserve_local_order_at_global_cutoff(self):
+        # Only 63 of the 64 tied scores from the first parent can survive.
+        # Its logits remain distinct in BF16 and all round to the same
+        # value after subtracting 10. Local top-k orders them by raw logit.
+        w, c, start = 64, 512, 128
+        raw = torch.full((w, 8192), -32, dtype=torch.bfloat16, device="cuda")
+        raw[:, 0] = 10
+        raw[0, start : start + 65] = torch.arange(65, device="cuda") * 2**-29
+        raw[1, start] = 8
+        sid = raw[:, start : start + c].float().contiguous()
+        mask = torch.zeros((c, c), dtype=torch.bool, device="cuda")
+        mask[0, :65] = True
+        mask[1, 0] = True
+        prior = torch.full((w,), -torch.inf, device="cuda")
+        prior[:2] = 0
+        prefix = torch.arange(w, device="cuda")
+        table = prefix.int().view(w, 1)
+        meta = build_single_trie_metadata(codebook_size=c, child_masks=mask)
+        self.assertTrue(prepare_trie_norm(raw.device, raw.shape[1], row_logsumexp))
+        out = try_select_single_trie(
+            metadata=meta,
+            leader_logits=sid[:1],
+            tail_logits=sid[1:],
+            vocab_logits=raw,
+            leader_rows=[0],
+            tail_starts=[0],
+            beam_widths=[w],
+            prefix_codes=prefix[:, None],
+            cum_logprobs=prior,
+            depth=1,
+            final=False,
+            codebook_size=c,
+            token_start=start,
+            child_masks=mask,
+            sparse_csr=None,
+            req_to_token=table,
+            kv_rows=prefix,
+            kv_starts=[0],
+            kv_len=1,
+        )
+        self.assertIsNotNone(out)
+        maxima, log_sums = row_logsumexp(raw)
+        vals, ids = sid.masked_fill(~mask[:w], -torch.inf).topk(w)
+        scores = prior[:, None] + ((vals - maxima[:, None]) - log_sums[:, None])
+        expected, slots = scores.flatten().topk(w)
+        self.assertEqual((ids.flatten()[slots] == 1).sum().item(), 0)
+        self.assertTrue(torch.equal(out.tokens, ids.flatten()[slots] + start))
+        self.assertTrue(torch.equal(out.parent_idx, slots // w))
+        self.assertTrue(torch.equal(table.flatten(), (slots // w).int()))
+        self.assertTrue(
+            torch.equal(out.cum_logprobs.view(torch.int32), expected.view(torch.int32))
+        )
+
+    def test_sparse_padding_uses_codebook_width(self):
+        # A CSR row with one legal but masked code has W fallback positions
+        # in the original C-wide mask, even when its physical stride is 32.
+        w, c, start = 64, 256, 128
+        raw = torch.zeros((w, 8192), dtype=torch.bfloat16, device="cuda")
+        raw[:, start + 7] = -torch.inf
+        sid = raw[:, start : start + c].float().contiguous()
+        csr = (
+            torch.tensor([0], device="cuda", dtype=torch.int32),
+            torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+            torch.tensor([7], device="cuda", dtype=torch.int16),
+            1,
+        )
+        meta = build_single_trie_metadata(codebook_size=c, sparse_csr=csr)
+        self.assertTrue(prepare_trie_norm(raw.device, raw.shape[1], row_logsumexp))
+        out = try_select_single_trie(
+            metadata=meta,
+            leader_logits=sid[:1],
+            tail_logits=sid[1:],
+            vocab_logits=raw,
+            leader_rows=[0],
+            tail_starts=[0],
+            beam_widths=[w],
+            prefix_codes=torch.zeros((w, 2), device="cuda", dtype=torch.long),
+            cum_logprobs=torch.zeros(w, device="cuda"),
+            depth=2,
+            final=True,
+            codebook_size=c,
+            token_start=start,
+            sparse_csr=csr,
+        )
+        self.assertIsNotNone(out)
+        self.assertEqual(out.tokens.tolist(), [start + 7] * w)
+        self.assertEqual(out.parent_idx.tolist(), [0] * w)
+        self.assertTrue(out.cum_logprobs.isneginf().all().item())
 
     def test_raw_cutoff_before_rounded_ties(self):
         # A larger raw logit can tie a smaller one after subtracting the

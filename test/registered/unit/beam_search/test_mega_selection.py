@@ -35,7 +35,6 @@ from sglang.srt.beam_search.logits_capture import (
 from sglang.srt.beam_search.mega_selection import (
     MegaBeamSelector,
     MegaVocabBeamSelector,
-    _uses_tiled_vocab_head,
     defer_mega_merge,
 )
 from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
@@ -44,6 +43,7 @@ from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint, _SparseLe
 from sglang.srt.beam_search.trie_output_head import (
     BeamTrieOutputHead,
     compute_beam_trie_logits,
+    normalize_trie_logits,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import (
@@ -210,8 +210,8 @@ def _decode_batch(trie, widths, depths):
         if trie is None:
             group.max_new_tokens = 4
         else:
-            group.trie_prefix_codes = torch.arange(width * depth, device="cuda").view(
-                width, depth
+            group.trie_prefix_codes = (
+                torch.arange(width * depth, device="cuda").view(width, depth) % CODEBOOK
             )
         req.kv.kv_committed_len = req.kv.kv_allocated_len = group.prompt_len + depth
         coord._spawn_member_rows(group, req)
@@ -225,6 +225,14 @@ def _decode_batch(trie, widths, depths):
         forward_iter=3,
     )
     return coord, batch
+
+
+def _selection_bits(selection):
+    fields = msgspec.structs.asdict(selection)
+    for key, value in fields.items():
+        if value.dtype == torch.float32:
+            fields[key] = value.view(torch.int32)
+    return fields
 
 
 class _FakeLmHead(VocabParallelEmbedding):
@@ -303,9 +311,11 @@ class TestMegaSelection(CustomTestCase):
                 reqs[0].kv.kv_committed_len = PROMPT_LEN + tick
                 batch = SimpleNamespace(
                     reqs=reqs,
-                    beam_tail=BeamTail(1, [BeamTailEntry(group, 0, 0, width - 1)])
-                    if tick
-                    else None,
+                    beam_tail=(
+                        BeamTail(1, [BeamTailEntry(group, 0, 0, width - 1)])
+                        if tick
+                        else None
+                    ),
                     forward_mode=mode,
                     forward_iter=tick,
                     spec_algorithm=SimpleNamespace(is_none=lambda: True),
@@ -332,8 +342,12 @@ class TestMegaSelection(CustomTestCase):
         # decode step should not force the entire launch to fall back.
         self.assertFalse(trie.can_select(group))
         trie._single_metadata[1] = object()
-        vocab._tiled_ready = True
+        vocab._native_dtypes.add(torch.float32)
         self.assertTrue(vocab.can_select(group))
+        for depth in (0, 1):
+            small = SimpleNamespace(num_generated=depth, beam_width=32)
+            self.assertFalse(trie.can_select(small))
+            self.assertFalse(vocab.can_select(small))
         group.beam_width = 257
         self.assertFalse(vocab.can_select(group))
         group.beam_width = 2048
@@ -358,10 +372,14 @@ class TestMegaSelection(CustomTestCase):
         if torch.cuda.get_device_capability() != (12, 0):
             self.skipTest("The compact BF16 projection fix targets SM120")
 
+        from sglang.kernels.ops.sampling._single_trie_norm import prepare_trie_norm
+        from sglang.srt.layers.logsumexp import row_logsumexp
+
         # Four width-256 requests. Only a non-SID logit differs between
         # parents. Rounding 256 + 1 to BF16 mid-reduction gives 12 instead
         # of 13 after cancellation, reversing the normalized SID ranking.
         hidden = torch.zeros((1024, HIDDEN), dtype=torch.bfloat16, device="cuda")
+        self.assertTrue(prepare_trie_norm(hidden.device, VOCAB, row_logsumexp))
         hidden[0, 0], hidden[0, 1], hidden[0, -1] = 1, 1, 1
         hidden[1, 2] = 1
         weight = hidden.new_zeros((VOCAB, HIDDEN))
@@ -374,7 +392,11 @@ class TestMegaSelection(CustomTestCase):
         )
         maxima = torch.tensor([13.0, 12.5], device="cuda")
         expected = -torch.log(maxima.exp() + (VOCAB - 1))
-        with published_topology():
+        normalizers = []
+        with (
+            published_topology(),
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(256),
+        ):
             processor = LogitsProcessor(
                 SimpleNamespace(vocab_size=VOCAB), skip_all_gather=True
             )
@@ -387,18 +409,19 @@ class TestMegaSelection(CustomTestCase):
                     envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega),
                 ):
                     out = compute_beam_trie_logits(processor, hidden, lm_head, metadata)
-                    normalizer = out.normalizer
-                    if normalizer is None:
-                        from sglang.kernels.ops.gemm.trie_head_projection import (
-                            merge_tile_stats,
-                        )
-
-                        normalizer = merge_tile_stats(
-                            out.tile_stats, pack_tile_max=False
-                        )
+                    if mega:
+                        self.assertIsNone(out.normalizer)
+                        self.assertIsNotNone(out.vocab_logits)
+                        normalizer = normalize_trie_logits(out.vocab_logits)
+                    else:
+                        self.assertIsNone(out.vocab_logits)
+                        self.assertIsNotNone(out.normalizer)
+                        normalizer = out.normalizer
+                    normalizers.append(normalizer.view(torch.int32))
                     scores = out.logits[:2, 0] - normalizer[:2].sum(dim=1)
                     self.assertEqual(scores.argmax().item(), 1)
                     torch.testing.assert_close(scores, expected, atol=5e-6, rtol=0)
+        torch.testing.assert_close(*normalizers, atol=0, rtol=0)
 
     def test_custom_logits_processor_keeps_model_transforms(self):
         class MaskedProcessor(LogitsProcessor):
@@ -459,7 +482,7 @@ class TestMegaSelection(CustomTestCase):
             self.skipTest("Cooperative decode requires SM90, SM100 or SM120")
         from sglang.kernels.ops.sampling import _single_beam_vocab
 
-        widths, depths = (2, 3, 3), (1, 2, 1)
+        widths, depths = (33, 33, 33), (1, 2, 1)
         coord, batch = _decode_batch(None, widths, depths)
         with (
             envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
@@ -467,30 +490,20 @@ class TestMegaSelection(CustomTestCase):
             envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
         ):
             coord._mega_selector = MegaVocabBeamSelector(151936)
-            # This fixture explicitly supplies tiled K1 outputs on every SM.
-            coord._mega_selector._tiled_ready = _single_beam_vocab.prepare_tiled_decode(
-                coord.req_to_token_pool.req_to_token.device, 151936
-            )
-        # K1 rows are [A0 B0 C0 A1 B1 B2 C1 C2]. A1 finishes on token
-        # 13 and both A survivors come from A0. B and C reverse their rows.
+        # K1 rows are [A0 B0 C0 A1 ... A32 B1 ... B32 C1 ... C32].
+        # A1 finishes on token 13 and A0 supplies two survivors. B and C
+        # reverse their rows, testing the disjoint KV remaps.
         groups = [r.beam_group for r in batch.reqs]
         groups[0].stop_token_ids = torch.tensor([13], device="cuda")
+        groups[0].frontier_cum_logprobs[2:] = -1.0
         for group in groups[1:]:
-            group.frontier_cum_logprobs = torch.tensor([-0.2, -0.1, 0.0], device="cuda")
-        logits = torch.full((8, 151936), -3, dtype=torch.bfloat16, device="cuda")
-        rows = torch.arange(8, device="cuda")
+            group.frontier_cum_logprobs = torch.linspace(-1.0, 0.0, 33, device="cuda")
+        logits = torch.full((99, 151936), -3, dtype=torch.bfloat16, device="cuda")
+        rows = torch.arange(99, device="cuda")
         logits[rows, rows + 10] = 8
-        logits[0, 101] = 7.5
+        logits[0, 201] = 7.5
         logits[3, 13] = 10
-        tiles = logits.view(8, 1187, 128).float()
-        maxima = tiles.amax(-1)
-        sums = (tiles - maxima.unsqueeze(-1)).exp().sum(-1)
-        stats = torch.stack((maxima, sums), dim=-1).view(torch.int64).squeeze(-1)
-        capture = BeamLogitsCapture(
-            leader_logits=logits[:3],
-            tail_logits=logits[3:],
-            projection_tile_stats=stats,
-        )
+        capture = BeamLogitsCapture(leader_logits=logits[:3], tail_logits=logits[3:])
         table = coord.req_to_token_pool.req_to_token
         before = table.clone()
         with patch.object(
@@ -507,7 +520,11 @@ class TestMegaSelection(CustomTestCase):
             ],
             [(1, (0, 2)), (2, (1,))],
         )
-        expected = ([10, 101], [15, 14, 11], [17, 16, 12])
+        expected = (
+            [10, 201, *range(14, 45)],
+            [*range(76, 44, -1), 11],
+            [*range(108, 76, -1), 12],
+        )
         for group, depth, tokens in zip(groups, depths, expected, strict=True):
             sel = group.last_staged_selection()
             self.assertEqual(coord.future_map.tokens[group.all_rows].tolist(), tokens)
@@ -543,7 +560,7 @@ class TestMegaSelection(CustomTestCase):
             capture = BeamLogitsCapture(
                 leader_logits=logits[:1], tail_logits=logits[1:]
             )
-            self.assertIs(decode_layout(selector, capture, 1), True)
+            self.assertIs(decode_layout(selector, capture), True)
 
     def test_large_batch_preserves_k1_rows_and_partial_fallback(self):
         if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
@@ -621,7 +638,7 @@ class TestMegaSelection(CustomTestCase):
     def _check_prefill_relay(self, trie):
         from sglang.kernels.ops.sampling import _single_beam_trie, _single_beam_vocab
 
-        widths = (2, 3, 4, 5) * 3
+        widths = (33, 34, 35, 36) * 3
         # Distinct peaks, with an exp sum rounding to one for either
         # normalizer. Include a final step and a request that declines.
         logits = torch.full((len(widths), VOCAB), -1e6, device="cuda")
@@ -703,7 +720,7 @@ class TestMegaSelection(CustomTestCase):
         hidden = torch.empty((8 * 2048 + 1, 64), dtype=torch.bfloat16, device="cuda")
         metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE)
 
-        def deferred(*, codebook=None, rows=256):
+        def deferred(*, codebook=8192, rows=256):
             return defer_mega_merge(
                 hidden[:rows], metadata, vocab_size=151936, trie_codebook_size=codebook
             )
@@ -714,37 +731,25 @@ class TestMegaSelection(CustomTestCase):
             envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(256),
         ):
             self.assertTrue(deferred())
-            self.assertTrue(deferred(codebook=8192))
             self.assertFalse(deferred(codebook=16384))
-            for codebook in (None, 8192):
-                self.assertTrue(deferred(codebook=codebook, rows=512))
-                self.assertTrue(deferred(codebook=codebook, rows=8 * 256))
-                self.assertFalse(deferred(codebook=codebook, rows=257))
-                self.assertTrue(deferred(codebook=codebook, rows=9 * 256))
+            self.assertTrue(deferred(rows=512))
+            self.assertTrue(deferred(rows=8 * 256))
+            self.assertFalse(deferred(rows=257))
+            self.assertTrue(deferred(rows=9 * 256))
             with envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None):
                 self.assertTrue(deferred(rows=257))
                 self.assertTrue(deferred(rows=8 * 256 + 1))
-                self.assertTrue(deferred(codebook=8192, rows=8 * 2048))
-                self.assertTrue(deferred(codebook=8192, rows=8 * 2048 + 1))
+                self.assertTrue(deferred(rows=8 * 2048))
+                self.assertTrue(deferred(rows=8 * 2048 + 1))
             with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(False):
                 self.assertFalse(deferred())
-                self.assertFalse(deferred(codebook=8192))
-            # The existing tiled head and the native GEMM have different
-            # rounding. This choice affects K1 only, not selector admission.
-            self.assertEqual(
-                _uses_tiled_vocab_head(151936, 8 * 256),
-                torch.cuda.get_device_capability() == (12, 0),
-            )
-            self.assertFalse(_uses_tiled_vocab_head(151936, 9 * 256))
-            self.assertFalse(_uses_tiled_vocab_head(32008, 256))
             with envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(False):
-                self.assertFalse(_uses_tiled_vocab_head(151936, 256))
                 self.assertFalse(
                     asks_logits_in_lm_head_dtype(
                         _DenseModelConfig, runs_shared_context_attention=False
                     )
                 )
-                self.assertTrue(deferred(codebook=8192))
+                self.assertTrue(deferred())
 
     def test_prefill_is_independent_of_decode_calibration(self):
         from sglang.kernels.ops.sampling import _single_beam_trie
@@ -796,23 +801,30 @@ class TestMegaSelection(CustomTestCase):
     def test_batched_trie_mixed_depth_and_partial_fallback(self):
         if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
             self.skipTest("Cooperative decode requires SM90, SM100 or SM120")
-        from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
         from sglang.kernels.ops.sampling import _single_beam_trie
 
         trie = _make_trie(sparse_level2=True)
         trie.level1_masks[:, 1] = True
-        widths, depths = (3, 4, 5, 4), (1, 2, 1, 2)
+        widths, depths = (33, 34, 35, 34), (1, 2, 1, 2)
         rows = sum(widths)
+        vocab = 151936
         with (
             envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
             envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
         ):
-            selector = MegaBeamSelector(trie, vocab_size=151936)
+            selector = MegaBeamSelector(trie, vocab_size=vocab)
         logits = torch.full((rows, CODEBOOK), -100.0, device="cuda")
         logits[:, 0] = 0
         logits[:, 1] = -0.5
-        pairs = torch.ones((rows, 1187, 2), device="cuda")
-        stats = pairs.view(torch.int64).squeeze(-1)
+        vocab_logits = torch.full(
+            (rows, vocab), -100.0, dtype=torch.bfloat16, device="cuda"
+        )
+        # Keep every chunk in the reduction. The non-SID maximum moves
+        # between physical rows in the last, partial vocabulary chunk.
+        vocab_logits[:, ::8192] = -4.5
+        for depth in set(depths):
+            start = trie.config.token_start_for_depth(depth)
+            vocab_logits[:, start : start + CODEBOOK] = logits
         cache = TrieSelectionGraphCache()
 
         def run(*, mega, detach=False):
@@ -821,15 +833,13 @@ class TestMegaSelection(CustomTestCase):
             coord._trie_selection_graph_cache = cache if mega else None
             out = LogitsProcessorOutput(
                 next_token_logits=logits,
-                beam_normalizer=(
-                    None if mega else merge_tile_stats(stats, pack_tile_max=False)
-                ),
-                beam_tile_stats=stats if mega else None,
+                beam_normalizer=(None if mega else normalize_trie_logits(vocab_logits)),
+                beam_vocab_logits=vocab_logits if mega else None,
             )
             fb = SimpleNamespace(positions=torch.zeros(rows, device="cuda"))
             capture_pre_sample_logits(batch, fb, out)
             if mega:
-                self.assertIs(out.beam.projection_tile_stats, stats)
+                self.assertIs(out.beam.vocab_logits, vocab_logits)
             if detach:
                 out.beam.tail_logits = out.beam.tail_logits.clone()
             coord.select_and_relay_decode(batch, out)
@@ -844,7 +854,7 @@ class TestMegaSelection(CustomTestCase):
                 self.assertEqual(isinstance(sel, FinalSelect), depth == 2)
                 states.append(
                     (
-                        msgspec.structs.asdict(sel),
+                        _selection_bits(sel),
                         group.trie_prefix_codes,
                         group.pending_orphans,
                         req.output_ids,
@@ -857,7 +867,7 @@ class TestMegaSelection(CustomTestCase):
         comparisons = []
         for i, omitted in enumerate((None, 1, 2, "detached", "jit")):
             maxima = torch.arange(rows, device="cuda").roll(i) * 2 + 1
-            pairs[..., 0].copy_(maxima[:, None])
+            vocab_logits[:, -1].copy_(maxima)
             expected = run(mega=False)
             replays = cache.replays
             missing = {omitted: None} if omitted in (1, 2) else {}
@@ -885,7 +895,7 @@ class TestMegaSelection(CustomTestCase):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     def test_trie_graph_replay_preserves_pending_state_per_group(self):
-        # Without K1 tile stats both configurations use the original graph.
+        # Without deferred K1 logits both configurations use the original graph.
         # Move an eager-only request from last to first before any commit.
         widths = (8, 16, 8, 12)
         n = len(widths)
@@ -1000,7 +1010,6 @@ class TestMegaSelection(CustomTestCase):
 
     def _run_pipeline(self, coord, reqs, inputs):
         processor, lm_head, states = inputs
-        trie = coord.trie_constraint is not None
         accepted = []
         selector = coord._mega_selector
         if selector is not None:
@@ -1014,15 +1023,14 @@ class TestMegaSelection(CustomTestCase):
 
             with patch.object(selector, "try_select", side_effect=track_success):
                 self._relay_steps(coord, reqs, processor, lm_head, states)
-            # Native decode preserves torch.topk's small-k tie order by
-            # falling back at W <= 32. All prefill groups are eligible.
+            # Small-k requests use the original CUDA topk at every depth.
             self.assertEqual(
                 accepted,
                 [
                     (tick, width)
                     for tick in range(3)
                     for width in MIXED_WIDTHS
-                    if trie or tick == 0 or width > 32
+                    if width > 32
                 ],
             )
         else:
@@ -1039,12 +1047,27 @@ class TestMegaSelection(CustomTestCase):
                 extend_seq_lens=None if tick else torch.ones_like(ids),
                 logits_in_lm_head_dtype=bool(tick) and not trie,
                 beam_trie_levels=torch.full_like(ids, tick) if tick and trie else None,
+                # D1 uses the graph runner's shared output. D2 allocates eagerly.
+                next_token_logits_buffer=(
+                    torch.empty((rows, VOCAB), device="cuda", dtype=torch.float32)
+                    if tick == 1 and trie
+                    else None
+                ),
             )
             out = processor(ids, hidden, lm_head, metadata)
             if tick and trie and coord._mega_selector is not None:
-                self.assertIsNotNone(out.beam_tile_stats)
+                self.assertIsNotNone(out.beam_vocab_logits)
+                self.assertIsNone(out.beam_normalizer)
+                self.assertEqual(out.beam_vocab_logits.dtype, torch.bfloat16)
+                self.assertEqual(out.beam_vocab_logits.shape, (rows, VOCAB))
+                self.assertTrue(out.beam_vocab_logits.is_contiguous())
+                if tick == 1:
+                    self.assertEqual(
+                        out.beam_vocab_logits.data_ptr(),
+                        metadata.next_token_logits_buffer.data_ptr(),
+                    )
             else:
-                self.assertIsNone(out.beam_tile_stats)
+                self.assertIsNone(out.beam_vocab_logits)
             batch = SimpleNamespace(
                 reqs=reqs,
                 beam_tail=None,
@@ -1064,6 +1087,8 @@ class TestMegaSelection(CustomTestCase):
             forward = SimpleNamespace(forward_mode=mode, positions=ids)
             capture_pre_sample_logits(batch, forward, out)
             coord.maybe_select_and_relay(batch, SimpleNamespace(logits_output=out))
+            if tick and trie:
+                self.assertIsNone(out.beam.vocab_logits)
             # Save the relay before the following step overwrites it.
             for req in reqs:
                 group = req.beam_group
@@ -1076,11 +1101,7 @@ class TestMegaSelection(CustomTestCase):
             group = req.beam_group
             steps = []
             for tick, selection in group._pending_steps:
-                fields = msgspec.structs.asdict(selection)
-                for key, value in fields.items():
-                    if value.dtype == torch.float32:
-                        fields[key] = value.view(torch.int32)
-                steps.append((tick, fields))
+                steps.append((tick, _selection_bits(selection)))
             self.assertEqual(len(steps), 3)
             self.assertEqual(len(group.pending_orphans), 1)
             self.assertTrue(group.commit_pending())
@@ -1207,9 +1228,8 @@ class TestMegaSelection(CustomTestCase):
                 )
                 self.assertEqual(out.next_token_logits.dtype, torch.bfloat16)
                 self.assertIsNone(out.beam_normalizer)
-                # A 256-column head uses the ordinary projection even
-                # when the cooperative selector is enabled.
-                self.assertIsNone(out.beam_tile_stats)
+                # Non-trie selection always consumes the model's logits.
+                self.assertIsNone(out.beam_vocab_logits)
 
         # 3. `enable_lm_head_output_fp32=True`: must bypass BF16-rounding fused Stage-1
         # and preserve exact FP32 dot-product ordering (`token 11 > token 10`) in beam selection!

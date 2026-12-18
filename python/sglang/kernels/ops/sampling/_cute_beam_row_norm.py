@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Full-vocabulary row reductions for the CuTe beam kernel.
 
-The prefill tree matches _VocabRowStatsKernel. For ordinary decode logits the
-reference is the installed Triton row_logsumexp, including its per-lane order.
-Both implementations run inside selection and are probed on worker startup.
+Match the installed row_logsumexp, including its per-lane order. Both
+prefill and decode use the same reduction calibrated at worker startup.
 """
 
 import math
@@ -12,10 +11,7 @@ import cutlass
 from cutlass import Float32, Int32, Int64, Uint32, Uint64, const_expr, cute
 
 from sglang.kernels.ops.sampling._cute_beam import (
-    butterfly,
     fma_rn,
-    log_fast,
-    merge_pair,
     mul_rn,
     view,
 )
@@ -63,18 +59,19 @@ def native_norm(
     vec: cutlass.Constexpr,
     pack: cutlass.Constexpr,
     partial_vector: cutlass.Constexpr,
+    items: cutlass.Constexpr = 64,
 ):
-    """Stream the original logits in blocks of 16K. Keep tile maxima in keys."""
+    """Reduce 16K columns, or 8K for a trie chunk. Optionally emit tile maxima."""
     t = cute.arch.thread_idx()[0]
     m = Float32(-math.inf)
     total = Float32(0)
     base = Int32(0)
     while base < vocab:
-        x = cute.make_rmem_tensor(64, row.element_type)
+        x = cute.make_rmem_tensor(items, row.element_type)
         mine = Float32(-math.inf)
-        # Keep the 64 elements statically indexed. Using a fully unrolled
+        # Keep the lane elements statically indexed. Using a fully unrolled
         # dynamic loop here also unrolls the loads but slows native decode.
-        for i in cutlass.range_constexpr(64 // vec):
+        for i in cutlass.range_constexpr(items // vec):
             col = base + (i * 256 + t) * vec
             if col + vec <= vocab:
                 if const_expr(vec > 1):
@@ -118,19 +115,20 @@ def native_norm(
         mb = _block_reduce(mine, warp, False)
         if const_expr(vec == 1 and maxima is not None):  # noqa: SIM102
             # In the scalar layout a tile spans four adjacent warps.
-            if (t < 128) & (base + t * 128 < vocab):
+            if (t < items * 2) & (base + t * 128 < vocab):
                 key = Uint32(partial[t * 4])
                 for k in cutlass.range_constexpr(1, 4):
                     key = max(key, Uint32(partial[t * 4 + k]))
                 maxima[base // 128 + t] = Uint64(key) << Uint64(32)
 
-        values = cute.make_rmem_tensor(64, Float32)
-        for j in cutlass.range_constexpr(64):
+        values = cute.make_rmem_tensor(items, Float32)
+        for j in cutlass.range_constexpr(items):
             values[j] = _legacy_exp(Float32(x[j]) - mb)
         # Blackwell reduces FP32x2 values before adding the two components.
-        for level in cutlass.range_constexpr(6 if pack == 1 else 5):
+        levels = 6 if const_expr(items == 64) else 5
+        for level in cutlass.range_constexpr(levels if pack == 1 else levels - 1):
             d = pack << level
-            for i in cutlass.range_constexpr(0, 64, 2 * d):
+            for i in cutlass.range_constexpr(0, items, 2 * d):
                 for j in cutlass.range_constexpr(pack):
                     values[i + j] = values[i + j] + values[i + j + d]
         subtotal = values[0]
@@ -147,36 +145,8 @@ def native_norm(
         )
         total = fma_rn(total, a, mul_rn(block, b))
         m = top
-        base += 16384
+        base += items * 256
     return m, cute.math.log(total, fastmath=False)
-
-
-@cute.jit
-def raw_tile(row, tile, vocab, mode):
-    """Four strided columns per lane, then a five-level butterfly."""
-    lane = cute.arch.thread_idx()[0] % 32
-    m = Float32(-math.inf)
-    s = Float32(0)
-    for j in cutlass.range_constexpr(4):
-        col = tile * 128 + lane + j * 32
-        if col < vocab:
-            m, s = merge_pair(m, s, Float32(row[col]), Float32(1), (mode % 2) * 2)
-    return butterfly(m, s, (mode // 2) % 3, 5)
-
-
-@cute.jit
-def raw_norm(stats, tiles, mode):
-    """Replay the eight serial tile chains with one warp after publication."""
-    lane = cute.arch.thread_idx()[0] % 32
-    m = Float32(-math.inf)
-    s = Float32(0)
-    if lane < 8:
-        i = lane
-        while i < tiles:
-            m, s = merge_pair(m, s, stats[i * 2], stats[i * 2 + 1], (mode // 6) % 3)
-            i += 8
-    m, s = butterfly(m, s, mode // 18, 3)
-    return m, Float32(cutlass.select_(m == Float32(-math.inf), Float32(0), log_fast(s)))
 
 
 class VocabNormProbe:
@@ -204,31 +174,3 @@ class VocabNormProbe:
         if cute.arch.thread_idx()[0] == 0:
             out[row * 2] = m
             out[row * 2 + 1] = s
-
-    @cute.kernel
-    def prefill(self, params: tuple):
-        row, digit, _ = cute.arch.block_idx()
-        t = cute.arch.thread_idx()[0]
-        logits = view(
-            params[0] + Int64(row) * (9 * 128 * (self.dtype.width // 8)), self.dtype
-        )
-        out = view(params[1], Float32)
-        smem = cutlass.memory.SmemAllocator()
-        stats = smem.allocate_tensor(
-            Float32, cute.make_layout(9 * 2), byte_alignment=16
-        )
-        mode = digit % 2 + (2 + 6 + 18) * digit
-        i = t // 32
-        while i < 9:
-            m, s = raw_tile(logits, i, Int32(9 * 128), mode)
-            if t % 32 == 0:
-                stats[i * 2] = m
-                stats[i * 2 + 1] = s
-            i += 8
-        cute.arch.sync_threads()
-        if t < 32:
-            m, s = raw_norm(stats, Int32(9), mode)
-            if t == 0:
-                idx = digit * cute.arch.grid_dim()[0] + row
-                out[idx * 2] = m
-                out[idx * 2 + 1] = s

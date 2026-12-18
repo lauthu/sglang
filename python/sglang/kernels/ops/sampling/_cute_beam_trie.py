@@ -9,7 +9,17 @@ value so selection can consume the original projection without a pack kernel.
 import math
 
 import cutlass
-from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64, const_expr, cute
+from cutlass import (
+    BFloat16,
+    Float32,
+    Int32,
+    Int64,
+    Uint8,
+    Uint32,
+    Uint64,
+    const_expr,
+    cute,
+)
 
 from sglang.kernels.ops.sampling._cute_beam import (
     add_rn,
@@ -30,10 +40,13 @@ from sglang.kernels.ops.sampling._cute_beam_radix import (
     select_topk,
     shfl_up_add_scan_i32,
     sortable,
+    winner_rank,
 )
+from sglang.kernels.ops.sampling._cute_trie_norm import chunk_norm, merge_norm
 from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
+from sglang.kernels.ops.sampling._single_trie_norm import TRIE_CHUNK_SIZE
 
-_DECODE_BASE = 25
+_DECODE_BASE = 28
 _DECODE_STRIDE = 8
 _ROOT_BASE = 15
 _ROOT_STRIDE = 4
@@ -116,8 +129,7 @@ def _local_cutoff(logits, row_start, children, start, degree, width, hist, aux):
 
     A smaller logit can tie a larger one after normalization. At the local
     boundary that would admit a child the original per-row topk discarded.
-    Use the unused second half of the CTA's ranking buffer for an 8-bit
-    radix pass. Stop as soon as a prefix selects exactly W children.
+    Use the last 256 bins for an 8-bit radix pass. Stop as soon as a prefix selects exactly W children.
     """
     t = cute.arch.thread_idx()[0]
     cutoff = Uint64(0)
@@ -154,12 +166,52 @@ def _local_cutoff(logits, row_start, children, start, degree, width, hist, aux):
     return cutoff
 
 
+@cute.jit
+def _normalize_projection(
+    addr, scratch, vocab, width, leader, tail, warp, state, pack: cutlass.Constexpr
+):
+    """Reduce all 8K chunks, then fold them in the original vocabulary order.
+
+    Chunks are independent across CTAs. Chunk-major scratch lets adjacent
+    threads merge adjacent rows. The first barrier also publishes cleared
+    per-request state and the first chunk doubles as the final output.
+    """
+    t = cute.arch.thread_idx()[0]
+    bx = cute.arch.block_idx()[0]
+    blocks = cute.arch.grid_dim()[0]
+    chunks = (vocab - 1) // TRIE_CHUNK_SIZE + 1
+    for i in cutlass.range(bx, width * chunks, blocks):
+        row = i // chunks
+        piece = i - row * chunks
+        src = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
+        start = piece * TRIE_CHUNK_SIZE
+        data = view(addr + (Int64(src) * Int64(vocab) + Int64(start)) * 2, BFloat16)
+        mx, lse = chunk_norm(data, min(TRIE_CHUNK_SIZE, vocab - start), warp, pack)
+        if t == 0:
+            at = (piece * width + row) * 2
+            scratch[at] = mx
+            scratch[at + 1] = lse
+    phase = segment_sync(state, Int32(0))
+    for row in cutlass.range(bx * BLOCK + t, width, blocks * BLOCK):
+        mx = Float32(scratch[row * 2])
+        lse = Float32(scratch[row * 2 + 1])
+        for k in cutlass.range(1, chunks, unroll=3):
+            at = (k * width + row) * 2
+            mx, lse = merge_norm(mx, lse, scratch[at], scratch[at + 1])
+        scratch[row * 2] = mx
+        scratch[row * 2 + 1] = lse
+    return segment_sync(state, phase)
+
+
 class TrieDecode:
     """D1 always remaps one KV slot. Final D2 uses dense or CSR children."""
 
     NUM_PARAMS = _DECODE_BASE + _DECODE_STRIDE * MAX_GROUPS
 
-    def __init__(self, final: bool, sparse: bool, truncate: bool = False):
+    def __init__(
+        self, final: bool, sparse: bool, truncate: bool = False, pack: int = 0
+    ):
+        self.pack = pack
         self.final = final
         self.sparse = sparse
         self.truncate = truncate
@@ -192,7 +244,7 @@ class TrieDecode:
         key_stride = Int32(params[21])
         token_start = Int32(params[22])
         mode = Int32(params[23])
-        tiles = Int32(params[24])
+        columns = Int32(params[24])
 
         prefix = view(group_arg(params, _DECODE_BASE, _DECODE_STRIDE, group), Int64)
         cum = view(group_arg(params, _DECODE_BASE + 1, _DECODE_STRIDE, group), Float32)
@@ -210,11 +262,18 @@ class TrieDecode:
         codes = view(params[17] + Int64(offset * row_stride) * Int64(4), Int32)
 
         smem = cutlass.memory.SmemAllocator()
-        order = smem.allocate_tensor(Uint64, cute.make_layout(BINS), byte_alignment=16)
-        hist = cute.recast_tensor(order, Int32)
+        hist = smem.allocate_tensor(
+            Int32, cute.make_layout(BINS + BLOCK), byte_alignment=16
+        )
         warp = smem.allocate_tensor(Float32, cute.make_layout(16), byte_alignment=8)
         aux = smem.allocate_tensor(Int32, cute.make_layout(11), byte_alignment=4)
         base = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
+
+        raw = None
+        raw_winners = None
+        if const_expr(self.pack > 0):
+            raw = view(params[25] + Int64(offset * key_stride) * 4, Uint32)
+            raw_winners = view(params[26] + Int64(group * BINS * 4), Uint32)
 
         # Reset private state inside the launch so graph replay needs no memset.
         neg = sortable(Float32(-math.inf))
@@ -222,7 +281,14 @@ class TrieDecode:
         for i in cutlass.range(first, STATE_SIZE, stride):
             state[i] = Int32(0)
         reset_hist(hist)
-        phase = segment_sync(state, Int32(0))
+        if const_expr(self.pack > 0):
+            chunks = (columns - 1) // TRIE_CHUNK_SIZE + 1
+            norms = view(params[27] + Int64(offset * chunks) * 8, Float32)
+            phase = _normalize_projection(
+                params[1], norms, columns, width, leader, tail, warp, state, self.pack
+            )
+        else:
+            phase = segment_sync(state, Int32(0))
         for row in cutlass.range(bx, width, blocks):
             src = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
             parent = _parent(prefix, row, c, index, self.final, self.sparse)
@@ -240,7 +306,11 @@ class TrieDecode:
                 )
                 if const_expr(not self.final):
                     old_kv[offset + row] = table[kv_rows[row] * pitch + kv_start]
-            mx, lse = reduce_row(stats, src * tiles, warp, mode, tiles)
+            if const_expr(self.pack > 0):
+                mx, lse = norms[row * 2], norms[row * 2 + 1]
+                cute.arch.sync_threads()
+            else:
+                mx, lse = reduce_row(stats, src * columns, warp, mode, columns)
             pos = base[0]
             cutoff = Uint64(0)
             if const_expr(self.truncate):  # noqa: SIM102
@@ -250,69 +320,102 @@ class TrieDecode:
                     )
             for i in cutlass.range(t, count, BLOCK):
                 key = neg
+                raw_value = neg
                 slot = Int32(0)
                 code = Int32(0)
                 if i < degree:
                     code = children[start + i]
-                    if const_expr(self.sparse):
+                    if const_expr(self.sparse and self.pack == 0):
                         slot = slots[start + i]
                     else:
                         slot = code
                     z = logits[src * c + code]
+                    raw_value = sortable(z)
                     if (prior != Float32(-math.inf)) & (z != Float32(-math.inf)):
                         key = sortable(add_rn(prior, sub_rn(sub_rn(z, mx), lse)))
                         if const_expr(self.truncate):  # noqa: SIM102
                             if _raw_key(z, i) < cutoff:
                                 key = neg
-                    if const_expr(self.sparse):
+                                raw_value = neg
+                    if const_expr(self.sparse and self.pack == 0):
                         code = Int32(
                             cutlass.select_(
                                 z == Float32(-math.inf), children[start], code
                             )
                         )
                 else:
-                    if const_expr(self.sparse):
+                    if const_expr(self.sparse and self.pack == 0):
                         slot = _padding_slot(slots, start, degree, i - degree)
                         if degree > 0:
                             code = children[start]
                     else:
                         slot = _padding_slot(children, start, degree, i - degree)
                 flat = row * row_stride + slot
-                if const_expr(self.sparse):
+                if const_expr(self.sparse and self.pack == 0):
                     codes[flat] = code
                 keys[pos + i] = _pack(key, flat)
+                if const_expr(self.pack > 0):
+                    raw[pos + i] = raw_value
                 add_hist(hist, Int32(key >> Uint32(21)))
             cute.arch.sync_threads()
         publish(hist, state)
         kept, phase = select_topk(
-            keys, winners, state, Int32(-1), width, hist, aux, phase
+            keys,
+            winners,
+            state,
+            Int32(-1),
+            width,
+            hist,
+            aux,
+            phase,
+            2,
+            raw,
+            raw_winners,
+            row_stride,
         )
-        rank, key, flat = _rank(winners, kept, width, order, BINS)
-        if rank >= 0:
-            row = flat // row_stride
-            dest = offset + rank
-            if const_expr(self.sparse):
-                code = codes[flat]
-            else:
-                code = flat % row_stride
-                if key == neg:
-                    parent = _parent(prefix, row, c, index, self.final, self.sparse)
-                    if (cum[row] != Float32(-math.inf)) | (
-                        mask[parent * c + code] == Uint8(0)
-                    ):
+        # Within a parent the original local top-k precedes normalization.
+        # Preserve that order even if distinct logits round to the same score.
+        for i in cutlass.range(first // 32, kept, stride // 32):
+            winner = Uint64(winners[i])
+            key = Uint32(winner >> Uint64(32))
+            flat = Int32(~Uint32(winner))
+            rank = winner_rank(winners, kept, i, raw_winners, row_stride)
+            if (t % 32 == 0) & (rank < width):
+                row = flat // row_stride
+                dest = offset + rank
+                if const_expr(self.pack > 0):
+                    # The original dense and sparse masks both scatter
+                    # children into a C-wide row before top-k. Keep the
+                    # code in the key, including when C exceeds CSR stride.
+                    code = flat % c
+                    if raw_winners[i] == neg:
+                        parent = _parent(prefix, row, c, index, self.final, self.sparse)
                         start = ptr[parent]
                         code = Int32(0)
                         if start < ptr[parent + 1]:
                             code = children[start]
-            tokens[dest] = Int64(token_start + code)
-            parents[dest] = Int64(row)
-            scores[dest] = decode(key)
-            if const_expr(not self.final):
-                out_prefix[2 * dest] = prefix[row]
-                out_prefix[2 * dest + 1] = Int64(code)
-                kv = old_kv[offset + row]
-                new_kv[dest] = kv
-                table[kv_rows[rank] * pitch + kv_start] = kv
+                elif const_expr(self.sparse):
+                    code = codes[flat]
+                else:
+                    code = flat % row_stride
+                    if key == neg:
+                        parent = _parent(prefix, row, c, index, self.final, self.sparse)
+                        if (cum[row] != Float32(-math.inf)) | (
+                            mask[parent * c + code] == Uint8(0)
+                        ):
+                            start = ptr[parent]
+                            code = Int32(0)
+                            if start < ptr[parent + 1]:
+                                code = children[start]
+                tokens[dest] = Int64(token_start + code)
+                parents[dest] = Int64(row)
+                scores[dest] = decode(key)
+                if const_expr(not self.final):
+                    out_prefix[2 * dest] = prefix[row]
+                    out_prefix[2 * dest + 1] = Int64(code)
+                    kv = old_kv[offset + row]
+                    new_kv[dest] = kv
+                    table[kv_rows[rank] * pitch + kv_start] = kv
 
 
 @cute.jit

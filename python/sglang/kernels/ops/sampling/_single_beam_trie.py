@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cooperative selection from the model batch's projection and tile stats."""
+"""Cooperative selection from the model batch's projected logits."""
 
 from __future__ import annotations
 
@@ -20,6 +20,10 @@ from sglang.kernels.ops.sampling._single_beam import (
     projection_pair,
     supported_arch,
     valid,
+)
+from sglang.kernels.ops.sampling._single_trie_norm import (
+    TRIE_CHUNK_SIZE,
+    trie_norm_ready,
 )
 
 logger = logging.getLogger(__name__)
@@ -166,8 +170,9 @@ def _trie_module(
     truncate: bool = False,
     *,
     prepared_only: bool = False,
+    retain_logits: bool = False,
 ):
-    key = device, final, sparse, truncate
+    key = device, final, sparse, truncate, retain_logits
     if key in _DECODE_KERNELS:
         return _DECODE_KERNELS[key]
     # Calibration of the row reduction alone does not warm the selector.
@@ -178,14 +183,9 @@ def _trie_module(
     from sglang.kernels.ops.sampling._cute_beam import compile_beam
     from sglang.kernels.ops.sampling._cute_beam_trie import TrieDecode
 
-    op = TrieDecode(final, sparse, truncate)
-    # Eight groups need 8 * 64 resident CTAs. On smaller GPUs such as
-    # H100 PCIe, D1 needs a tighter register budget to avoid two launches.
-    sms = torch.cuda.get_device_properties(device).multi_processor_count
-    min_blocks = 5 if not final and sms < 128 else 0
-    _DECODE_KERNELS[key] = compile_beam(
-        op.single_trie_kernel, op.NUM_PARAMS, device, min_blocks_per_mp=min_blocks
-    )
+    pack = 2 if torch.cuda.get_device_capability(device)[0] >= 10 else 1
+    op = TrieDecode(final, sparse, truncate, pack if retain_logits else 0)
+    _DECODE_KERNELS[key] = compile_beam(op.single_trie_kernel, op.NUM_PARAMS, device)
     return _DECODE_KERNELS[key]
 
 
@@ -196,6 +196,7 @@ def prepare_trie_decode(
     sparse: bool,
     max_degree: int,
     width: int | None,
+    retain_logits: bool = False,
 ) -> bool:
     """Warm only the decode variants reachable by this trie and beam width."""
     if (
@@ -215,8 +216,10 @@ def prepare_trie_decode(
     small, large = (2, BINS) if width is None else (width, width)
     ready = False
     for truncate in {small < max_degree, large < max_degree}:
-        module = _trie_module(device, final, sparse, truncate)
-        if module is not None and module.capacity >= BINS // 32:
+        module = _trie_module(
+            device, final, sparse, truncate, retain_logits=retain_logits
+        )
+        if module is not None and module.capacity >= 1:
             ready = True
     return ready
 
@@ -406,6 +409,7 @@ def try_select_single_trie(
     *,
     metadata: _TrieMetadata | None,
     leader_logits: torch.Tensor,
+    vocab_logits: torch.Tensor | None = None,
     leader_tile_stats: torch.Tensor | None = None,
     leader_rows: Sequence[int],
     tail_logits: torch.Tensor | None = None,
@@ -429,7 +433,7 @@ def try_select_single_trie(
     """Return None before modifying KV on unsupported layouts.
 
     D0 uses full FP32 logits calibrated by prepare_trie_prefill. D1
-    (one KV slot) and final D2 read packed statistics directly from K1.
+    (one KV slot) and final D2 consume K1 BF16 logits or packed tile stats.
     """
     device = leader_logits.device
     c = codebook_size
@@ -457,6 +461,7 @@ def try_select_single_trie(
             or any(
                 t is not None
                 for t in (
+                    vocab_logits,
                     leader_tile_stats,
                     tail_logits,
                     tail_tile_stats,
@@ -484,9 +489,6 @@ def try_select_single_trie(
         or len(tail_starts) != groups
         or tail_logits is None
         or tail_logits.ndim != 2
-        or leader_tile_stats is None
-        or leader_tile_stats.ndim != 2
-        or leader_tile_stats.shape[0] != len(leader_logits)
     ):
         return None
     sparse = sparse_csr is not None
@@ -524,8 +526,43 @@ def try_select_single_trie(
             return None
         offsets.append(offsets[-1] + width)
     w = offsets[-1]
-    tiles = leader_tile_stats.shape[1]
-    if w > rows or tiles == 0 or rows * max(c, tiles) >= 2**31:
+    retain = vocab_logits is not None
+    chunks = 0
+    if retain:
+        if (
+            leader_tile_stats is not None
+            or tail_tile_stats is not None
+            or vocab_logits.ndim != 2
+            or min(c, min(beam_widths)) <= 32
+        ):
+            return None
+        columns = vocab_logits.shape[1]
+        if (
+            not trie_norm_ready(device, columns)
+            or not valid(vocab_logits, device, torch.bfloat16, (rows, columns))
+            or vocab_logits.data_ptr() % 16
+        ):
+            return None
+        stats = vocab_logits
+        chunks = (columns + TRIE_CHUNK_SIZE - 1) // TRIE_CHUNK_SIZE
+    else:
+        # Low-level callers may still supply the compact projection's
+        # per-tile statistics. Serving uses the retained BF16 path.
+        if (
+            leader_tile_stats is None
+            or leader_tile_stats.ndim != 2
+            or leader_tile_stats.shape[0] != leaders
+        ):
+            return None
+        columns = leader_tile_stats.shape[1]
+        stats = projection_pair(
+            leader_tile_stats, tail_tile_stats, rows, columns, torch.int64, device
+        )
+    if (
+        w > rows
+        or columns == 0
+        or rows * max(c, chunks if retain else columns) >= 2**31
+    ):
         return None
 
     priors = group_tensors(cum_logprobs, beam_widths, device, torch.float32)
@@ -553,12 +590,9 @@ def try_select_single_trie(
         ):
             return None
     logits = projection_pair(leader_logits, tail_logits, rows, c, torch.float32, device)
-    stats = projection_pair(
-        leader_tile_stats, tail_tile_stats, rows, tiles, torch.int64, device
-    )
     if logits is None or stats is None:
         return None
-    mode = get_reduction_mode(device, False, tiles)
+    mode = 0 if retain else get_reduction_mode(device, False, columns)
     if mode is None or not 0 <= mode < 27:
         return None
     module = _trie_module(
@@ -567,18 +601,18 @@ def try_select_single_trie(
         sparse,
         min(beam_widths) < metadata.max_degree,
         prepared_only=prepared_only,
+        retain_logits=retain,
     )
-    # Each block ranks 32 winners. Decline before modifying the KV table
-    # so the coordinator can retry the same projection in smaller segments.
-    if module is None or module.capacity // groups < BINS // 32:
+    if module is None or module.capacity < groups:
         return None
 
     # The first ceil(width / lower) rows may add up to "lower" padding
-    # keys each, strictly fewer than 2 * width in total. Only the CSR code
-    # lookup table still needs one int32 per original physical slot.
-    key_stride = min(metadata.stride, metadata.max_degree + 2)
+    # keys each, strictly fewer than 2 * width in total. The retained
+    # projection encodes the code itself and needs no CSR lookup buffer.
+    row_stride = c if retain else metadata.stride
+    key_stride = min(row_stride, metadata.max_degree + 2)
     words = groups * _GROUP_WORDS + w * key_stride
-    if sparse:
+    if sparse and not retain:
         words += w * metadata.stride // 2
     try:
         out = CuteTrieSelection(
@@ -591,7 +625,8 @@ def try_select_single_trie(
             offsets=offsets,
             row_offsets=offsets,
         )
-        scratch = prefixes[0].new_empty((words,))
+        raw_words = (w * key_stride + groups * BINS + 1) // 2 if retain else 0
+        scratch = prefixes[0].new_empty((words + w * chunks + raw_words,))
     except torch.cuda.OutOfMemoryError:
         return None
     params = _addresses(
@@ -614,7 +649,15 @@ def try_select_single_trie(
     )
     params.extend(_scratch_addresses(scratch, groups, w * key_stride))
     pitch = 0 if final else req_to_token.shape[1]
-    params.extend((pitch, c, metadata.stride, key_stride, token_start, mode, tiles))
+    params.extend((pitch, c, row_stride, key_stride, token_start, mode, columns))
+    # One pair of FP32 values per chunk and a raw logit per candidate
+    # and winner. Keep all transient buffers in the same allocation.
+    if retain:
+        norms = scratch.data_ptr() + words * 8
+        raw = norms + w * chunks * 8
+        params.extend((raw, raw + w * key_stride * 4, norms))
+    else:
+        params.extend((0, 0, 0))
     for i in range(groups):
         params.extend(
             (

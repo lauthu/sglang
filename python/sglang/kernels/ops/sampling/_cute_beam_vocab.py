@@ -31,14 +31,12 @@ from sglang.kernels.ops.sampling._cute_beam_radix import (
     segment_sync,
     select_topk,
     sortable,
+    winner_rank,
 )
 from sglang.kernels.ops.sampling._cute_beam_row_norm import (
     VocabNormProbe,
     native_norm,
-    raw_norm,
-    raw_tile,
 )
-from sglang.kernels.ops.sampling._cute_beam_row_stats import _TORCH_TO_CUTE_DTYPE
 from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS, NUM_TILES
 
 _COMMON = 14
@@ -50,33 +48,10 @@ _ARGS = _COMMON + MAX_GROUPS * _STRIDE
 def _score(z, m, log_sum, prior, native: cutlass.Constexpr):
     score = add_rn(prior, sub_rn(sub_rn(z, m), log_sum))
     if const_expr(not native):  # noqa: SIM102
-        # Native decode preserves the arithmetic for fully masked rows.
+        # Native selection preserves the arithmetic for fully masked rows.
         if (z == Float32(-math.inf)) | (prior == Float32(-math.inf)):
             score = Float32(-math.inf)
     return sortable(score)
-
-
-@cute.jit
-def _winner_rank(winners, kept, index, raw, row_size):
-    """Warp rank of one key in the (possibly overfull) boundary bucket."""
-    mine = Uint64(winners[index])
-    if const_expr(raw is not None):
-        # Equal rounded scores within a parent are still ordered by the
-        # original logit. Every key in this interval has my score and row.
-        top = mine + Uint64((~Uint32(mine)) % Uint32(row_size))
-        bottom = top - Uint64(row_size - 1)
-        my_raw = raw_key(Uint32(raw[index]), mine)
-    greater = Int32(0)
-    i = cute.arch.thread_idx()[0] % 32
-    while i < kept:
-        other = Uint64(winners[i])
-        ahead = other > mine
-        if const_expr(raw is not None):  # noqa: SIM102
-            if (other >= bottom) & (other <= top):
-                ahead = raw_key(Uint32(raw[i]), other) > my_raw
-        greater += Int32(ahead)
-        i += 32
-    return cute.arch.warp_redux_sync(greater, "add")
 
 
 @cute.jit
@@ -174,7 +149,11 @@ class VocabKernel:
     def __init__(
         self, dtype, default_vocab, first, native, aligned, device_id, partial_vector
     ):
-        self.dtype = _TORCH_TO_CUTE_DTYPE[dtype]
+        self.dtype = {
+            torch.bfloat16: cutlass.BFloat16,
+            torch.float16: cutlass.Float16,
+            torch.float32: Float32,
+        }[dtype]
         self.nbytes = self.dtype.width // 8
         self.default_vocab = default_vocab
         self.first = first
@@ -184,14 +163,6 @@ class VocabKernel:
         self.partial_vector = partial_vector
         self._probe = VocabNormProbe(self.dtype, self.vec, self.pack, partial_vector)
         self._compiled = None
-
-    def probe(self, logits, out):
-        fn = compile_beam(self._probe.prefill, 2, logits.device)
-        if fn is None:
-            raise RuntimeError("Unable to build vocabulary prefill calibration")
-        fn.launch(
-            [logits.data_ptr(), out.data_ptr()], (len(logits), 3), cooperative=False
-        )
 
     def probe_norm(self, logits, out):
         fn = compile_beam(self._probe.native, 4, logits.device)
@@ -340,9 +311,6 @@ class VocabKernel:
         norm_addr = scratch + Int64(capacity + BINS) * 8
         norms = view(norm_addr, Float32)
         state_addr = norm_addr + Int64(rows) * 8
-        if const_expr(self.first):
-            raw_stats = view(state_addr, Float32)
-            state_addr += Int64(tiles) * 8
         state = view(state_addr, Int32)
         if const_expr(not self.first):
             # Original decode takes a raw top-2W per parent before applying
@@ -372,78 +340,57 @@ class VocabKernel:
             state[i] = Int32(0)
             i += stride
         reset_hist(hist)
-        if const_expr(self.first):
-            logits = view(
-                params[0] + Int64(leader) * Int64(vocab) * self.nbytes, self.dtype
-            )
-            i = first // 32
+        row = block
+        while row < rows:
+            input_row = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
+            j = t
+            while j < kv_len:
+                old_kv[row * kv_len + j] = table[kv_rows[row] * params[7] + Int64(j)]
+                j += 256
+            if const_expr(self.native):
+                logits = view(
+                    params[0] + Int64(input_row) * pitch * self.nbytes,
+                    self.dtype,
+                )
+                maxima = view(scratch + Int64(row * tiles) * 8, Uint64)
+                m, s = native_norm(
+                    logits,
+                    vocab,
+                    warp,
+                    partial,
+                    maxima,
+                    self.vec,
+                    self.pack,
+                    self.partial_vector,
+                )
+            else:
+                stats = view(params[1], Float32)
+                stats_offset = Int64(input_row) * Int64(tiles)
+                m, s = reduce_row(stats, stats_offset, warp, mode, tiles)
+            if t == 0:
+                norms[row * 2] = m
+                norms[row * 2 + 1] = s
+            prior = cum[row]
+            i = t
             while i < tiles:
-                m, s = raw_tile(logits, i, vocab, mode)
-                if lane == 0:
-                    raw_stats[i * 2] = m
-                    raw_stats[i * 2 + 1] = s
-                    uk = sortable(m)
-                    keys[i] = (Uint64(uk) << Uint64(32)) | Uint64(~Uint32(i))
-                    add_hist(hist, uk >> Uint32(21))
-                i += stride // 32
-        else:
-            row = block
-            while row < rows:
-                input_row = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
-                j = t
-                while j < kv_len:
-                    old_kv[row * kv_len + j] = table[
-                        kv_rows[row] * params[7] + Int64(j)
-                    ]
-                    j += 256
-
+                idx = row * tiles + i
                 if const_expr(self.native):
-                    logits = view(
-                        params[0] + Int64(input_row) * pitch * self.nbytes,
-                        self.dtype,
-                    )
-                    maxima = view(scratch + Int64(row * tiles) * 8, Uint64)
-                    m, s = native_norm(
-                        logits,
-                        vocab,
-                        warp,
-                        partial,
-                        maxima,
-                        self.vec,
-                        self.pack,
-                        self.partial_vector,
-                    )
+                    z = decode(Uint32(Uint64(keys[idx]) >> Uint64(32)))
                 else:
-                    stats = view(params[1], Float32)
-                    stats_offset = Int64(input_row) * Int64(tiles)
-                    m, s = reduce_row(stats, stats_offset, warp, mode, tiles)
-                if t == 0:
-                    norms[row * 2] = m
-                    norms[row * 2 + 1] = s
-                prior = cum[row]
-                i = t
-                while i < tiles:
-                    idx = row * tiles + i
-                    if const_expr(self.native):
-                        z = decode(Uint32(Uint64(keys[idx]) >> Uint64(32)))
-                    else:
-                        z = stats[(stats_offset + Int64(i)) * 2]
+                    z = stats[(stats_offset + Int64(i)) * 2]
+                if const_expr(self.first):
+                    # D0 has one parent. Rank its raw tile maxima and
+                    # defer the shared score shift until after top-k.
+                    uk = sortable(z)
+                else:
                     values[idx] = sortable(z)
                     uk = _score(z, m, s, prior, self.native)
-                    keys[idx] = (Uint64(uk) << Uint64(32)) | Uint64(~Uint32(idx))
-                    add_hist(hist, uk >> Uint32(21))
-                    i += 256
-                row += blocks
-
+                keys[idx] = (Uint64(uk) << Uint64(32)) | Uint64(~Uint32(idx))
+                add_hist(hist, uk >> Uint32(21))
+                i += 256
+            row += blocks
         phase = segment_sync(state, Int32(0))
         publish(hist, state)
-        if const_expr(self.first):  # noqa: SIM102
-            if first < 32:
-                m, s = raw_norm(raw_stats, tiles, mode)
-                if lane == 0:
-                    norms[0] = m
-                    norms[1] = s
-
         ntiles, phase = select_topk(
             keys,
             winners,
@@ -496,7 +443,7 @@ class VocabKernel:
         i = first // 32
         while i < ntokens:
             key = Uint64(winners[i])
-            rank = _winner_rank(winners, ntokens, i, winning_values, vocab)
+            rank = winner_rank(winners, ntokens, i, winning_values, vocab)
             if (lane == 0) & (rank < target):
                 # Apply the shared D0 normalization only after ranking. FP32
                 # rounding can otherwise turn distinct logits into ties.
@@ -505,7 +452,7 @@ class VocabKernel:
                     z = Float32(
                         cutlass.select_(uk <= Uint32(1), Float32(-math.inf), decode(uk))
                     )
-                    score = _score(z, norms[0], norms[1], cum[0], False)
+                    score = _score(z, norms[0], norms[1], cum[0], self.native)
                     key = raw_key(score, key)
                 if params[11] != Int64(0):
                     keys[rank] = key
@@ -558,7 +505,7 @@ class VocabKernel:
         while i < ntiles:
             rank = i
             if ntiles != tile_target:
-                rank = _winner_rank(winners, ntiles, i, winning_values, tiles)
+                rank = winner_rank(winners, ntiles, i, winning_values, tiles)
             if rank < tile_target:
                 tile = Int32(~Uint32(winners[i]))
                 row = tile // tiles

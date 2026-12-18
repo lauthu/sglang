@@ -47,18 +47,18 @@ class BeamLogitsCapture(msgspec.Struct):
     leader_normalizer: Optional[torch.Tensor] = None
     tail_normalizer: Optional[torch.Tensor] = None
     # Unsampled beam-only K1 output in leader-first, member-tail order.
-    projection_tile_stats: Optional[torch.Tensor] = None
+    vocab_logits: Optional[torch.Tensor] = None
 
-    def ensure_normalizers(self, *, pack_tile_max: bool) -> None:
+    def ensure_normalizers(self) -> None:
         """Finish a deferred LM-head reduction once if fused selection declines."""
-        if self.projection_tile_stats is None:
+        if self.vocab_logits is None:
             return
-        from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+        from sglang.srt.beam_search.trie_output_head import normalize_trie_logits
 
-        norm = merge_tile_stats(self.projection_tile_stats, pack_tile_max=pack_tile_max)
+        norm = normalize_trie_logits(self.vocab_logits)
         n = self.leader_logits.shape[0]
         self.leader_normalizer, self.tail_normalizer = norm[:n], norm[n:]
-        self.projection_tile_stats = None
+        self.vocab_logits = None
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:
@@ -101,17 +101,15 @@ def capture_pre_sample_logits(
         logits = logits_output.next_token_logits
         logits_output.next_token_logits = logits[:n]
         normalizer = logits_output.beam_normalizer
-        stats = logits_output.beam_tile_stats
+        vocab_logits = logits_output.beam_vocab_logits
         beam_only = is_beam_only_batch(batch)
-        if stats is not None and not beam_only:
+        if vocab_logits is not None and not beam_only:
             # Mixed sampling requires copying only the beam rows before the
             # sampler runs. Finish normalization before splitting the views.
-            from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+            from sglang.srt.beam_search.trie_output_head import normalize_trie_logits
 
-            normalizer = merge_tile_stats(
-                stats, pack_tile_max=forward_batch.beam.trie_levels is None
-            )
-            stats = None
+            normalizer = normalize_trie_logits(vocab_logits)
+            vocab_logits = None
         if beam_only:
             # Unsampled, so views stay valid.
             logits_output.beam = BeamLogitsCapture(
@@ -119,7 +117,7 @@ def capture_pre_sample_logits(
                 tail_logits=logits[n:],
                 leader_normalizer=normalizer[:n] if normalizer is not None else None,
                 tail_normalizer=normalizer[n:] if normalizer is not None else None,
-                projection_tile_stats=stats,
+                vocab_logits=vocab_logits,
             )
         else:
             leader_rows = [e.leader_idx for e in batch.beam_tail.entries]
@@ -136,7 +134,7 @@ def capture_pre_sample_logits(
                 ),
             )
         logits_output.beam_normalizer = None
-        logits_output.beam_tile_stats = None
+        logits_output.beam_vocab_logits = None
         if logits_output.hidden_states is not None:
             logits_output.hidden_states = logits_output.hidden_states[:n]
         forward_batch.positions = forward_batch.positions[:n]

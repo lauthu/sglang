@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 class BeamTrieHeadOutput(msgspec.Struct, frozen=True):
     logits: torch.Tensor
     normalizer: Optional[torch.Tensor]
-    tile_stats: Optional[torch.Tensor] = None
+    vocab_logits: Optional[torch.Tensor] = None
 
 
 def configure_model_trie_output_heads(
@@ -80,6 +80,15 @@ def configure_model_trie_output_heads(
     elif get_exec().overlap.enable_two_batch_overlap:
         reason = "two-batch overlap is enabled"
     enabled = reason is None
+    if enabled and mega_selection_enabled():
+        # Graph capture can precede construction of the scheduler's selector.
+        from sglang.srt.beam_search.mega_selection import _prepare_trie_reduction
+
+        _prepare_trie_reduction(
+            model_config.vocab_size,
+            trie_codebook_size=config.codebook_size,
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
     configured = 0
     for module in model.modules():
         if isinstance(module, LogitsProcessor):
@@ -107,7 +116,7 @@ def beam_trie_logits(
     lm_head: VocabParallelEmbedding,
     logits_metadata: LogitsMetadata,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """Logits and full-vocabulary normalizer or deferred LM-head tile stats.
+    """Logits and full-vocabulary normalizer or deferred BF16 projection.
     Dense rows keep LM-head rounding like the compact head, so they bypass the
     logits buffer."""
     head_output = compute_beam_trie_logits(
@@ -118,7 +127,7 @@ def beam_trie_logits(
             hidden_states, lm_head, logits_metadata, use_logits_buffer=False
         )
         return logits, None, None
-    return head_output.logits, head_output.normalizer, head_output.tile_stats
+    return head_output.logits, head_output.normalizer, head_output.vocab_logits
 
 
 def compute_beam_trie_logits(
@@ -155,36 +164,54 @@ def compute_beam_trie_logits(
     ):
         # Only the model's dense path can apply custom transforms and output dtypes.
         return None
-    if use_mega and not processor.use_fp32_lm_head:
+    if (
+        use_mega
+        and not processor.use_fp32_lm_head
+        and processor.final_logit_softcapping is None
+        and output_head.chunk_size == _DEFAULT_NORMALIZER_CHUNK_SIZE
+        and defer_mega_merge(
+            hidden_states,
+            logits_metadata,
+            vocab_size=output_head.vocab_size,
+            trie_codebook_size=output_head.config.codebook_size,
+        )
+    ):
         from sglang.kernels.ops.gemm.trie_head_projection import (
             fused_trie_head_project,
             fused_trie_head_projection_supported,
         )
+        from sglang.kernels.ops.sampling._single_trie_norm import trie_norm_ready
 
-        if fused_trie_head_projection_supported(
+        if trie_norm_ready(
+            hidden_states.device, output_head.vocab_size
+        ) and fused_trie_head_projection_supported(
             hidden_states, lm_head.weight, depths, output_head.vocab_size
         ):
-            deferred = defer_mega_merge(
-                hidden_states,
-                logits_metadata,
-                vocab_size=output_head.vocab_size,
-                trie_codebook_size=output_head.config.codebook_size,
-            )
-            logits, stats = fused_trie_head_project(
-                hidden_states,
-                lm_head.weight,
-                depths,
-                vocab_size=output_head.vocab_size,
-                token_start=output_head.config.token_start,
-                codebook_size=output_head.config.codebook_size,
-                num_codebooks=output_head.config.num_codebooks,
-                logit_scale=processor.logit_scale,
-                softcap=processor.final_logit_softcapping,
-                defer_merge=deferred,
-            )
-            if deferred:
-                return BeamTrieHeadOutput(logits, normalizer=None, tile_stats=stats)
-            return BeamTrieHeadOutput(logits, normalizer=stats)
+            try:
+                logits, vocab_logits = fused_trie_head_project(
+                    hidden_states,
+                    lm_head.weight,
+                    depths,
+                    vocab_size=output_head.vocab_size,
+                    token_start=output_head.config.token_start,
+                    codebook_size=output_head.config.codebook_size,
+                    num_codebooks=output_head.config.num_codebooks,
+                    logit_scale=processor.logit_scale,
+                    defer_merge=True,
+                    retain_logits=True,
+                    # Reuse the graph runner's shared dense output across
+                    # captured shapes. K2 consumes it before the next forward.
+                    logits_buffer=processor._borrow_logits_buffer_storage(
+                        hidden_states, lm_head, logits_metadata.next_token_logits_buffer
+                    ),
+                )
+            except torch.cuda.OutOfMemoryError:
+                # The original chunked head has a smaller peak working set.
+                pass
+            else:
+                return BeamTrieHeadOutput(
+                    logits, normalizer=None, vocab_logits=vocab_logits
+                )
 
     def project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return _project_lm_head(processor, hidden, weight)
@@ -330,33 +357,42 @@ class BeamTrieOutputHead:
                 f"({weight.shape[0]})"
             )
 
-        row_max = None
-        row_log_sum = None
-        for start in range(0, self.vocab_size, self.chunk_size):
-            logical_end = min(start + self.chunk_size, self.vocab_size)
-            chunk_logits = project(hidden_states, weight[start:logical_end])
-            chunk_logits = transform(chunk_logits)
-            if chunk_logits.is_cuda:
-                from sglang.srt.layers.logsumexp import row_logsumexp
+        chunks = weight[: self.vocab_size].split(self.chunk_size)
+        return _normalize_chunks(
+            transform(project(hidden_states, chunk)) for chunk in chunks
+        )
 
-                chunk_max, chunk_log_sum = row_logsumexp(chunk_logits)
-            else:
-                chunk_logits = chunk_logits.float()
-                chunk_max = chunk_logits.max(dim=-1).values
-                chunk_log_sum = torch.log(
-                    torch.exp(chunk_logits - chunk_max[:, None]).sum(dim=-1)
-                )
 
-            if row_max is None:
-                row_max = chunk_max
-                row_log_sum = chunk_log_sum
-            else:
-                next_max = torch.maximum(row_max, chunk_max)
-                row_log_sum = torch.logaddexp(
-                    row_log_sum + row_max - next_max,
-                    chunk_log_sum + chunk_max - next_max,
-                )
-                row_max = next_max
+def normalize_trie_logits(vocab_logits: torch.Tensor) -> torch.Tensor:
+    """Finish normalization if the cooperative selector declined a fused head."""
+    return _normalize_chunks(vocab_logits.split(_DEFAULT_NORMALIZER_CHUNK_SIZE, dim=1))
 
-        assert row_max is not None and row_log_sum is not None
-        return torch.stack((row_max, row_log_sum), dim=1)
+
+def _normalize_chunks(chunks) -> torch.Tensor:
+    row_max = None
+    row_log_sum = None
+    for chunk_logits in chunks:
+        if chunk_logits.is_cuda:
+            from sglang.srt.layers.logsumexp import row_logsumexp
+
+            chunk_max, chunk_log_sum = row_logsumexp(chunk_logits)
+        else:
+            chunk_logits = chunk_logits.float()
+            chunk_max = chunk_logits.max(dim=-1).values
+            chunk_log_sum = torch.log(
+                torch.exp(chunk_logits - chunk_max[:, None]).sum(dim=-1)
+            )
+
+        if row_max is None:
+            row_max = chunk_max
+            row_log_sum = chunk_log_sum
+        else:
+            next_max = torch.maximum(row_max, chunk_max)
+            row_log_sum = torch.logaddexp(
+                row_log_sum + row_max - next_max,
+                chunk_log_sum + chunk_max - next_max,
+            )
+            row_max = next_max
+
+    assert row_max is not None and row_log_sum is not None
+    return torch.stack((row_max, row_log_sum), dim=1)

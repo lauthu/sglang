@@ -118,6 +118,29 @@ def raw_key(raw, key):
 
 
 @cute.jit
+def winner_rank(winners, kept, index, raw, row_size):
+    """Warp rank of one key in the (possibly overfull) boundary bucket."""
+    mine = Uint64(winners[index])
+    if const_expr(raw is not None):
+        # Equal rounded scores within a parent are still ordered by the
+        # original logit. Every key in this interval has my score and row.
+        top = mine + Uint64((~Uint32(mine)) % Uint32(row_size))
+        bottom = top - Uint64(row_size - 1)
+        my_raw = raw_key(Uint32(raw[index]), mine)
+    greater = Int32(0)
+    i = cute.arch.thread_idx()[0] % 32
+    while i < kept:
+        other = Uint64(winners[i])
+        ahead = other > mine
+        if const_expr(raw is not None):  # noqa: SIM102
+            if (other >= bottom) & (other <= top):
+                ahead = raw_key(Uint32(raw[i]), other) > my_raw
+        greater += Int32(ahead)
+        i += 32
+    return cute.arch.warp_redux_sync(greater, "add")
+
+
+@cute.jit
 def reset_hist(hist):
     t = cute.arch.thread_idx()[0]
     for j in cutlass.range_constexpr(8):
@@ -272,7 +295,7 @@ def select_topk(
     if n < 0:
         n = state[0]
 
-    # Vocabulary decode orders by score, parent, raw logit and index.
+    # Decode with raw values orders by score, parent, raw logit and index.
     # For all other paths the inverted flat index resolves score ties.
     cutoff, need, kept, phase = _refine(
         keys,
@@ -299,13 +322,13 @@ def select_topk(
                 key = Uint64(keys[i])
                 if (key >> Uint64(32)) == (cutoff >> Uint64(32)):
                     parent = Int32(~Uint32(key)) // row_size
-                    add_hist(hist, 255 - parent)
+                    add_hist(hist, BINS - 1 - parent)
                 i += stride
             publish(hist, state, offset)
             phase = segment_sync(state, phase)
             digit, need, equal = _choose(state, offset, need, hist, aux)
             kept = w - need + equal
-            row_top = cutoff | Uint64(~Uint32((255 - digit) * row_size))
+            row_top = cutoff | Uint64(~Uint32((BINS - 1 - digit) * row_size))
             cutoff = row_top - Uint64(row_size - 1)
             raw_cutoff, need, kept, phase = _refine(
                 keys,

@@ -11,7 +11,6 @@ from itertools import accumulate
 import torch
 
 from sglang.kernels.ops.sampling._cute_beam_radix import BINS, STATE_SIZE
-from sglang.kernels.ops.sampling._cute_beam_row_stats import compute_vocab_row_stats
 from sglang.kernels.ops.sampling._single_beam import (
     MAX_GROUPS,
     NUM_TILES,
@@ -27,8 +26,7 @@ from sglang.kernels.ops.sampling._single_beam import (
 logger = logging.getLogger(__name__)
 
 _PREFILL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_NATIVE_READY: set[tuple[torch.device, torch.dtype, int, bool]] = set()
-_RAW_MODES: dict[tuple[torch.device, torch.dtype], int | None] = {}
+_NATIVE_READY: set[tuple[torch.device, torch.dtype, int, bool, bool]] = set()
 
 
 @cache
@@ -52,47 +50,68 @@ def prepare_native_decode(
     device: torch.device, dtype: torch.dtype, vocab: int, row_logsumexp
 ) -> bool:
     """Check the installed Triton reduction once before serving this model."""
+    return _prepare_native(device, dtype, vocab, row_logsumexp, first=False)
+
+
+def prepare_vocab_prefill(
+    device: torch.device, dtype: torch.dtype, vocab: int, row_logsumexp
+) -> bool:
+    """Warm the contiguous D0 layout before graph capture."""
+    return _prepare_native(device, dtype, vocab, row_logsumexp, first=True)
+
+
+def _prepare_native(device, dtype, vocab, row_logsumexp, *, first):
+    device = torch.device(device)
+    dtypes = _PREFILL_DTYPES if first else (torch.bfloat16, torch.float32)
     if (
-        dtype not in (torch.bfloat16, torch.float32)
+        dtype not in dtypes
         or not 8192 < vocab < 2**30
         or device.type != "cuda"
         or not torch.cuda.is_available()
-        or device.index != torch.cuda.current_device()
+        or device.index not in (None, torch.cuda.current_device())
         or not supported_arch()
         or torch.cuda.is_current_stream_capturing()
     ):
         return False
 
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     # Triton specializes on divisibility by 16 for both the logical column
     # count and the physical row stride. A sliced LM head can change only
     # the latter. Probe each reachable layout once before the first request.
-    ready = _calibrate_native(device, dtype, vocab, vocab, row_logsumexp)
-    if vocab % 16:
+    ready = _calibrate_native(device, dtype, vocab, vocab, row_logsumexp, first)
+    if not first and vocab % 16:
         pitch = (vocab + 15) // 16 * 16
-        padded = _calibrate_native(device, dtype, vocab, pitch, row_logsumexp)
+        padded = _calibrate_native(device, dtype, vocab, pitch, row_logsumexp, first)
         return ready or padded
     return ready
 
 
-def native_layout_ready(logits: torch.Tensor) -> bool:
+def native_layout_ready(logits: torch.Tensor, *, first: bool = False) -> bool:
     """Check a calibrated row layout without reading any device values."""
     return (
         logits.ndim == 2
         and logits.data_ptr() % 16 == 0
-        and (logits.device, logits.dtype, logits.shape[1], logits.stride(0) % 16 == 0)
+        and (
+            logits.device,
+            logits.dtype,
+            logits.shape[1],
+            logits.stride(0) % 16 == 0,
+            first,
+        )
         in _NATIVE_READY
     )
 
 
-def _native_module(device, dtype, vocab, pitch):
+def _native_module(device, dtype, vocab, pitch, first):
     # Triton maps a contiguous vector to each lane when the row starts
     # are aligned, even if a logical tail requires predicated loads.
     aligned = pitch % 16 == 0
-    vec = 8 if dtype == torch.bfloat16 else 4
+    vec = 4 if dtype == torch.float32 else 8
     return _module(
         dtype,
         vocab == NUM_TILES * 128,
-        False,
+        first,
         True,
         aligned,
         device.index,
@@ -101,8 +120,8 @@ def _native_module(device, dtype, vocab, pitch):
 
 
 @cache
-def _calibrate_native(device, dtype, vocab, pitch, row_logsumexp):
-    module = _native_module(device, dtype, vocab, pitch)
+def _calibrate_native(device, dtype, vocab, pitch, row_logsumexp, first):
+    module = _native_module(device, dtype, vocab, pitch, first)
     try:
         gen = torch.Generator(device=device).manual_seed(1218)
         rows = min(96, (1 << 24) // pitch)
@@ -127,7 +146,7 @@ def _calibrate_native(device, dtype, vocab, pitch, row_logsumexp):
     if passed:
         if not module.prepare(device):
             return False
-        _NATIVE_READY.add((device, dtype, vocab, pitch % 16 == 0))
+        _NATIVE_READY.add((device, dtype, vocab, pitch % 16 == 0, first))
     else:
         logger.warning(
             "Beam row reduction differs from Triton on %s (%s, V=%d, stride=%d)",
@@ -158,71 +177,6 @@ def prepare_tiled_decode(device: torch.device, vocab: int) -> bool:
         torch.bfloat16, vocab == NUM_TILES * 128, False, False, False, device.index
     )
     return module.prepare(device)
-
-
-def _calibrate_raw(module, device, dtype) -> int | None:
-    # Isolate lane, warp, serial tile accumulation and CTA contraction. The
-    # last three use exactly representable input sums of three, so only the
-    # merge between the two maxima can round differently across FMA modes.
-    gen = torch.Generator(device=device).manual_seed(1218)
-    rows = 512
-    x = torch.full((4, rows, 9 * 128), -torch.inf, dtype=dtype, device=device)
-    x[0, :, 0] = 0
-    x[0, :, 32].uniform_(0, 1, generator=gen)
-    x[0, :, 64].uniform_(1, 2, generator=gen)
-    for level, stride in enumerate((1, 8 * 128, 128), 1):
-        for col in (0, stride):
-            value = torch.rand((rows, 1), device=device, dtype=dtype, generator=gen)
-            x[level, :, col : col + 96 : 32] = value
-    x = x.flatten(0, 1)
-    ref = compute_vocab_row_stats(x)[:, :2]
-    got = torch.empty((3, len(x), 2), dtype=torch.float32, device=device)
-    module.probe(x, got)
-    matches = (got.view(torch.int32) == ref.view(torch.int32)).view(3, 4, -1)
-    flags = matches.all(dim=2).T.tolist()
-    mode = 0
-    for level, multiplier in enumerate((1, 2, 6, 18)):
-        # The lane update has only one multiply, hence two choices.
-        valid_modes = flags[level][:2] if level == 0 else flags[level]
-        if valid_modes.count(True) != 1:
-            return None
-        mode += multiplier * valid_modes.index(True)
-    return mode
-
-
-def _raw_mode(module, device, dtype):
-    key = device, dtype
-    if key not in _RAW_MODES:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        try:
-            _RAW_MODES[key] = _calibrate_raw(module, device, dtype)
-        except (OSError, RuntimeError) as exc:
-            logger.warning(
-                "Could not calibrate vocabulary prefill for %s: %s", key, exc
-            )
-            _RAW_MODES[key] = None
-    return _RAW_MODES[key]
-
-
-def prepare_vocab_prefill(
-    device: torch.device, dtype: torch.dtype = torch.float32
-) -> bool:
-    """Build and calibrate on the worker's current device before scheduling."""
-    device = torch.device(device)
-    if (
-        device.type != "cuda"
-        or dtype not in _PREFILL_DTYPES
-        or not torch.cuda.is_available()
-        or device.index not in (None, torch.cuda.current_device())
-        or not supported_arch()
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return False
-    if device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    module = _module(dtype, False, True, False, False, device.index)
-    return _raw_mode(module, device, dtype) is not None and module.prepare(device)
 
 
 def try_select_single_vocab(
@@ -281,8 +235,6 @@ def try_select_single_vocab(
     w = offsets[-1]
     parents = [1] * groups if first_step else beam_widths
     if first_step:
-        # D0 must replay the raw-logit reduction. K1 summaries follow a
-        # different reduction tree and can change the scores by a few ULPs.
         logits, stats = leader_logits, None
         if (
             kv_len
@@ -290,6 +242,7 @@ def try_select_single_vocab(
             or tail_tile_stats is not None
             or logits.dtype not in _PREFILL_DTYPES
             or not logits.is_contiguous()
+            or not native_layout_ready(logits, first=True)
         ):
             return None
         tail_starts = [0] * groups
@@ -394,30 +347,21 @@ def try_select_single_vocab(
             )
         )
         workspace += capacity + parents[i] + BINS + STATE_SIZE
-        if first_step:
-            workspace += tiles
-        else:
+        if not first_step:
             # Keep raw tie breakers for the tile and token cutoffs.
             workspace += (capacity + BINS + 1) // 2
-    if native_decode:
-        module = _native_module(device, logits.dtype, vocab, logits.stride(0))
+    if first_step or native_decode:
+        module = _native_module(
+            device, logits.dtype, vocab, logits.stride(0), first_step
+        )
         mode = 0
     else:
         module = _module(
-            logits.dtype,
-            not first_step and vocab == NUM_TILES * 128,
-            first_step,
-            False,
-            False,
-            device.index,
+            logits.dtype, vocab == NUM_TILES * 128, False, False, False, device.index
         )
-        mode = (
-            _raw_mode(module, device, logits.dtype)
-            if first_step
-            else get_reduction_mode(device, True, tiles)
-        )
-    if mode is None or not 0 <= mode < (54 if first_step else 27):
-        return None
+        mode = get_reduction_mode(device, True, tiles)
+        if mode is None or not 0 <= mode < 27:
+            return None
 
     # Keys are reused between tile and token rounds. Two independent int32
     # histogram sets occupy STATE_SIZE words in the int64 scratch buffer.

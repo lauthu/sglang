@@ -349,8 +349,9 @@ def _check_grid_workspace(device):
     All CTAs must see the same non-null, word-aligned workspace. This checks
     the register convention without reading an untrusted device address.
     """
-    probe = _BeamKernel(_GridWorkspaceProbe().addresses, 1, device, 0)
+    # Establish the CUDA context even if calibration is the first GPU operation.
     addresses = torch.empty(4, dtype=torch.int64, device=device)
+    probe = _BeamKernel(_GridWorkspaceProbe().addresses, 1, device, 0)
     probe.launch([addresses.data_ptr()], (2, 2))
     values = addresses.tolist()
     return values[0] > 4 and values[0] % 4 == 0 and len(set(values)) == 1

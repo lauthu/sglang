@@ -169,11 +169,9 @@ def reference_vocab(
     kv_len=0,
 ):
     if first_step:
-        from sglang.kernels.ops.sampling._cute_beam_row_stats import (
-            compute_vocab_row_stats,
-        )
+        from sglang.srt.layers.logsumexp import row_logsumexp
 
-        leader_normalizer = compute_vocab_row_stats(leader_logits)
+        leader_normalizer = torch.stack(row_logsumexp(leader_logits), dim=1)
     offsets = list(accumulate(beam_widths, initial=0))
     row_offsets = list(range(len(offsets))) if first_step else offsets
     active, finished, counts = [], [], []
@@ -193,7 +191,8 @@ def reference_vocab(
         ids = x.argsort(dim=1, descending=True, stable=True)[:, :k]
         raw = x.gather(1, ids)
         score = prior + ((raw - norm[:, :1]) - norm[:, 1:2])
-        score.masked_fill_(raw.isneginf() | prior.isneginf(), -torch.inf)
+        if not first_step:
+            score.masked_fill_(raw.isneginf() | prior.isneginf(), -torch.inf)
         order = (
             (raw if first_step else score)
             .flatten()
