@@ -3,6 +3,8 @@
 
 #include <sgl_kernel/utils.cuh>
 
+#include <cuda/atomic>
+
 #include <cooperative_groups.h>
 #include <cstdint>
 
@@ -11,7 +13,40 @@ namespace sglang::single_beam {
 using Key = uint64_t;
 constexpr int kBlock = 256;
 constexpr int kBins = 2048;
-constexpr int kStateSize = 2 + 6 * kBins;
+constexpr int kMaxGroups = 8;
+// Two lengths, six histograms, padding for aligned keys and one barrier counter.
+constexpr int kStateSize = 4 + 6 * kBins;
+
+// A cooperative launch keeps all CTAs resident. Only initialization needs
+// the entire grid: requests may take different radix passes or EOS branches.
+// After that, synchronize the CTAs of one request (one row of the grid).
+struct Segment {
+  const uint32_t blocks;
+  uint32_t* arrivals;
+  uint32_t target;
+
+  __device__ explicit Segment(uint32_t* state) : blocks(gridDim.x), arrivals(state + kStateSize - 1), target(0) {}
+
+  SGL_DEVICE void sync() {
+    if (gridDim.y == 1 || target == 0) {
+      cooperative_groups::this_grid().sync();
+      target = blocks;
+      return;
+    }
+    // A monotone count avoids resetting a barrier while other CTAs still
+    // read it. The acquire/release chain publishes every CTA's prior writes.
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> count(*arrivals);
+      count.fetch_add(1, cuda::memory_order_acq_rel);
+      while (count.load(cuda::memory_order_acquire) < target) {
+        __nanosleep(32);
+      }
+    }
+    __syncthreads();
+    target += blocks;
+  }
+};
 
 struct Shared {
   union {
@@ -49,7 +84,7 @@ SGL_DEVICE void publish(Shared& s, uint32_t* hist) {
 }
 
 // A descending prefix scan assigns a unique lane to the boundary bin. All
-// resident blocks independently choose the same digit, avoiding a second
+// blocks in the segment independently choose the same digit, avoiding a second
 // global synchronization to broadcast it.
 SGL_DEVICE void choose(const uint32_t* hist, uint32_t need, Shared& s) {
   static_assert(kBlock == 256 && kBins == 8 * kBlock);
@@ -94,17 +129,11 @@ SGL_DEVICE void choose(const uint32_t* hist, uint32_t need, Shared& s) {
 
 // state contains the compact length, the winner count (initially zero), and
 // six histograms. The producer computes the first histogram while generating
-// keys. All blocks must reach this point, including blocks with no inputs.
+// keys. All blocks in a segment must reach this point, including blocks with no inputs.
 // Returns an unsorted superset of the top w containing at most kBins keys.
 template <int kMinPass = 2>
-SGL_DEVICE uint32_t select_topk(
-    cooperative_groups::grid_group grid,
-    const Key* keys,
-    Key* winners,
-    uint32_t* state,
-    int32_t n,
-    uint32_t w,
-    Shared& s) {
+SGL_DEVICE uint32_t
+select_topk(Segment& grid, const Key* keys, Key* winners, uint32_t* state, int32_t n, uint32_t w, Shared& s) {
   const int first = blockIdx.x * kBlock + threadIdx.x, stride = gridDim.x * kBlock;
   grid.sync();
   if (n < 0) n = static_cast<int32_t>(state[0]);

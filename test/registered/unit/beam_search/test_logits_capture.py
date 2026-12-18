@@ -30,9 +30,7 @@ def _decode_batch(reqs, members=2):
 
 
 class TestLogitsCapture(CustomTestCase):
-    def test_deferred_merge_preserves_rows_and_invalidates_direct_replay(self):
-        # A normalizer allocated after model replay must never be bound to a
-        # selection graph as if it were a persistent model output.
+    def test_beam_only_batches_preserve_tile_stats_until_fallback(self):
         for leaders, trie in [
             ([True], True),
             ([True, True], False),
@@ -60,18 +58,15 @@ class TestLogitsCapture(CustomTestCase):
                 with patch.dict(
                     "sys.modules", {module: SimpleNamespace(merge_tile_stats=merge)}
                 ):
-                    capture_pre_sample_logits(
-                        batch, forward, output, can_run_cuda_graph=True
-                    )
+                    capture_pre_sample_logits(batch, forward, output)
                     capture = output.beam
                     self.assertIsNone(output.beam_tile_stats)
-                    if n == 1:
+                    if all(leaders):
                         self.assertIs(capture.projection_tile_stats, stats)
                         self.assertIsNone(capture.leader_normalizer)
-                        self.assertTrue(capture.is_graph_output)
+                        merge.assert_not_called()
                         capture.ensure_normalizers(pack_tile_max=not trie)
                     self.assertIsNone(capture.projection_tile_stats)
-                    self.assertFalse(capture.is_graph_output)
                     self.assertTrue(
                         torch.equal(capture.leader_normalizer, norm[:n][leaders])
                     )
@@ -89,35 +84,25 @@ class TestLogitsCapture(CustomTestCase):
         forward_batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE, positions=torch.zeros(2 + num_tail)
         )
-        capture_pre_sample_logits(batch, forward_batch, output, can_run_cuda_graph=True)
-        self.assertFalse(output.beam.is_graph_output)
+        capture_pre_sample_logits(batch, forward_batch, output)
         output.next_token_logits.mul_(0)
         self.assertTrue(torch.equal(output.beam.leader_logits[0], leader_row))
 
-    def test_only_beam_graph_replay_marks_views_as_static(self):
+    def test_beam_only_capture_shares_leader_and_tail_storage(self):
         batch, num_tail = _decode_batch([_req(True), _req(True)])
         n = len(batch.reqs)
         logits = torch.randn((n + num_tail, 4))
         norm = torch.randn((n + num_tail, 2))
-        for replay in (False, True):
-            with self.subTest(replay=replay):
-                output = LogitsProcessorOutput(
-                    next_token_logits=logits, beam_normalizer=norm
-                )
-                forward = SimpleNamespace(
-                    forward_mode=ForwardMode.DECODE, positions=torch.zeros(n + num_tail)
-                )
-                capture_pre_sample_logits(
-                    batch, forward, output, can_run_cuda_graph=replay
-                )
-                capture = output.beam
-                self.assertEqual(capture.is_graph_output, replay)
-                self.assertEqual(capture.leader_logits.data_ptr(), logits.data_ptr())
-                self.assertEqual(capture.tail_logits.data_ptr(), logits[n:].data_ptr())
-                self.assertEqual(capture.leader_normalizer.data_ptr(), norm.data_ptr())
-                self.assertEqual(
-                    capture.tail_normalizer.data_ptr(), norm[n:].data_ptr()
-                )
+        output = LogitsProcessorOutput(next_token_logits=logits, beam_normalizer=norm)
+        forward = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, positions=torch.zeros(n + num_tail)
+        )
+        capture_pre_sample_logits(batch, forward, output)
+        capture = output.beam
+        self.assertEqual(capture.leader_logits.data_ptr(), logits.data_ptr())
+        self.assertEqual(capture.tail_logits.data_ptr(), logits[n:].data_ptr())
+        self.assertEqual(capture.leader_normalizer.data_ptr(), norm.data_ptr())
+        self.assertEqual(capture.tail_normalizer.data_ptr(), norm[n:].data_ptr())
 
 
 if __name__ == "__main__":

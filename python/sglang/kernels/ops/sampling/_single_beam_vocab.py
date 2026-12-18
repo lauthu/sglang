@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cooperative SM120 vocabulary selection for a single decode group."""
+"""Cooperative SM120 vocabulary selection for independent decode groups."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import accumulate
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.sampling._single_beam import (
+    MAX_GROUPS,
     NUM_TILES,
     get_reduction_mode,
+    group_tensors,
     load_single_beam_jit,
     projection_pair,
     valid,
@@ -18,7 +21,7 @@ from sglang.kernels.ops.sampling._single_beam import (
 from sglang.kernels.ops.sampling.mega_vocab_select import CuteVocabSelection
 
 _BINS = 2048
-_STATE_WORDS = 2 + 6 * _BINS
+_STATE_WORDS = 4 + 6 * _BINS
 
 
 @cache_once
@@ -39,12 +42,12 @@ def try_select_single_vocab(
     tail_tile_stats: torch.Tensor | None,
     tail_starts: Sequence[int] | None,
     beam_widths: Sequence[int],
-    cum_logprobs: torch.Tensor,
+    cum_logprobs: torch.Tensor | Sequence[torch.Tensor],
     first_step: bool = False,
     final: bool = False,
     stop_token_ids: Sequence[torch.Tensor] | None = None,
     req_to_token: torch.Tensor | None = None,
-    kv_rows: torch.Tensor | None = None,
+    kv_rows: torch.Tensor | Sequence[torch.Tensor] | None = None,
     kv_starts: Sequence[int] | None = None,
     kv_len: int = 0,
 ) -> CuteVocabSelection | None:
@@ -53,58 +56,96 @@ def try_select_single_vocab(
     Only sorted, device-resident stop lists are used. Unsupported calls return
     None without modifying the KV table.
     """
+    groups = len(beam_widths)
     if (
         first_step
-        or len(beam_widths) != 1
-        or not 1 < beam_widths[0] <= 256
-        or tuple(leader_rows) != (0,)
+        or not 1 <= groups <= MAX_GROUPS
+        or len(leader_rows) != groups
         or tail_starts is None
-        or tuple(tail_starts) != (0,)
+        or len(tail_starts) != groups
+        or tail_logits is None
+        or leader_logits.ndim != 2
+        or tail_logits.ndim != 2
+        or groups > leader_logits.shape[0]
         or not leader_logits.is_cuda
         or leader_logits.device.index != torch.cuda.current_device()
     ):
         return None
-    w, device = beam_widths[0], leader_logits.device
+    device = leader_logits.device
+    leaders, tails = leader_logits.shape[0], tail_logits.shape[0]
+    offsets = list(accumulate(beam_widths, initial=0))
+    w = offsets[-1]
+    if w > leaders + tails:
+        return None
+    for width, leader, tail in zip(beam_widths, leader_rows, tail_starts, strict=True):
+        if (
+            not 1 < width <= 256
+            or not 0 <= leader < leaders
+            or not 0 <= tail <= tails - (width - 1)
+        ):
+            return None
     logits = projection_pair(
-        leader_logits, tail_logits, w, NUM_TILES * 128, torch.bfloat16, device
+        leader_logits,
+        tail_logits,
+        leaders + tails,
+        NUM_TILES * 128,
+        torch.bfloat16,
+        device,
     )
     stats = projection_pair(
-        leader_tile_stats, tail_tile_stats, w, NUM_TILES, torch.int64, device
+        leader_tile_stats,
+        tail_tile_stats,
+        leaders + tails,
+        NUM_TILES,
+        torch.int64,
+        device,
     )
-    if (
-        logits is None
-        or stats is None
-        or not valid(cum_logprobs, device, torch.float32, (w,))
-    ):
+    if logits is None or stats is None or leader_tile_stats.shape[0] != leaders:
         return None
-    stop = None
-    if not final and stop_token_ids is not None:
-        if len(stop_token_ids) != 1:
-            return None
-        ids = stop_token_ids[0]
-        if ids.numel():
-            if not valid(ids, device, torch.int64, (ids.numel(),)):
-                return None
-            stop = ids
-    # EOS routing is a single CTA. Bound its serial per-survivor slot loop
-    # to a single snapshot tile, leaving long decodes to the staged path.
+    # The scheduler keeps per-group tensors alive on the launch stream.
+    # Pass them by reference to avoid packing them in separate GPU kernels.
+    cum = group_tensors(cum_logprobs, beam_widths, device, torch.float32)
+    if cum is None:
+        return None
+    # EOS routing uses one CTA per group. Limit its serial KV loop.
     if not final and not 0 <= kv_len <= 256:
         return None
     remap = not final and kv_len > 0
-    kv_start = 0
-    if remap:
-        if (
-            kv_starts is None
-            or len(kv_starts) != 1
-            or req_to_token is None
-            or req_to_token.ndim != 2
-            or req_to_token.shape[0] < w
-            or not valid(req_to_token, device, torch.int32, req_to_token.shape)
-            or not valid(kv_rows, device, torch.int64, (w,))
-            or not 0 <= kv_starts[0] <= req_to_token.shape[1] - kv_len
-        ):
+    rows = group_tensors(kv_rows, beam_widths, device, torch.int64) if remap else ()
+    if remap and (
+        rows is None
+        or kv_starts is None
+        or len(kv_starts) != groups
+        or req_to_token is None
+        or req_to_token.ndim != 2
+        or req_to_token.shape[0] < w
+        or not valid(req_to_token, device, torch.int32, req_to_token.shape)
+        or any(not 0 <= start <= req_to_token.shape[1] - kv_len for start in kv_starts)
+    ):
+        return None
+
+    stop_lengths = [0] * groups
+    stops = []
+    if not final and stop_token_ids is not None:
+        if len(stop_token_ids) != groups:
             return None
-        kv_start = kv_starts[0]
+        for i, ids in enumerate(stop_token_ids):
+            if ids.numel():
+                if not valid(ids, device, torch.int64, (ids.numel(),)):
+                    return None
+                stop_lengths[i] = ids.numel()
+                stops.append(ids)
+    layout = []
+    for i, width in enumerate(beam_widths):
+        layout.extend(
+            (
+                width,
+                leader_rows[i],
+                tail_starts[i],
+                stop_lengths[i],
+                kv_starts[i] if remap else 0,
+            )
+        )
     mode = get_reduction_mode(device, True)
     if mode is None:
         return None
@@ -114,23 +155,24 @@ def try_select_single_vocab(
 
     # Keys are reused between the tile and token rounds. The workspace also
     # holds winners, per-row norms and two independent int32 histogram sets.
-    scratch = stats.new_empty((w * NUM_TILES + _BINS + w + _STATE_WORDS,))
-    n = 3 * w if stop is not None else w
-    out = stats.new_empty((2 * n + 2,))
-    scores = cum_logprobs.new_empty((n,))
+    scratch = stats.new_empty((w * (NUM_TILES + 1) + groups * (_BINS + _STATE_WORDS),))
+    n = 3 * w if stops else w
+    out = stats.new_empty((2 * n + 2 * groups,))
+    scores = cum[0].new_empty((n,))
     kv = req_to_token.new_empty((2, w, kv_len)) if remap else None
     if not module.select(
         logits,
         stats,
-        cum_logprobs,
-        stop,
+        cum,
+        stops,
         req_to_token if remap else None,
-        kv_rows if remap else None,
+        rows,
         kv,
         out,
         scores,
         scratch,
-        kv_start,
+        layout,
+        leaders,
         mode,
     ):
         return None
@@ -138,14 +180,14 @@ def try_select_single_vocab(
         tokens=out[:w],
         parent_idx=out[n : n + w],
         cum_logprobs=scores[:w],
-        num_survivors=out[-2:-1] if stop is not None else None,
-        fin_tokens=out[w:n] if stop is not None else None,
-        fin_parent_idx=out[n + w : 2 * n] if stop is not None else None,
-        fin_cum_logprobs=scores[w:] if stop is not None else None,
-        num_finished=out[-1:] if stop is not None else None,
+        num_survivors=out[-2 * groups : -groups] if stops else None,
+        fin_tokens=out[w:n] if stops else None,
+        fin_parent_idx=out[n + w : 2 * n] if stops else None,
+        fin_cum_logprobs=scores[w:] if stops else None,
+        num_finished=out[-groups:] if stops else None,
         old_kv=kv[0] if remap else None,
         new_kv=kv[1] if remap else None,
-        offsets=[0, w],
-        cand_2w_offsets=[0, 2 * w],
-        row_offsets=[0, w],
+        offsets=offsets,
+        cand_2w_offsets=[2 * o for o in offsets],
+        row_offsets=offsets,
     )

@@ -766,20 +766,6 @@ class TrieWorkspacePool:
             self._descriptors = descriptors
         return descriptors
 
-    def update_kv_starts(self, starts: Sequence[int]) -> None:
-        """Refresh prompt offsets on the replay stream without changing graph pointers."""
-        rows, _ = self._descriptor_rows
-        if all(
-            row[_DESC_KV_START] == start
-            for row, start in zip(rows, starts, strict=True)
-        ):
-            return
-        for row, start in zip(rows, starts, strict=True):
-            row[_DESC_KV_START] = start
-        # A fresh pinned source stays valid until this asynchronous upload finishes.
-        host = torch.tensor(rows, dtype=torch.int64, pin_memory=True)
-        self._descriptors[0].copy_(host, non_blocking=True)
-
 
 _POOLS: dict[tuple[int, int], TrieWorkspacePool] = {}
 

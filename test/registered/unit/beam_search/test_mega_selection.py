@@ -179,6 +179,36 @@ def _setup(trie, widths, *, mega_enabled):
     return coordinator, reqs
 
 
+def _decode_batch(trie, widths, depths):
+    coord, reqs = _setup(trie, widths, mega_enabled=False)
+    entries = []
+    offset = 0
+    for i, (req, depth, width) in enumerate(zip(reqs, depths, widths, strict=True)):
+        group = req.beam_group
+        group.num_generated = depth
+        group.prompt_len = PROMPT_LEN + i
+        group.frontier_cum_logprobs = torch.zeros(width, device="cuda")
+        if trie is None:
+            group.max_new_tokens = 4
+            group.device_history = False
+        else:
+            group.trie_prefix_codes = torch.arange(width * depth, device="cuda").view(
+                width, depth
+            )
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = group.prompt_len + depth
+        coord._spawn_member_rows(group, req)
+        end = offset + width - 1
+        entries.append(BeamTailEntry(group, i, offset, end))
+        offset = end
+    batch = SimpleNamespace(
+        beam_tail=BeamTail(len(reqs), entries),
+        reqs=reqs,
+        forward_mode=ForwardMode.DECODE,
+        forward_iter=3,
+    )
+    return coord, batch
+
+
 class _FakeLmHead(VocabParallelEmbedding):
     def __init__(self, weight: torch.Tensor):
         torch.nn.Module.__init__(self)
@@ -219,21 +249,24 @@ class TestMegaSelection(CustomTestCase):
             self.skipTest("CUDA is required")
 
     def test_selector_shape_boundaries(self):
-        # One high-degree AB prefix expands the stride for every parent.
-        trie = _make_trie(sparse_level2=True)
-        trie.level2_sparse = _SparseLevel2(
-            keys=trie.level2_sparse.keys,
-            offsets=trie.level2_sparse.offsets,
-            values=trie.level2_sparse.values,
-            max_children=65536,
-        )
-        selector = MegaBeamSelector(trie)
-        group = SimpleNamespace(num_generated=2, beam_width=2047)
-        self.assertTrue(selector.can_select(group))
-        group.beam_width = 2048  # 65536 flat tiles exceed CUDA grid.y
-        self.assertFalse(selector.can_select(group))
-        group.num_generated = 1
-        self.assertTrue(selector.can_select(group))
+        trie = MegaBeamSelector(_make_trie(sparse_level2=True))
+        vocab = MegaVocabBeamSelector(151936)
+        group = SimpleNamespace(num_generated=1, beam_width=256)
+        # Only ready groups enter a segment. A too-wide peer in the same
+        # decode step should not force the entire launch to fall back.
+        self.assertFalse(trie.can_select(group))
+        trie._single_metadata[1] = object()
+        vocab._single_ready = True
+        self.assertTrue(vocab.can_select(group))
+        group.beam_width = 257
+        self.assertFalse(vocab.can_select(group))
+        group.beam_width = 2048
+        self.assertTrue(trie.can_select(group))
+        group.beam_width = 2049
+        self.assertFalse(trie.can_select(group))
+        group.num_generated = 0
+        group.beam_width = 2048
+        self.assertTrue(trie.can_select(group))
         self.assertFalse(MegaVocabBeamSelector(2**20).can_select(group))
         self.assertTrue(MegaVocabBeamSelector(2**20 - 1).can_select(group))
 
@@ -310,45 +343,97 @@ class TestMegaSelection(CustomTestCase):
                 self.assertEqual(out.next_token_logits.shape, (2, VOCAB))
                 self.assertTrue(torch.isneginf(out.next_token_logits[:, -1]).all())
 
-    def test_staggered_decode_shares_fallback_stats(self):
-        from sglang.kernels.ops.sampling import mega_vocab_select
-
-        coordinator, reqs = _setup(None, (2, 2), mega_enabled=False)
+    def test_staggered_vocab_decode_without_tile_stats_uses_default(self):
+        coordinator, batch = _decode_batch(None, (2, 2), (1, 2))
         coordinator._mega_selector = MegaVocabBeamSelector(256)
-        entries = []
-        for i, req in enumerate(reqs):
-            group = req.beam_group
-            group.num_generated = i + 1
-            group.max_new_tokens = 4
-            group.frontier_cum_logprobs = torch.tensor([0.0, -20.0], device="cuda")
-            req.kv.kv_committed_len = PROMPT_LEN + group.num_generated
-            coordinator._spawn_member_rows(group, req)
-            entries.append(BeamTailEntry(group, i, i, i + 1))
-
+        for req in batch.reqs:
+            req.beam_group.frontier_cum_logprobs[1] = -20
         logits = torch.zeros((4, 256), device="cuda")
         logits[0, 10:12] = torch.tensor([10.0, 9.0], device="cuda")
         logits[1, 20:22] = torch.tensor([10.0, 9.0], device="cuda")
         capture = BeamLogitsCapture(leader_logits=logits[:2], tail_logits=logits[2:])
-        with patch.object(
-            mega_vocab_select,
-            "compute_vocab_row_stats",
-            wraps=mega_vocab_select.compute_vocab_row_stats,
-        ) as stats:
-            selected = coordinator._mega_select_decode(BeamTail(2, entries), capture, 3)
-        self.assertEqual(selected, {0, 1})
-        self.assertEqual(stats.call_count, 2)  # One leader and one tail pass.
+        self.assertEqual(
+            coordinator._mega_select_decode(batch.beam_tail, capture, 3), set()
+        )
+        coordinator.select_and_relay_decode(batch, SimpleNamespace(beam=capture))
         self.assertEqual(coordinator.future_map.tokens[:4].tolist(), [10, 20, 11, 21])
-        for i, req in enumerate(reqs):
-            self.assertEqual(
-                req.beam_group.pending_orphans[0].old_mapping.shape, (2, i + 1)
-            )
+        for i, req in enumerate(batch.reqs):
+            (pending,) = req.beam_group.pending_orphans
+            self.assertEqual(pending.old_mapping.shape, (2, i + 1))
 
-    def test_single_group_decode_follows_mega(self):
+    def test_batched_vocab_decode_groups_kv_lengths_and_routes_stops(self):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("Cooperative decode requires SM120")
+        from sglang.kernels.ops.sampling import _single_beam_vocab
+
+        widths, depths = (2, 3, 3), (1, 2, 1)
+        coord, batch = _decode_batch(None, widths, depths)
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
+            envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
+        ):
+            coord._mega_selector = MegaVocabBeamSelector(151936)
+        # K1 rows are [A0 B0 C0 A1 B1 B2 C1 C2]. A1 finishes on token
+        # 13 and both A survivors come from A0. B and C reverse their rows.
+        groups = [r.beam_group for r in batch.reqs]
+        groups[0].stop_token_ids = torch.tensor([13], device="cuda")
+        for group in groups[1:]:
+            group.frontier_cum_logprobs = torch.tensor([-0.2, -0.1, 0.0], device="cuda")
+        logits = torch.full((8, 151936), -3, dtype=torch.bfloat16, device="cuda")
+        rows = torch.arange(8, device="cuda")
+        logits[rows, rows + 10] = 8
+        logits[0, 101] = 7.5
+        logits[3, 13] = 10
+        tiles = logits.view(8, 1187, 128).float()
+        maxima = tiles.amax(-1)
+        sums = (tiles - maxima.unsqueeze(-1)).exp().sum(-1)
+        stats = torch.stack((maxima, sums), dim=-1).view(torch.int64).squeeze(-1)
+        capture = BeamLogitsCapture(
+            leader_logits=logits[:3],
+            tail_logits=logits[3:],
+            projection_tile_stats=stats,
+        )
+        table = coord.req_to_token_pool.req_to_token
+        before = table.clone()
+        with patch.object(
+            _single_beam_vocab,
+            "try_select_single_vocab",
+            wraps=_single_beam_vocab.try_select_single_vocab,
+        ) as launch:
+            handled = coord._mega_select_decode(batch.beam_tail, capture, 3)
+        self.assertEqual(handled, {0, 1, 2})
+        self.assertCountEqual(
+            [
+                (c.kwargs["kv_len"], tuple(c.kwargs["leader_rows"]))
+                for c in launch.call_args_list
+            ],
+            [(1, (0, 2)), (2, (1,))],
+        )
+        expected = ([10, 101], [15, 14, 11], [17, 16, 12])
+        for group, depth, tokens in zip(groups, depths, expected, strict=True):
+            sel = group.last_staged_selection()
+            self.assertEqual(coord.future_map.tokens[group.all_rows].tolist(), tokens)
+            self.assertEqual(sel.next_tokens.tolist(), tokens)
+            self.assertEqual(sel.num_finished.item(), int(group is groups[0]))
+            (pending,) = group.pending_orphans
+            window = slice(group.prompt_len, group.prompt_len + depth)
+            old = before[group.all_rows, window]
+            self.assertTrue(torch.equal(pending.old_mapping, old))
+            self.assertTrue(torch.equal(pending.new_mapping, old[sel.parent_idx]))
+            self.assertTrue(
+                torch.equal(table[group.all_rows, window], pending.new_mapping)
+            )
+        first = groups[0].last_staged_selection()
+        self.assertEqual(first.fin_tokens[0].item(), 13)
+        self.assertEqual(first.fin_parent_idx[0].item(), 1)
+
+    def test_batched_decode_follows_mega(self):
         from sglang.kernels.arch import current_arch
 
         if not current_arch().is_sm(12, 0):
-            self.skipTest("Single-group cooperative decode requires SM120")
-        hidden = torch.empty((512, 64), dtype=torch.bfloat16, device="cuda")
+            self.skipTest("Cooperative decode requires SM120")
+        hidden = torch.empty((8 * 2048 + 1, 64), dtype=torch.bfloat16, device="cuda")
         metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE)
 
         def deferred(*, codebook=None, rows=256):
@@ -364,8 +449,16 @@ class TestMegaSelection(CustomTestCase):
             self.assertTrue(deferred())
             self.assertTrue(deferred(codebook=8192))
             self.assertFalse(deferred(codebook=16384))
-            self.assertFalse(deferred(rows=512))
-            self.assertFalse(deferred(codebook=8192, rows=512))
+            for codebook in (None, 8192):
+                self.assertTrue(deferred(codebook=codebook, rows=512))
+                self.assertTrue(deferred(codebook=codebook, rows=8 * 256))
+                self.assertFalse(deferred(codebook=codebook, rows=257))
+                self.assertFalse(deferred(codebook=codebook, rows=9 * 256))
+            with envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None):
+                self.assertTrue(deferred(rows=257))
+                self.assertFalse(deferred(rows=8 * 256 + 1))
+                self.assertTrue(deferred(codebook=8192, rows=8 * 2048))
+                self.assertFalse(deferred(codebook=8192, rows=8 * 2048 + 1))
             with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(False):
                 self.assertFalse(deferred())
                 self.assertFalse(deferred(codebook=8192))
@@ -373,7 +466,7 @@ class TestMegaSelection(CustomTestCase):
                 self.assertFalse(deferred())
                 self.assertTrue(deferred(codebook=8192))
 
-    def test_single_trie_index_oom_keeps_staged_selection(self):
+    def test_trie_index_oom_preserves_other_depth_and_original_csr(self):
         trie = _make_trie(sparse_level2=True)
         with (
             patch(
@@ -390,121 +483,113 @@ class TestMegaSelection(CustomTestCase):
         self.assertIsNone(selector._single_metadata.get(2))
         self.assertIs(selector._sparse_level2[2], trie.level2_sparse.values)
 
-    def test_single_decode_preserves_kv_on_fallback(self):
-        # A fallback normalizer is temporary. Replaying a direct graph bound
-        # to it on the next decode would read stale scores.
-        from sglang.kernels.arch import current_arch
+    def test_batched_trie_mixed_depth_and_partial_fallback(self):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("Cooperative decode requires SM120")
+        from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+        from sglang.kernels.ops.sampling import _single_beam_trie
 
-        if not current_arch().is_sm(12, 0):
-            self.skipTest("Single-group cooperative decode requires SM120")
-        width = 32
         trie = _make_trie(sparse_level2=True)
-        gen = torch.Generator(device="cuda").manual_seed(23)
-        logits = torch.randn((width, CODEBOOK), generator=gen, device="cuda")
-        pairs = torch.rand((width, 1187, 2), generator=gen, device="cuda")
-        pairs[..., 1].mul_(127).add_(1)
-        stats = pairs.view(torch.int64).squeeze(-1)
-        prefix = torch.arange(width, device="cuda").view(width, 1)
+        trie.level1_masks[:, 1] = True
+        widths, depths = (3, 4, 5, 4), (1, 2, 1, 2)
+        rows = sum(widths)
         with (
             envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
-            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(width),
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
         ):
             selector = MegaBeamSelector(trie, vocab_size=151936)
+        logits = torch.full((rows, CODEBOOK), -100.0, device="cuda")
+        logits[:, 0] = 0
+        logits[:, 1] = -0.5
+        pairs = torch.ones((rows, 1187, 2), device="cuda")
+        stats = pairs.view(torch.int64).squeeze(-1)
+        cache = TrieSelectionGraphCache()
 
-        def run(*, detach_tail=False, fallback=False):
-            coord, (req,) = _setup(trie, [width], mega_enabled=False)
-            coord._mega_selector = selector
-            cache = coord._trie_selection_graph_cache = TrieSelectionGraphCache()
-            group = req.beam_group
-            group.num_generated = 1
-            group.frontier_cum_logprobs = logits[:, 0].contiguous()
-            group.trie_prefix_codes = prefix
-            req.kv.kv_committed_len = PROMPT_LEN + 1
-            coord._spawn_member_rows(group, req)
-            capture = BeamLogitsCapture(
-                leader_logits=logits[:1],
-                tail_logits=logits[1:].clone() if detach_tail else logits[1:],
-                projection_tile_stats=stats,
-                is_graph_output=True,
+        def run(*, mega, detach=False):
+            coord, batch = _decode_batch(trie, widths, depths)
+            coord._mega_selector = selector if mega else None
+            coord._trie_selection_graph_cache = cache if mega else None
+            out = LogitsProcessorOutput(
+                next_token_logits=logits,
+                beam_normalizer=None
+                if mega
+                else merge_tile_stats(stats, pack_tile_max=False),
+                beam_tile_stats=stats if mega else None,
             )
-            tail = BeamTail(1, [BeamTailEntry(group, 0, 0, width - 1)])
-            self.assertEqual(coord._mega_select_decode(tail, capture, 1), {0})
-            self.assertEqual(cache.replays, int(fallback))
-            self.assertEqual(capture.is_graph_output, not fallback)
-            self.assertEqual(len(group.pending_orphans), 1)
-            return (
-                coord.future_map.tokens,
-                group.frontier_cum_logprobs.view(torch.int32),
-                group.trie_prefix_codes,
-                coord.req_to_token_pool.req_to_token,
-                group.pending_orphans[0].old_mapping,
-            )
+            fb = SimpleNamespace(positions=torch.zeros(rows, device="cuda"))
+            capture_pre_sample_logits(batch, fb, out)
+            if mega:
+                self.assertIs(out.beam.projection_tile_stats, stats)
+            if detach:
+                out.beam.tail_logits = out.beam.tail_logits.clone()
+            coord.select_and_relay_decode(batch, out)
+            states = []
+            for req, depth in zip(batch.reqs, depths, strict=True):
+                group = req.beam_group
+                self.assertEqual(group.num_generated, depth + 1)
+                self.assertEqual(len(group.pending_orphans), int(depth == 1))
+                (step,) = group._pending_steps
+                tick, sel = step
+                self.assertEqual(tick, 3)
+                self.assertEqual(isinstance(sel, FinalSelect), depth == 2)
+                states.append(
+                    (
+                        msgspec.structs.asdict(sel),
+                        group.trie_prefix_codes,
+                        group.pending_orphans,
+                        req.output_ids,
+                    )
+                )
+            return states, coord.req_to_token_pool.req_to_token, coord.future_map.tokens
 
-        direct = run()
-        detached = run(detach_tail=True, fallback=True)
-        with patch(
-            "sglang.kernels.ops.sampling._single_beam_trie._trie_module",
-            return_value=None,
-        ):
-            unavailable = run(fallback=True)
-        for expected, a, b in zip(direct, detached, unavailable, strict=True):
-            self.assertTrue(torch.equal(expected, a))
-            self.assertTrue(torch.equal(expected, b))
+        # The same K1 buffers change in place between launches. Keep all
+        # uncommitted outputs live to expose stale normalizers or aliasing.
+        comparisons = []
+        for i, omitted in enumerate((None, 1, 2, "detached", "jit")):
+            maxima = torch.arange(rows, device="cuda").roll(i) * 2 + 1
+            pairs[..., 0].copy_(maxima[:, None])
+            expected = run(mega=False)
+            replays = cache.replays
+            missing = {omitted: None} if omitted in (1, 2) else {}
+            with (
+                patch.dict(selector._single_metadata, missing),
+                patch.object(
+                    _single_beam_trie,
+                    "_trie_module",
+                    wraps=_single_beam_trie._trie_module,
+                ) as module,
+            ):
+                if omitted == "jit":
+                    module.return_value = None
+                actual = run(mega=True, detach=omitted == "detached")
+            count = 0 if omitted is None else 2 if missing else 4
+            self.assertEqual(cache.replays - replays, count, omitted)
+            comparisons.append((actual, expected))
+        for actual, expected in comparisons:
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     def test_trie_graph_replay_preserves_pending_state_per_group(self):
-        # Move the eager-only group from last to first on replay. The captured
-        # widths stay (8, 16, 8), but leader and tail offsets, KV rows, prompt
-        # lengths, prefix codes and logits all change before any group commits.
+        # Without K1 tile stats both configurations use the original graph.
+        # Move an eager-only request from last to first before any commit.
         widths = (8, 16, 8, 12)
         n = len(widths)
         trie = _make_trie(sparse_level2=True)
 
-        def decode_capture(gen, depth, logits, norm, static):
-            full = torch.randn((sum(widths), VOCAB), generator=gen, device="cuda")
-            start = trie.config.token_start_for_depth(depth)
-            logits.copy_(full[:, start : start + CODEBOOK])
-            maxima = full.amax(dim=1)
-            norm[:, 0] = maxima
-            norm[:, 1] = full.logsumexp(dim=1) - maxima
-            return BeamLogitsCapture(
-                leader_logits=logits[:n],
-                tail_logits=logits[n:],
-                leader_normalizer=norm[:n],
-                tail_normalizer=norm[n:],
-                is_graph_output=static,
-            )
-
-        def check_inputs(graph, capture, direct):
-            self.assertEqual(graph.direct, direct)
-            if direct:
-                for bound, source in (
-                    (graph.leaders, capture.leader_logits),
-                    (graph.tails, capture.tail_logits),
-                    (graph.leader_norm, capture.leader_normalizer),
-                    (graph.tail_norm, capture.tail_normalizer),
-                ):
-                    self.assertEqual(bound.data_ptr(), source.data_ptr())
-
-        def run(mega, cache, direct):
-            # First reuse the same graph addresses with new data, then change
-            # the logits and normalizer offsets independently in the same storage.
-            slots = [(0, 0), (0, 0), (1, 0), (1, 1)] if direct else [(0, 0), (1, 1)]
-            logits = torch.empty((2, sum(widths), CODEBOOK), device="cuda")
-            norms = torch.empty((2, sum(widths), 2), device="cuda")
+        def run(mega, cache):
             gen = torch.Generator(device="cuda").manual_seed(42)
-            coord, reqs = _setup(trie, widths * len(slots), mega_enabled=mega)
+            coord, reqs = _setup(trie, widths * 2, mega_enabled=mega)
             coord._trie_selection_graph_cache = cache
-            for k, (z, m) in enumerate(slots):
+            for k in range(2):
                 base = 3 * k
                 active = reqs[k * n : (k + 1) * n]
-                if not direct and k:
+                if k:
                     active.reverse()
                 pre = torch.randn((n, VOCAB), generator=gen, device="cuda")
                 prefill = SimpleNamespace(beam=BeamLogitsCapture(leader_logits=pre))
                 entries, offset = [], 0
                 for i, req in enumerate(active):
                     group = req.beam_group
-                    if not direct and group.beam_width == 12:
+                    if group.beam_width == 12:
                         group.stop_token_ids = torch.tensor([0], device="cuda")
                     group.prompt_len = PROMPT_LEN + i
                     req.kv.kv_committed_len = req.kv.kv_allocated_len = group.prompt_len
@@ -518,15 +603,20 @@ class TestMegaSelection(CustomTestCase):
                     batch = SimpleNamespace(
                         beam_tail=BeamTail(n, entries), forward_iter=base + depth
                     )
-                    # A stop group leaves a gap even for static model outputs.
-                    capture = decode_capture(
-                        gen, depth, logits[z], norms[m], static=direct or k > 0
+                    full = torch.randn(
+                        (sum(widths), VOCAB), generator=gen, device="cuda"
+                    )
+                    start = trie.config.token_start_for_depth(depth)
+                    logits = full[:, start : start + CODEBOOK].contiguous()
+                    maxima = full.amax(dim=1)
+                    norm = torch.stack((maxima, full.logsumexp(dim=1) - maxima), dim=1)
+                    capture = BeamLogitsCapture(
+                        leader_logits=logits[:n],
+                        tail_logits=logits[n:],
+                        leader_normalizer=norm[:n],
+                        tail_normalizer=norm[n:],
                     )
                     coord.select_and_relay_decode(batch, SimpleNamespace(beam=capture))
-                    if mega and cache is not None:
-                        check_inputs(
-                            next(reversed(cache.graphs.values())), capture, direct
-                        )
 
             states = []
             for req in reqs:
@@ -547,25 +637,17 @@ class TestMegaSelection(CustomTestCase):
                 )
             return states, coord.req_to_token_pool.req_to_token, coord.future_map.tokens
 
-        for mega, direct, expected in (
-            (False, False, (4, 12)),
-            (True, False, (2, 4)),
-            (True, True, (6, 8)),
-        ):
-            with self.subTest(mega=mega, direct=direct):
+        for mega in (False, True):
+            with self.subTest(mega=mega):
                 cache = TrieSelectionGraphCache()
-                eager = run(mega, None, direct)
+                eager = run(mega, None)
                 with patch(
                     "sglang.srt.beam_search.coordinator.remap_kv_mapping",
                     wraps=remap_kv_mapping,
                 ) as remap:
-                    actual = run(mega, cache, direct)
-                # Both the batched Mega graph and its eager fallback fuse D1 KV.
-                self.assertEqual(remap.call_count, 0 if mega else 2 * n)
-                # Mega replays once per step and batch. The baseline still
-                # replays once per eligible group and captures per width.
-                self.assertEqual((cache.captures, cache.replays), expected)
-                self.assertEqual({g.is_mega for g in cache.graphs.values()}, {mega})
+                    actual = run(mega, cache)
+                self.assertEqual(remap.call_count, 2 * n)
+                self.assertEqual((cache.captures, cache.replays), (4, 12))
                 torch.testing.assert_close(actual, eager, atol=0, rtol=0)
 
     def _run_pipeline(
@@ -978,7 +1060,9 @@ class TestMegaSelection(CustomTestCase):
                                 next_token_logits_buffer=None,
                             ),
                         )
-                        self.assertIsNotNone(out_dec.beam_normalizer)
+                        # This small test vocabulary uses the original decode selector.
+                        self.assertIsNone(out_dec.beam_normalizer)
+                        self.assertIsNone(out_dec.beam_tile_stats)
                     else:
                         logits_d = _quack_project(decode_h[tick - 1], lm_head.weight)
                         out_dec = LogitsProcessorOutput(
@@ -1092,10 +1176,8 @@ class TestMegaSelection(CustomTestCase):
                     ),
                 )
                 self.assertEqual(out.next_token_logits.dtype, torch.bfloat16)
-                if mega:
-                    self.assertIsNotNone(out.beam_normalizer)
-                else:
-                    self.assertIsNone(out.beam_normalizer)
+                self.assertIsNone(out.beam_normalizer)
+                self.assertIsNone(out.beam_tile_stats)
 
         # 3. `enable_lm_head_output_fp32=True`: must bypass BF16-rounding fused Stage-1
         # and preserve exact FP32 dot-product ordering (`token 11 > token 10`) in beam selection!

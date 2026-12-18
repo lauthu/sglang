@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM120 cooperative selection from one decode group's projection and tile stats."""
+"""SM120 cooperative selection from the model batch's projection and tile stats."""
 
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, make_cpp_args
 from sglang.kernels.ops.sampling._single_beam import (
+    MAX_GROUPS,
     NUM_TILES,
     get_reduction_mode,
+    group_tensors,
     load_single_beam_jit,
     projection_pair,
     valid,
@@ -34,6 +36,7 @@ class _TrieMetadata(msgspec.Struct, frozen=True):
     rank: torch.Tensor | None
     codebook_size: int
     stride: int
+    max_degree: int
 
 
 def _compact_csr(c, csr):
@@ -111,6 +114,7 @@ def build_single_trie_metadata(
         )
         if not bounded.item():
             return None
+        max_degree = max_children
         stride = max(32, 1 << max_children.bit_length())
         ptr, children, slots, rank = _compact_csr(c, sparse_csr)
     else:
@@ -123,6 +127,7 @@ def build_single_trie_metadata(
             return None
         stride = c
         counts = source.sum(1, dtype=torch.int32)
+        max_degree = counts.max().item()
         ptr = torch.nn.functional.pad(counts.cumsum(0, dtype=torch.int32), (1, 0))
         # Bound temporary nonzero coordinates, even for a full level.
         chunk = (1 << 22) // c
@@ -130,7 +135,9 @@ def build_single_trie_metadata(
             [m.nonzero(as_tuple=True)[1].int() for m in source.split(chunk)]
         )
         slots = rank = None
-    return _TrieMetadata(source, sparse_csr, ptr, children, slots, rank, c, stride)
+    return _TrieMetadata(
+        source, sparse_csr, ptr, children, slots, rank, c, stride, max_degree
+    )
 
 
 @cache_once
@@ -154,8 +161,8 @@ def try_select_single_trie(
     tail_tile_stats: torch.Tensor | None,
     tail_starts: Sequence[int] | None,
     beam_widths: Sequence[int],
-    cum_logprobs: torch.Tensor,
-    prefix_codes: torch.Tensor,
+    cum_logprobs: torch.Tensor | Sequence[torch.Tensor],
+    prefix_codes: torch.Tensor | Sequence[torch.Tensor],
     depth: int,
     codebook_size: int,
     token_start: int,
@@ -163,28 +170,34 @@ def try_select_single_trie(
     child_masks: torch.Tensor | None = None,
     sparse_csr: _Csr | None = None,
     req_to_token: torch.Tensor | None = None,
-    kv_rows: torch.Tensor | None = None,
+    kv_rows: torch.Tensor | Sequence[torch.Tensor] | None = None,
     kv_starts: Sequence[int] | None = None,
     kv_len: int = 0,
 ) -> CuteTrieSelection | None:
     """Return None before modifying KV on unsupported layouts.
 
-    Supports one SM120 group of 2..2048 beams, FP32 compact logits, packed
+    Supports SM120 groups of 2..2048 beams each, FP32 compact logits, packed
     statistics for 151936 tokens, dense D1 with one KV slot or final D2.
     """
     device = leader_logits.device
     c = codebook_size
+    groups = len(beam_widths)
     if (
         metadata is None
         or metadata.codebook_size != c
         or metadata.source.device != device
         or device.index != torch.cuda.current_device()
         or (depth, final, kv_len) not in ((1, False, 1), (2, True, 0))
-        or len(beam_widths) != 1
-        or not 1 < beam_widths[0] <= 2048
-        or tuple(leader_rows) != (0,)
+        or not 1 <= groups <= MAX_GROUPS
+        or len(leader_rows) != groups
         or tail_starts is None
-        or tuple(tail_starts) != (0,)
+        or len(tail_starts) != groups
+        or tail_logits is None
+        or leader_logits.ndim != 2
+        or tail_logits.ndim != 2
+        or groups > leader_logits.shape[0]
+        or leader_tile_stats is None
+        or leader_tile_stats.shape != (len(leader_logits), NUM_TILES)
     ):
         return None
     sparse = sparse_csr is not None
@@ -203,30 +216,52 @@ def try_select_single_trie(
         or child_masks.shape != (c**depth, c)
     ):
         return None
-    w = beam_widths[0]
+    # Pass the small group table by value. K1 views stay in their original
+    # layout, while prefixes, cumulative scores and KV rows are group-major.
+    offsets = [0]
+    layout = []
+    leaders = leader_logits.shape[0]
+    rows = leaders + tail_logits.shape[0]
+    if not final and (kv_starts is None or len(kv_starts) != groups):
+        return None
+    for i, width in enumerate(beam_widths):
+        leader, tail = leader_rows[i], tail_starts[i]
+        if not (
+            1 < width <= 2048
+            and 0 <= leader < leaders
+            and 0 <= tail <= tail_logits.shape[0] - (width - 1)
+        ):
+            return None
+        offsets.append(offsets[-1] + width)
+        layout.extend((width, leader, leaders + tail, 0 if final else kv_starts[i]))
+    w = offsets[-1]
+    if w > rows:
+        return None
 
-    if not (
-        valid(cum_logprobs, device, torch.float32, (w,))
-        and valid(prefix_codes, device, torch.int64, (w, depth))
-    ):
+    priors = group_tensors(cum_logprobs, beam_widths, device, torch.float32)
+    prefixes = group_tensors(
+        prefix_codes, beam_widths, device, torch.int64, tail=(depth,)
+    )
+    if priors is None or prefixes is None:
         return None
     if final:
         if req_to_token is not None or kv_rows is not None or kv_starts is not None:
             return None
-    elif (
-        not valid(kv_rows, device, torch.int64, (w,))
-        or req_to_token is None
-        or req_to_token.ndim != 2
-        or req_to_token.shape[0] < w
-        or not valid(req_to_token, device, torch.int32, req_to_token.shape)
-        or kv_starts is None
-        or len(kv_starts) != 1
-        or not 0 <= kv_starts[0] < req_to_token.shape[1]
-    ):
-        return None
-    logits = projection_pair(leader_logits, tail_logits, w, c, torch.float32, device)
+        indices = ()
+    else:
+        indices = group_tensors(kv_rows, beam_widths, device, torch.int64)
+        if (
+            indices is None
+            or req_to_token is None
+            or req_to_token.ndim != 2
+            or req_to_token.shape[0] < w
+            or not valid(req_to_token, device, torch.int32, req_to_token.shape)
+            or any(not 0 <= start < req_to_token.shape[1] for start in kv_starts)
+        ):
+            return None
+    logits = projection_pair(leader_logits, tail_logits, rows, c, torch.float32, device)
     stats = projection_pair(
-        leader_tile_stats, tail_tile_stats, w, NUM_TILES, torch.int64, device
+        leader_tile_stats, tail_tile_stats, rows, NUM_TILES, torch.int64, device
     )
     if logits is None or stats is None:
         return None
@@ -239,32 +274,38 @@ def try_select_single_trie(
     from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
 
     out = CuteTrieSelection(
-        tokens=prefix_codes.new_empty((w,)),
-        parent_idx=prefix_codes.new_empty((w,)),
-        cum_logprobs=cum_logprobs.new_empty((w,)),
-        prefix_codes=None if final else prefix_codes.new_empty((w, 2)),
+        tokens=prefixes[0].new_empty((w,)),
+        parent_idx=prefixes[0].new_empty((w,)),
+        cum_logprobs=priors[0].new_empty((w,)),
+        prefix_codes=None if final else prefixes[0].new_empty((w, 2)),
         old_kv=None if final else req_to_token.new_empty((w, 1)),
         new_kv=None if final else req_to_token.new_empty((w, 1)),
-        offsets=[0, w],
-        row_offsets=[0, w],
+        offsets=offsets,
+        row_offsets=offsets,
     )
-    # Two counters, six histograms, the boundary set and one key per
-    # possible candidate. CSR needs an extra int32 per raw slot for decoding.
-    capacity = w * metadata.stride
-    words = 1 + 4 * 2048 + capacity + (capacity // 2 if sparse else 0)
-    scratch = prefix_codes.new_empty((words,))
+    # The first ceil(width / lower) rows may add up to "lower" padding
+    # keys each, strictly fewer than 2 * width in total. Only the CSR code
+    # lookup table still needs one int32 per original physical slot.
+    key_stride = min(metadata.stride, metadata.max_degree + 2)
+    words = groups * (2 + 4 * 2048) + w * key_stride
+    if sparse:
+        words += w * metadata.stride // 2
+    try:
+        scratch = prefixes[0].new_empty((words,))
+    except torch.cuda.OutOfMemoryError:
+        return None
     ok = module.select(
         logits,
         stats,
-        prefix_codes,
-        cum_logprobs,
+        prefixes,
+        priors,
         metadata.ptr,
         metadata.children,
         metadata.slots,
         metadata.rank,
         None if sparse else child_masks.view(torch.uint8),
         req_to_token,
-        kv_rows,
+        indices,
         out.tokens,
         out.parent_idx,
         out.cum_logprobs,
@@ -273,7 +314,8 @@ def try_select_single_trie(
         out.new_kv,
         scratch,
         metadata.stride,
-        0 if final else kv_starts[0],
+        metadata.max_degree,
+        layout,
         token_start,
         mode,
     )

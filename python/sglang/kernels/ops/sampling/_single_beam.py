@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Match single-group CUDA decode reductions to the installed CuTe compiler."""
+"""Match cooperative CUDA decode reductions to the installed CuTe compiler."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 
 logger = logging.getLogger(__name__)
 
+MAX_GROUPS = 8
 NUM_TILES = 1187
 _MODES: dict[tuple[torch.device, bool], int | None] = {}
 
@@ -22,7 +23,7 @@ def load_single_beam_jit(name, *args, **kwargs):
     try:
         return load_jit(name, *args, **kwargs)
     except (OSError, RuntimeError) as exc:
-        logger.warning("Could not load %s, using staged beam selection: %s", name, exc)
+        logger.warning("Could not load %s, using default beam selection: %s", name, exc)
         return None
 
 
@@ -80,13 +81,30 @@ def valid(tensor, device, dtype, shape) -> bool:
     )
 
 
+def group_tensors(value, widths, device, dtype, tail=()):
+    """Validate one view per group without packing disjoint CUDA allocations."""
+    if isinstance(value, torch.Tensor):
+        if not valid(value, device, dtype, (sum(widths), *tail)):
+            return None
+        return value.split(widths) if len(widths) > 1 else (value,)
+    if value is None or len(value) != len(widths):
+        return None
+    if not all(
+        valid(t, device, dtype, (w, *tail)) for t, w in zip(value, widths, strict=True)
+    ):
+        return None
+    return tuple(value)
+
+
 def projection_pair(leader, tail, width, n, dtype, device) -> torch.Tensor | None:
     """Rejoin adjacent views of the same K1 allocation without a copy."""
     if (
-        valid(leader, device, dtype, (1, n))
-        and valid(tail, device, dtype, (width - 1, n))
+        isinstance(leader, torch.Tensor)
+        and leader.ndim == 2
+        and valid(leader, device, dtype, (leader.shape[0], n))
+        and valid(tail, device, dtype, (width - leader.shape[0], n))
         and leader.untyped_storage().data_ptr() == tail.untyped_storage().data_ptr()
-        and tail.storage_offset() == leader.storage_offset() + n
+        and tail.storage_offset() == leader.storage_offset() + leader.numel()
     ):
         return leader.as_strided((width, n), (n, 1))
     return None

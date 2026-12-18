@@ -46,9 +46,7 @@ class BeamLogitsCapture(msgspec.Struct):
     leader_rows: Optional[List[int]] = None  # leaders' batch indices (extend)
     leader_normalizer: Optional[torch.Tensor] = None
     tail_normalizer: Optional[torch.Tensor] = None
-    # Only unsampled views of the decode graph's persistent outputs qualify.
-    is_graph_output: bool = False
-    # A single beam group consumes all rows in projection order.
+    # Unsampled beam-only K1 output in leader-first, member-tail order.
     projection_tile_stats: Optional[torch.Tensor] = None
 
     def ensure_normalizers(self, *, pack_tile_max: bool) -> None:
@@ -61,8 +59,6 @@ class BeamLogitsCapture(msgspec.Struct):
         n = self.leader_logits.shape[0]
         self.leader_normalizer, self.tail_normalizer = norm[:n], norm[n:]
         self.projection_tile_stats = None
-        # The new normalizer is transient, so replay must stage its inputs.
-        self.is_graph_output = False
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:
@@ -88,8 +84,6 @@ def capture_pre_sample_logits(
     batch: Optional[ScheduleBatch],
     forward_batch: ForwardBatch,
     logits_output: Optional[LogitsProcessorOutput],
-    *,
-    can_run_cuda_graph: bool = False,
 ) -> None:
     """Decode: split the member tail off logits/hidden_states/positions and
     clone the leader rows. Extend: clone the leaders' rows. No-op otherwise.
@@ -109,16 +103,15 @@ def capture_pre_sample_logits(
         normalizer = logits_output.beam_normalizer
         stats = logits_output.beam_tile_stats
         beam_only = is_beam_only_batch(batch)
-        if stats is not None and (n != 1 or not beam_only):
-            # A padded graph can cover several smaller groups. Merge once
-            # before splitting the rows and preserve the usual batch layout.
+        if stats is not None and not beam_only:
+            # Mixed sampling requires copying only the beam rows before the
+            # sampler runs. Finish normalization before splitting the views.
             from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
 
             normalizer = merge_tile_stats(
                 stats, pack_tile_max=forward_batch.beam.trie_levels is None
             )
             stats = None
-            can_run_cuda_graph = False  # transient normalizer
         if beam_only:
             # Unsampled, so views stay valid.
             logits_output.beam = BeamLogitsCapture(
@@ -126,7 +119,6 @@ def capture_pre_sample_logits(
                 tail_logits=logits[n:],
                 leader_normalizer=normalizer[:n] if normalizer is not None else None,
                 tail_normalizer=normalizer[n:] if normalizer is not None else None,
-                is_graph_output=can_run_cuda_graph and batch.forward_mode.is_decode(),
                 projection_tile_stats=stats,
             )
         else:

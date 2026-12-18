@@ -60,7 +60,7 @@ from sglang.srt.beam_search.joint_select import (
 )
 from sglang.srt.beam_search.mega_selection import (
     mega_selection_enabled,
-    try_single_decode,
+    try_mega_decode,
 )
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
@@ -496,9 +496,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return
         capture = logits_output.beam
         mega_selected = self._mega_select_decode(tail, capture, batch.forward_iter)
-        if not mega_selected and capture.projection_tile_stats is not None:
-            # The group may have failed can_select before any launch.
-            capture.ensure_normalizers(pack_tile_max=self.trie_constraint is None)
+        if len(mega_selected) < len(tail.entries) and self.trie_constraint is not None:
+            # Only the original trie selector needs a full-vocabulary normalizer.
+            # Resolve any declined groups once after the last cooperative launch.
+            capture.ensure_normalizers(pack_tile_max=False)
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if (
@@ -556,118 +557,46 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if prepared is None:
             return None
         logits, normalizer = prepared
-        (result,), next_tokens = selector.select(
-            selector.next_step(group),
-            [group],
-            leader_logits=logits,
-            leader_normalizer=normalizer,
-            leader_rows=[0],
-        )
+        (result,), next_tokens = selector.select_prefill(group, logits, normalizer)
         self._advance_mega(group, result, tick)
         return next_tokens
 
     def _mega_select_decode(self, tail, capture, tick: int) -> set:
         selector = self._mega_selector
-        if selector is None or not capture.leader_logits.is_cuda:
+        if selector is None or capture.projection_tile_stats is None:
             return set()
-        deferred = capture.projection_tile_stats is not None
-        if selector.is_trie:
-            if not deferred and (
-                capture.leader_normalizer is None or capture.tail_normalizer is None
-            ):
-                return set()
-        elif not selector.can_select_logits(capture.leader_logits):
+        from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
+
+        if len(tail.entries) > MAX_GROUPS or capture.tail_logits is None:
             return set()
-        graph_cache = self._trie_selection_graph_cache
-        if graph_cache is not None:
-            codebook = (self.trie_constraint.config.codebook_size,)
-            if not (
-                capture.leader_logits.shape[1:] == codebook
-                and capture.tail_logits.shape[1:] == codebook
-            ):
-                graph_cache = None
-        selected = set()
         entries_by_step = {}
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if (
                 group.retired
                 or group.state != BeamGroupState.DECODING
+                or entry.end - entry.start != group.beam_width - 1
                 or not selector.can_select(group)
             ):
                 continue
             step = selector.next_step(group)
-            use_graph = (
-                graph_cache is not None
-                and selector.is_trie
-                and group.device_history
-                and not group.stop_token_ids.numel()
-                and step.depth > 0
-                and entry.end - entry.start == group.beam_width - 1
-            )
-            entries_by_step.setdefault((step, use_graph), []).append(gi)
-        leader_logits, leader_norm = capture.leader_logits, capture.leader_normalizer
-        tail_logits, tail_norm = capture.tail_logits, capture.tail_normalizer
-        if not selector.is_trie and len(entries_by_step) > 1:
-            from sglang.kernels.ops.sampling.mega_vocab_select import (
-                prepare_vocab_logits_and_stats,
-            )
+            entries_by_step.setdefault(step, []).append(gi)
 
-            # A fallback projection supplies no per-tile maxima. Compute them once
-            # for the whole capture, even if different KV lengths need separate launches.
-            leader_logits, leader_norm, tail_logits, tail_norm = (
-                prepare_vocab_logits_and_stats(
-                    leader_logits, leader_norm, tail_logits, tail_norm
-                )
-            )
-        for (step, use_graph), entry_ids in entries_by_step.items():
+        selected = set()
+        for step, entry_ids in entries_by_step.items():
             groups = [tail.entries[gi].group for gi in entry_ids]
-            all_rows = (
-                groups[0].all_rows
-                if len(groups) == 1
-                else torch.cat([group.all_rows for group in groups])
+            output = try_mega_decode(
+                selector,
+                step,
+                groups,
+                capture,
+                entry_ids,
+                [tail.entries[gi].start for gi in entry_ids],
+                self.req_to_token_pool.req_to_token,
             )
-            req_to_token = self.req_to_token_pool.req_to_token
-            tail_starts = [tail.entries[gi].start for gi in entry_ids]
-            single = None
-            if deferred:
-                # Deferred stats belong to an unsampled, single-group capture.
-                if len(tail.entries) == 1 and tail_starts == [0]:
-                    single = try_single_decode(
-                        selector, step, groups[0], capture, req_to_token
-                    )
-                if single is None:
-                    capture.ensure_normalizers(pack_tile_max=not selector.is_trie)
-                    leader_norm, tail_norm = (
-                        capture.leader_normalizer,
-                        capture.tail_normalizer,
-                    )
-            if single is not None:
-                results, next_tokens = single
-            elif use_graph:
-                results, next_tokens = graph_cache.select_batched(
-                    selector,
-                    step,
-                    groups,
-                    capture,
-                    entry_ids,
-                    tail_starts,
-                    req_to_token,
-                    all_rows,
-                )
-            else:
-                results, next_tokens = selector.select(
-                    step,
-                    groups,
-                    leader_logits=leader_logits,
-                    leader_normalizer=leader_norm,
-                    leader_rows=entry_ids,
-                    tail_logits=tail_logits,
-                    tail_normalizer=tail_norm,
-                    tail_starts=tail_starts,
-                    req_to_token=req_to_token,
-                    all_rows=all_rows,
-                )
+            if output is None:
+                continue
+            results, next_tokens = output
             for group, result in zip(groups, results):
                 self._advance_mega(group, result, tick)
                 if not step.final:
@@ -676,6 +605,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                             StagedOrphans(tick, *result.orphans)
                         )
                     group.leader.output_ids.append(0)
+            all_rows = (
+                groups[0].all_rows
+                if len(groups) == 1
+                else torch.cat([group.all_rows for group in groups])
+            )
             self._stash_next_tokens(all_rows, next_tokens)
             selected.update(entry_ids)
         return selected

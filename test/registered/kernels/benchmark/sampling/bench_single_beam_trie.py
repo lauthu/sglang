@@ -54,14 +54,16 @@ def _catalog(w, c, depth, gen):
     return prefix, mask, None
 
 
+@marker.parametrize("groups", [1, 2, 4, 8], ci_vals=[1, 2])
 @marker.parametrize("depth,c", [(1, 8192), (2, 8192), (1, 256), (2, 256)])
 @marker.benchmark("impl", ["staged", "single"], gate=["single"])
-def benchmark(depth: int, c: int, impl: str):
+def benchmark(depth: int, c: int, groups: int, impl: str):
     if not current_arch().is_sm(12, 0):
-        marker.skip("Single-group cooperative decode requires SM120")
+        marker.skip("Cooperative decode requires SM120")
     # Both LM heads exceed L2, including for the smaller hidden dimension.
     # The static catalog, compact index and descriptors persist across steps.
-    w, hidden = (2000, 2048) if c == 8192 else (1800, 1024)
+    width, hidden = (2000, 2048) if c == 8192 else (1800, 1024)
+    w = width * groups
     final = depth == 2
     gen = torch.Generator(device="cuda").manual_seed(1218)
     prefix, mask, csr = _catalog(w, c, depth, gen)
@@ -74,7 +76,7 @@ def benchmark(depth: int, c: int, impl: str):
     depths = torch.full((w,), depth, device="cuda", dtype=torch.int64)
     cum = -torch.rand(w, device="cuda", generator=gen)
     if not final:
-        cum[c:] = -torch.inf
+        cum.view(groups, width)[:, c:] = -torch.inf
     rows = torch.arange(w, device="cuda")
     kv = torch.arange(w * 1024, device="cuda", dtype=torch.int32).view(w, 1024)
     single = impl == "single"
@@ -96,11 +98,11 @@ def benchmark(depth: int, c: int, impl: str):
             defer_merge=single,
         )
         common = {
-            "leader_logits": logits[:1],
-            "tail_logits": logits[1:],
-            "leader_rows": [0],
-            "tail_starts": [0],
-            "beam_widths": [w],
+            "leader_logits": logits[:groups],
+            "tail_logits": logits[groups:],
+            "leader_rows": list(range(groups)),
+            "tail_starts": [i * (width - 1) for i in range(groups)],
+            "beam_widths": [width] * groups,
             "cum_logprobs": cum,
             "prefix_codes": prefix,
             "depth": depth,
@@ -111,15 +113,15 @@ def benchmark(depth: int, c: int, impl: str):
             "sparse_csr": csr,
             "req_to_token": None if final else kv,
             "kv_rows": None if final else rows,
-            "kv_starts": None if final else [128],
+            "kv_starts": None if final else [128] * groups,
             "kv_len": 0 if final else 1,
         }
         if single:
             selected = try_select_single_trie(
                 **common,
                 metadata=meta,
-                leader_tile_stats=stats[:1],
-                tail_tile_stats=stats[1:],
+                leader_tile_stats=stats[:groups],
+                tail_tile_stats=stats[groups:],
             )
             if selected is None:
                 marker.skip("No matching cooperative trie selector")
@@ -127,8 +129,8 @@ def benchmark(depth: int, c: int, impl: str):
             selected = cutedsl_select_trie_beams(
                 **common,
                 workspace=workspace,
-                leader_normalizer=stats[:1],
-                tail_normalizer=stats[1:],
+                leader_normalizer=stats[:groups],
+                tail_normalizer=stats[groups:],
             )
         return selected.tokens
 

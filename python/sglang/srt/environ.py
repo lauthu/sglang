@@ -807,11 +807,10 @@ class Envs:
     # Beam search without a trie: select with the row logsumexp kernel, on the LM
     # head's logits instead of an fp32 copy. False restores torch.logsumexp on fp32.
     SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
-    # Replay trie decode selection separately from the model graph. With Mega
-    # enabled, batch compatible groups and capture KV remapping with selection.
+    # Replay original trie selection per request, including Mega fallbacks.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Enable MegaBeamSelection for trie and full-vocabulary beams, including
-    # cooperative selection for eligible single-group decode on SM120.
+    # segmented cooperative selection for eligible SM120 decode batches.
     SGLANG_ENABLE_BEAM_MEGA_SELECTION = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
