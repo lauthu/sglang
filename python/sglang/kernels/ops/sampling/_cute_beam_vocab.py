@@ -200,6 +200,21 @@ class VocabKernel:
             cooperative=False,
         )
 
+    def prepare(self, device):
+        """Keep the selector ready for a first call inside graph capture."""
+        if self._compiled is None:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            # Native rows keep 64 values per lane live. Use the register
+            # budget for two resident CTAs per SM on this path.
+            self._compiled = compile_beam(
+                self.single_beam_vocab_kernel,
+                _ARGS,
+                device,
+                min_blocks_per_mp=2 if self.native else 0,
+            )
+        return self._compiled is not None
+
     def select(
         self,
         logits,
@@ -215,20 +230,9 @@ class VocabKernel:
         layout,
         mode,
     ):
-        if self._compiled is None:
-            if torch.cuda.is_current_stream_capturing():
-                return False
-            # Native rows keep 64 values per lane live. Use the register
-            # budget for two resident CTAs per SM on this path.
-            self._compiled = compile_beam(
-                self.single_beam_vocab_kernel,
-                _ARGS,
-                logits.device,
-                min_blocks_per_mp=2 if self.native else 0,
-            )
-        fn = self._compiled
-        if fn is None:
+        if self._compiled is None and not self.prepare(logits.device):
             return False
+        fn = self._compiled
         groups = len(cum)
         blocks = min(fn.capacity // groups, max(32, max(r[0] for r in layout)))
         if not blocks:

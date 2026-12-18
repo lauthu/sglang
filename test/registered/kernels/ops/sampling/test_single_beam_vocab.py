@@ -172,12 +172,15 @@ class TestSingleBeamVocab(CustomTestCase):
             **common,
             cum_logprobs=[piece.clone() for piece in cum.split(1)],
         )
-        self._assert_equal(try_select_single_vocab(**args), expected)
+        # Preparation must warm the selector itself as well as the probe.
+        self.assertTrue(prepare_vocab_prefill(logits.device, dtype))
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = try_select_single_vocab(**args)
+        self.assertIsNotNone(actual)
         graph.replay()
         self._assert_equal(actual, expected)
+        self._assert_equal(try_select_single_vocab(**args), expected)
 
     def test_prefill_from_logits(self):
         self.assertTrue(prepare_vocab_prefill(torch.device("cuda")))
@@ -311,6 +314,18 @@ class TestSingleBeamVocab(CustomTestCase):
             try_select_single_vocab(**dict(kwargs, leader_tile_stats=logits))
         )
 
+    def test_native_probe_rejects_invalid_reference(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+
+        def half_precision(rows):
+            return rows[:, 0], rows[:, 1]
+
+        with patch.object(_single_beam_vocab, "_module") as factory:
+            self.assertFalse(
+                prepare_native_decode(device, torch.bfloat16, 32000, half_precision)
+            )
+            factory.return_value.probe_norm.assert_not_called()
+
     def test_native_decode_projection_and_ties(self):
         for dtype, vocab in ((torch.bfloat16, 32000), (torch.float32, 32001)):
             self._check_native(dtype, vocab)
@@ -356,10 +371,10 @@ class TestSingleBeamVocab(CustomTestCase):
             kv_starts=[1, 1],
             kv_len=1,
         )
-        self.assertIsNotNone(try_select_single_vocab(**args))
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             got = try_select_single_vocab(**args)
+        self.assertIsNotNone(got)
         for _ in range(2):
             table.copy_(initial)
             graph.replay()

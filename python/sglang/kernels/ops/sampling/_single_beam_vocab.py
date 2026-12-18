@@ -81,6 +81,8 @@ def _calibrate_native(device, dtype, vocab, row_logsumexp):
         x[2::3].sub_(10)
         x[2::3, 0] = 0
         ref = torch.stack(row_logsumexp(x), dim=1)
+        if not valid(ref, device, torch.float32, (rows, 2)):
+            return False
         actual = torch.empty_like(ref)
         module.probe_norm(x, actual)
         passed = torch.equal(actual.view(torch.int32), ref.view(torch.int32))
@@ -88,6 +90,8 @@ def _calibrate_native(device, dtype, vocab, row_logsumexp):
         logger.warning("Could not check beam row reduction on %s: %s", device, exc)
         return False
     if passed:
+        if not module.prepare(device):
+            return False
         _NATIVE_READY.add((device, dtype, vocab))
     else:
         logger.warning(
@@ -161,7 +165,7 @@ def prepare_vocab_prefill(
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     module = _module(dtype, False, True, False, False, device.index)
-    return _raw_mode(module, device, dtype) is not None
+    return _raw_mode(module, device, dtype) is not None and module.prepare(device)
 
 
 def try_select_single_vocab(
