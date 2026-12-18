@@ -312,6 +312,10 @@ def _try_select_prefill(
     blocks = max((min(c, 2048) + 31) // 32, (columns + 8191) // 8192)
     if module is None or blocks * groups > module.capacity:
         return None
+    # Small roots can leave most SMs idle during the full vocabulary max.
+    # Aim for eight loads per thread, up to the 64 CTAs used by a full
+    # root. Extra blocks do not change the ATen exp-sum tree or admission.
+    blocks = max(blocks, min(64, (columns + 2047) // 2048, module.capacity // groups))
     from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
 
     w = offsets[-1]
