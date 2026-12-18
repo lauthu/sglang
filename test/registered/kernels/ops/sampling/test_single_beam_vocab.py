@@ -144,6 +144,11 @@ class TestSingleBeamVocab(CustomTestCase):
             subset=True,
         )
 
+    def test_mixed_stops_first_warp_cutoff(self):
+        # Under racecheck the first warp must not publish its survivor
+        # cutoff while another warp is still reading the shared counts.
+        self._check([8, 4], [[], [7, 151935]], tied=True, subset=True)
+
     def test_eight_independent_segments(self):
         self._check([32] * 8, [[]] * 8, tied=True)
 

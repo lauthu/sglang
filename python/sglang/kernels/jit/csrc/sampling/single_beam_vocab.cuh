@@ -107,6 +107,9 @@ SGL_DEVICE void route_stops(const VocabParams& p, Shared& s) {
       if (i < t / 32) before += s.totals[i];
       survivors += s.totals[i];
     }
+    // A vectorized load of totals can also read the adjacent offset.
+    // Finish all warp scans before the W-th survivor writes that word.
+    __syncthreads();
     if (valid && before < w) {
       write_winner(p, stop ? p.fin_base + pos - before : before, key);
       if (!stop && before + 1 == w) s.offset = pos + 1 - w;
