@@ -7,13 +7,14 @@ import logging
 import math
 from collections.abc import Sequence
 from functools import cache
-from typing import TYPE_CHECKING
 
 import msgspec
 import torch
 
+from sglang.kernels.ops.sampling._cute_beam_radix import BINS, BLOCK, STATE_SIZE
 from sglang.kernels.ops.sampling._single_beam import (
     MAX_GROUPS,
+    CuteTrieSelection,
     get_reduction_mode,
     group_tensors,
     projection_pair,
@@ -21,12 +22,12 @@ from sglang.kernels.ops.sampling._single_beam import (
     valid,
 )
 
-if TYPE_CHECKING:
-    from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
-
 logger = logging.getLogger(__name__)
 
 _Csr = tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
+# The state contains int32 bins, and each winner takes one int64.
+_GROUP_WORDS = STATE_SIZE // 2 + BINS
+_MAX_DENSE_CHILDREN = 8192**2
 
 
 class _TrieMetadata(msgspec.Struct, frozen=True):
@@ -127,18 +128,24 @@ def build_single_trie_metadata(
             source.dtype != torch.bool
             or not source.is_contiguous()
             or source.shape not in ((1, c), (c, c), (c * c, c))
-            or source.numel() > 8192**2
+            or source.numel() >= 2**31
         ):
             return None
         stride = c
         counts = source.sum(1, dtype=torch.int32)
-        max_degree = counts.max().item()
         ptr = torch.nn.functional.pad(counts.cumsum(0, dtype=torch.int32), (1, 0))
+        # Bound the additional index by actual children. A sparse catalog
+        # with C=512 can still arrive as a 128 MiB dense D2 mask.
+        max_degree, nnz = torch.stack((counts.max(), ptr[-1])).tolist()
+        if nnz > _MAX_DENSE_CHILDREN:
+            return None
+        children = ptr.new_empty((nnz,))
         # Bound temporary nonzero coordinates, even for a full level.
-        chunk = (1 << 22) // c
-        children = torch.cat(
-            [m.nonzero(as_tuple=True)[1].int() for m in source.split(chunk)]
-        )
+        offset = 0
+        for chunk in source.split((1 << 22) // c):
+            cols = chunk.nonzero(as_tuple=True)[1]
+            children[offset : offset + cols.numel()].copy_(cols)
+            offset += cols.numel()
         if root:
             # A root is one row. Append masked codes in physical order so
             # D0 can read precisely the first W - degree padding slots.
@@ -152,19 +159,26 @@ def build_single_trie_metadata(
 _DECODE_KERNELS = {}
 
 
-def _trie_module(device: torch.device, final: bool, sparse: bool):
-    key = device, final, sparse
+def _trie_module(
+    device: torch.device,
+    final: bool,
+    sparse: bool,
+    truncate: bool = False,
+    *,
+    prepared_only: bool = False,
+):
+    key = device, final, sparse, truncate
     if key in _DECODE_KERNELS:
         return _DECODE_KERNELS[key]
     # Calibration of the row reduction alone does not warm the selector.
     # A cold capture must not compile or disable subsequent eager launches.
-    if torch.cuda.is_current_stream_capturing():
+    if prepared_only or torch.cuda.is_current_stream_capturing():
         return None
 
     from sglang.kernels.ops.sampling._cute_beam import compile_beam
     from sglang.kernels.ops.sampling._cute_beam_trie import TrieDecode
 
-    op = TrieDecode(final, sparse)
+    op = TrieDecode(final, sparse, truncate)
     # Eight groups need 8 * 64 resident CTAs. On smaller GPUs such as
     # H100 PCIe, D1 needs a tighter register budget to avoid two launches.
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -173,6 +187,38 @@ def _trie_module(device: torch.device, final: bool, sparse: bool):
         op.single_trie_kernel, op.NUM_PARAMS, device, min_blocks_per_mp=min_blocks
     )
     return _DECODE_KERNELS[key]
+
+
+def prepare_trie_decode(
+    device: torch.device,
+    *,
+    final: bool,
+    sparse: bool,
+    max_degree: int,
+    width: int | None,
+) -> bool:
+    """Warm only the decode variants reachable by this trie and beam width."""
+    if (
+        device.type != "cuda"
+        or not torch.cuda.is_available()
+        or not supported_arch()
+        or torch.cuda.is_current_stream_capturing()
+        or (sparse and not final)
+    ):
+        return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if device.index != torch.cuda.current_device():
+        return False
+    # The raw top-k pass disappears entirely for a wide beam. Variable
+    # widths can cross the maximum degree, so prepare both in that case.
+    small, large = (2, BINS) if width is None else (width, width)
+    ready = False
+    for truncate in {small < max_degree, large < max_degree}:
+        module = _trie_module(device, final, sparse, truncate)
+        if module is not None and module.capacity >= BINS // 32:
+            ready = True
+    return ready
 
 
 @cache
@@ -190,11 +236,9 @@ def _addresses(tensors):
 
 def _scratch_addresses(scratch, groups, num_keys):
     # Private per launch. State is in int32 words, winners and keys in uint64.
-    from sglang.kernels.ops.sampling._cute_beam_radix import STATE_SIZE
-
     state = scratch.data_ptr()
     winners = state + groups * STATE_SIZE * 4
-    keys = winners + groups * 2048 * 8
+    keys = winners + groups * BINS * 8
     return [state, winners, keys, keys + num_keys * 8]
 
 
@@ -302,21 +346,22 @@ def _try_select_prefill(
         return None
     offsets = [0]
     for width, leader in zip(beam_widths, leader_rows, strict=True):
-        if not (1 < width <= 2048 and 0 <= leader < rows):
+        if not (1 < width <= BINS and 0 <= leader < rows):
             return None
         offsets.append(offsets[-1] + width)
     priors = group_tensors(cum_logprobs, [1] * groups, device, torch.float32)
     if priors is None:
         return None
     module = _trie_prefill_module(device)
-    blocks = max((min(c, 2048) + 31) // 32, (columns + 8191) // 8192)
+    blocks = max((min(c, BINS) + 31) // 32, (columns + 8191) // 8192)
     if module is None or blocks * groups > module.capacity:
         return None
     # Small roots can leave most SMs idle during the full vocabulary max.
     # Aim for eight loads per thread, up to the 64 CTAs used by a full
     # root. Extra blocks do not change the ATen exp-sum tree or admission.
-    blocks = max(blocks, min(64, (columns + 2047) // 2048, module.capacity // groups))
-    from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
+    blocks = max(
+        blocks, min(BINS // 32, (columns + 2047) // 2048, module.capacity // groups)
+    )
 
     w = offsets[-1]
     try:
@@ -332,7 +377,7 @@ def _try_select_prefill(
             offsets=offsets,
             row_offsets=list(range(groups + 1)),
         )
-        scratch = out.tokens.new_empty((groups * (2 + 4 * 2048 + c + 256),))
+        scratch = out.tokens.new_empty((groups * (_GROUP_WORDS + c + BLOCK),))
     except torch.cuda.OutOfMemoryError:
         return None
     params = _addresses(
@@ -379,6 +424,7 @@ def try_select_single_trie(
     kv_rows: torch.Tensor | Sequence[torch.Tensor] | None = None,
     kv_starts: Sequence[int] | None = None,
     kv_len: int = 0,
+    prepared_only: bool = False,
 ) -> CuteTrieSelection | None:
     """Return None before modifying KV on unsupported layouts.
 
@@ -471,7 +517,7 @@ def try_select_single_trie(
     for i, width in enumerate(beam_widths):
         leader, tail = leader_rows[i], tail_starts[i]
         if not (
-            1 < width <= 2048
+            1 < width <= BINS
             and 0 <= leader < leaders
             and 0 <= tail <= tail_logits.shape[0] - (width - 1)
         ):
@@ -515,18 +561,23 @@ def try_select_single_trie(
     mode = get_reduction_mode(device, False, tiles)
     if mode is None or not 0 <= mode < 27:
         return None
-    module = _trie_module(device, final, sparse)
+    module = _trie_module(
+        device,
+        final,
+        sparse,
+        min(beam_widths) < metadata.max_degree,
+        prepared_only=prepared_only,
+    )
     # Each block ranks 32 winners. Decline before modifying the KV table
     # so the coordinator can retry the same projection in smaller segments.
-    if module is None or module.capacity // groups < 2048 // 32:
+    if module is None or module.capacity // groups < BINS // 32:
         return None
-    from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
 
     # The first ceil(width / lower) rows may add up to "lower" padding
     # keys each, strictly fewer than 2 * width in total. Only the CSR code
     # lookup table still needs one int32 per original physical slot.
     key_stride = min(metadata.stride, metadata.max_degree + 2)
-    words = groups * (2 + 4 * 2048) + w * key_stride
+    words = groups * _GROUP_WORDS + w * key_stride
     if sparse:
         words += w * metadata.stride // 2
     try:

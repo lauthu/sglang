@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Projection through trie selection, including D1 KV remap."""
+"""Graph replay from projection through trie selection, including D1 KV remap.
+
+Both implementations capture one model batch. The default runs the original
+selector per request, excluding serving-side graph input and output copies.
+"""
 
 import torch
 
@@ -8,13 +12,14 @@ from sglang.kernels.ops.gemm.trie_head_projection import fused_trie_head_project
 from sglang.kernels.ops.sampling._single_beam import supported_arch
 from sglang.kernels.ops.sampling._single_beam_trie import (
     build_single_trie_metadata,
+    prepare_trie_decode,
     prepare_trie_prefill,
     try_select_single_trie,
 )
-from sglang.kernels.ops.sampling.mega_beam_select import (
-    TrieWorkspacePool,
-    cutedsl_select_trie_beams,
-)
+from sglang.srt.beam_search.fork import remap_kv_mapping
+from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
+from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
+from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint, _SparseLevel2
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
@@ -59,7 +64,7 @@ def _catalog(w, c, depth, gen):
 @marker.parametrize(
     "depth,c", [(0, 8192), (1, 8192), (2, 8192), (0, 256), (1, 256), (2, 256)]
 )
-@marker.benchmark("impl", ["staged", "single"], gate=["single"])
+@marker.benchmark("impl", ["default", "single"], gate=["single"])
 def benchmark(depth: int, c: int, groups: int, impl: str):
     if not torch.cuda.is_available() or not supported_arch():
         marker.skip("Cooperative beam selection requires SM90, SM100 or SM120")
@@ -89,18 +94,37 @@ def benchmark(depth: int, c: int, groups: int, impl: str):
         meta = build_single_trie_metadata(
             codebook_size=c, child_masks=mask, sparse_csr=csr
         )
+        if meta is None or (
+            depth
+            and not prepare_trie_decode(
+                x.device,
+                final=final,
+                sparse=csr is not None,
+                max_degree=meta.max_degree,
+                width=width,
+            )
+        ):
+            marker.skip("No matching cooperative trie selector")
     else:
-        workspace = TrieWorkspacePool(x.device, static_descriptors=True)
+        # Only the measured level is materialized. Cardinalities are used
+        # for request admission, outside the selection path.
+        empty = torch.empty(0, dtype=torch.bool, device=x.device)
+        trie = BeamTrieConstraint(
+            config=TrieOutputHeadConfig(
+                tensor_path="", token_start=start, codebook_size=c, num_codebooks=3
+            ),
+            root_mask=mask[0] if depth == 0 else empty,
+            level1_masks=mask if depth == 1 else empty,
+            level2_masks=mask if depth == 2 else None,
+            level2_sparse=_SparseLevel2(*csr) if csr is not None else None,
+            level_cardinalities=(0, 0, 0),
+        )
+        stops = torch.empty(0, dtype=torch.int64, device=x.device)
 
     def run(x, weight, depths, prefix, cum, kv, rows):
         if depth == 0:
             logits = torch.nn.functional.linear(x, weight).float()
             stats = None
-            if not single:
-                # The staged reference uses a separate [1,V] reduction per request.
-                lse = [torch.logsumexp(row, dim=-1) for row in logits.split(1)]
-                stats = torch.nn.functional.pad(torch.cat(lse)[:, None], (1, 0))
-                logits = logits[:, start : start + c]
         else:
             logits, stats = fused_trie_head_project(
                 x,
@@ -111,48 +135,85 @@ def benchmark(depth: int, c: int, groups: int, impl: str):
                 codebook_size=c,
                 defer_merge=single,
             )
-        common = {
-            "leader_logits": logits[:groups],
-            "tail_logits": None if depth == 0 else logits[groups:],
-            "leader_rows": list(range(groups)),
-            "tail_starts": (
-                None if depth == 0 else [i * (width - 1) for i in range(groups)]
-            ),
-            "beam_widths": [width] * groups,
-            "cum_logprobs": cum,
-            "prefix_codes": prefix,
-            "depth": depth,
-            "final": final,
-            "codebook_size": c,
-            "token_start": start + depth * c,
-            "child_masks": mask,
-            "sparse_csr": csr,
-            "req_to_token": kv if depth == 1 else None,
-            "kv_rows": rows if depth == 1 else None,
-            "kv_starts": [128] * groups if depth == 1 else None,
-            "kv_len": int(depth == 1),
-        }
-        if single:
-            selected = try_select_single_trie(
-                **common,
-                metadata=meta,
-                leader_tile_stats=None if depth == 0 else stats[:groups],
-                tail_tile_stats=None if depth == 0 else stats[groups:],
-            )
-            if selected is None:
-                marker.skip("No matching cooperative trie selector")
-        else:
-            selected = cutedsl_select_trie_beams(
-                **common,
-                workspace=workspace,
-                leader_normalizer=stats[:groups],
-                tail_normalizer=None if depth == 0 else stats[groups:],
-            )
-        return selected.tokens
+        if not single:
+            # Projection stores all leaders first, then each request's tail.
+            # Prefixes, scores and KV indices are already request-major.
+            outputs = []
+            nrows = width if depth else 1
+            for i in range(groups):
+                request = slice(i * nrows, (i + 1) * nrows)
+                leader = slice(i, i + 1)
+                pieces = [logits[leader]]
+                normalizers = None
+                if depth:
+                    begin = groups + i * (width - 1)
+                    tail = slice(begin, begin + width - 1)
+                    pieces.append(logits[tail])
+                    normalizers = [stats[leader], stats[tail]]
+                values, tokens = trie.topk_logprobs(
+                    pieces, prefix[request], depth, width, normalizers
+                )
+                if final:
+                    outputs.append(
+                        select_final_topk(cum[request], values, tokens, width)
+                    )
+                    continue
+                selected = joint_select(
+                    cum[request],
+                    values,
+                    tokens,
+                    stops,
+                    width,
+                    num_output_candidates=width,
+                )
+                next_prefix = trie.advance_prefixes(
+                    prefix[request], selected.parent_idx, selected.next_tokens, depth
+                )
+                mapping = None
+                if depth == 1:
+                    mapping = remap_kv_mapping(
+                        kv,
+                        rows[request],
+                        selected.parent_idx,
+                        prefix_len=128,
+                        seq_len=129,
+                    )
+                outputs.append((selected, next_prefix, mapping))
+            return outputs
+
+        selected = try_select_single_trie(
+            metadata=meta,
+            prepared_only=True,
+            leader_logits=logits[:groups],
+            leader_tile_stats=None if depth == 0 else stats[:groups],
+            leader_rows=list(range(groups)),
+            tail_logits=None if depth == 0 else logits[groups:],
+            tail_tile_stats=None if depth == 0 else stats[groups:],
+            tail_starts=None
+            if depth == 0
+            else [i * (width - 1) for i in range(groups)],
+            beam_widths=[width] * groups,
+            cum_logprobs=cum,
+            prefix_codes=prefix,
+            depth=depth,
+            final=final,
+            codebook_size=c,
+            token_start=start + depth * c,
+            child_masks=mask,
+            sparse_csr=csr,
+            req_to_token=kv if depth == 1 else None,
+            kv_rows=rows if depth == 1 else None,
+            kv_starts=[128] * groups if depth == 1 else None,
+            kv_len=int(depth == 1),
+        )
+        if selected is None:
+            marker.skip("No matching cooperative trie selector")
+        return selected
 
     return marker.do_bench(
         run,
         input_args=(x, weight, depths, prefix, cum, kv, rows),
+        use_cuda_graph=True,
         replay_iters=100,
         disable_log_bandwidth=True,
     )

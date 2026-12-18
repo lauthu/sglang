@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Match cooperative CUDA decode reductions to the installed CuTe compiler."""
+"""Shared beam output types, launch eligibility and reduction calibration."""
 
 from __future__ import annotations
 
 import logging
 from functools import cache
 
+import msgspec
 import torch
 
 from sglang.kernels.arch import current_arch
@@ -15,6 +16,37 @@ logger = logging.getLogger(__name__)
 MAX_GROUPS = 8
 NUM_TILES = 1187
 _MODES: dict[tuple[torch.device, int, bool], int | None] = {}
+
+
+class CuteTrieSelection(msgspec.Struct):
+    """Batched trie selection outputs across groups."""
+
+    tokens: torch.Tensor
+    parent_idx: torch.Tensor
+    cum_logprobs: torch.Tensor
+    prefix_codes: torch.Tensor | None
+    old_kv: torch.Tensor | None
+    new_kv: torch.Tensor | None
+    offsets: list[int]
+    row_offsets: list[int]
+
+
+class CuteVocabSelection(msgspec.Struct):
+    """Batched unconstrained vocabulary beam selection outputs across groups."""
+
+    tokens: torch.Tensor
+    parent_idx: torch.Tensor
+    cum_logprobs: torch.Tensor
+    num_survivors: torch.Tensor | None
+    fin_tokens: torch.Tensor | None
+    fin_parent_idx: torch.Tensor | None
+    fin_cum_logprobs: torch.Tensor | None
+    num_finished: torch.Tensor | None
+    old_kv: torch.Tensor | None
+    new_kv: torch.Tensor | None
+    offsets: list[int]
+    cand_2w_offsets: list[int]
+    row_offsets: list[int]
 
 
 def num_tiles(vocab_size: int) -> int:
@@ -126,15 +158,29 @@ def group_tensors(value, widths, device, dtype, tail=()):
     return tuple(value)
 
 
-def projection_pair(leader, tail, width, n, dtype, device) -> torch.Tensor | None:
-    """Rejoin adjacent views of the same K1 allocation without a copy."""
+def projection_pair(
+    leader, tail, width, n, dtype, device, *, allow_padded=False
+) -> torch.Tensor | None:
+    """Rejoin consecutive leader and tail views without copying padding.
+
+    The native LM head can pad each row to a multiple of 64. K1 tile stats
+    and compact logits always use the logical width as the row stride.
+    """
+    if not isinstance(leader, torch.Tensor) or leader.ndim != 2:
+        return None
+    pitch = leader.stride(0)
+    if pitch < n or (pitch != n and not allow_padded):
+        return None
+    rows = leader.shape[0]
     if (
-        isinstance(leader, torch.Tensor)
-        and leader.ndim == 2
-        and valid(leader, device, dtype, (leader.shape[0], n))
-        and valid(tail, device, dtype, (width - leader.shape[0], n))
+        isinstance(tail, torch.Tensor)
+        and leader.shape[1] == n
+        and tail.shape == (width - rows, n)
+        and leader.device == tail.device == device
+        and leader.dtype == tail.dtype == dtype
+        and leader.stride() == tail.stride() == (pitch, 1)
         and leader.untyped_storage().data_ptr() == tail.untyped_storage().data_ptr()
-        and tail.storage_offset() == leader.storage_offset() + leader.numel()
+        and tail.storage_offset() == leader.storage_offset() + rows * pitch
     ):
-        return leader.as_strided((width, n), (n, 1))
+        return leader.as_strided((width, n), (pitch, 1))
     return None

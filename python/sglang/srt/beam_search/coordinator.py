@@ -59,6 +59,7 @@ from sglang.srt.beam_search.joint_select import (
     select_final_topk,
 )
 from sglang.srt.beam_search.mega_selection import (
+    decode_layout,
     launch_mega_segments,
     mega_selection_enabled,
     try_mega_decode,
@@ -177,7 +178,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
 
                 self._trie_selection_graph_cache = TrieSelectionGraphCache()
-        elif use_mega and self.model_config.vocab_size > 0:
+        elif (
+            use_mega
+            and self._use_fast_vocab_selection
+            and self.model_config.vocab_size > 0
+        ):
             from sglang.srt.beam_search.mega_selection import MegaVocabBeamSelector
 
             self._mega_selector = MegaVocabBeamSelector(self.model_config.vocab_size)
@@ -448,10 +453,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 selected.selection.tokens if final else selected.selection.next_tokens
             )
         else:
-            next_tokens = self._mega_select_prefill(
-                group, pos, logits_output.beam, tick
-            )
-        if next_tokens is None:
             top_logprobs, top_tokens = self.group_topk_logprobs(
                 group,
                 [logits_output.beam.leader_logits[pos : pos + 1]],
@@ -561,49 +562,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         )
         return pieces, normalizers
 
-    def _mega_select_prefill(
-        self, group: BeamGroup, pos: int, capture, tick: int
-    ) -> Optional[torch.Tensor]:
-        selector = self._mega_selector
-        if (
-            selector is None
-            or not capture.leader_logits.is_cuda
-            or not selector.can_select(group)
-        ):
-            return None
-        lead_norm = (
-            capture.leader_normalizer[pos : pos + 1]
-            if capture.leader_normalizer is not None
-            else None
-        )
-        prepared = selector.prepare_prefill_inputs(
-            capture.leader_logits[pos : pos + 1], lead_norm
-        )
-        if prepared is None:
-            return None
-        logits, normalizer = prepared
-        (result,), next_tokens = selector.select_prefill(group, logits, normalizer)
-        self._advance_mega(group, result, tick)
-        return next_tokens
-
     def _mega_select_decode(self, tail, capture, tick: int) -> set:
         selector = self._mega_selector
         if selector is None or capture.tail_logits is None:
             return set()
-        from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
-
-        # A variable-width batch may use the tiled head even above the
-        # old request limit. The entire batch previously used the native
-        # normalizer, regardless of how many groups share each step.
-        native = capture.projection_tile_stats is None or (
-            self.trie_constraint is None and len(tail.entries) > MAX_GROUPS
-        )
-        if native and (
-            self.trie_constraint is not None
-            or not self._use_fast_vocab_selection
-            or capture.leader_normalizer is not None
-            or capture.leader_logits.dtype != selector._native_dtype
-        ):
+        native = decode_layout(selector, capture, len(tail.entries))
+        if native is None:
             return set()
         entries_by_step = {}
         for gi, entry in enumerate(tail.entries):
@@ -618,6 +582,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             ):
                 continue
             step = selector.next_step(group)
+            if step.depth == 0:
+                continue
+            if self.trie_constraint is None:
+                if not 0 <= step.kv_len <= 256:
+                    continue
+            elif (step.depth, step.final, step.kv_len) not in (
+                (1, False, 1),
+                (2, True, 0),
+            ):
+                # A shorter segment cannot change the shape of a trie step.
+                continue
             entries_by_step.setdefault(step, []).append(gi)
 
         def select(step, entry_ids):
@@ -636,7 +611,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         for step, entry_ids, output in launch_mega_segments(entries_by_step, select):
             groups = [tail.entries[gi].group for gi in entry_ids]
             results, next_tokens = output
-            for group, result in zip(groups, results):
+            for group, result in zip(groups, results, strict=True):
                 self._advance_mega(group, result, tick)
                 if not step.final:
                     if result.orphans is not None:

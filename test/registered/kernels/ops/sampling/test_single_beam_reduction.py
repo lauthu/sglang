@@ -15,6 +15,44 @@ register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 
 class TestSingleBeamReduction(CustomTestCase):
+    def test_incompatible_cute_kernel_fails_before_launch(self):
+        from sglang.kernels.ops.sampling import _cute_beam as impl
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        with (
+            patch.object(impl, "_check_grid_workspace") as workspace,
+            patch.object(impl.cute, "compile") as compile_mock,
+            patch.object(impl.driver, "cuLaunchCooperativeKernel") as launch,
+        ):
+            workspace.return_value = False
+            self.assertIsNone(impl.compile_beam(object(), 2, device))
+            compile_mock.assert_not_called()
+            workspace.return_value = True
+            executor = compile_mock.return_value.to.return_value
+            executor.jit_module.cuda_library = []
+            self.assertIsNone(impl.compile_beam(object(), 2, device))
+            executor.jit_module.cuda_library = [1]
+            ok = impl.driver.CUresult.CUDA_SUCCESS
+            with (
+                patch.object(
+                    impl.driver, "cuLibraryGetKernelCount", return_value=(ok, 1)
+                ),
+                patch.object(
+                    impl.driver, "cuLibraryEnumerateKernels", return_value=(ok, [1])
+                ),
+                patch.object(impl.driver, "cuKernelGetFunction", return_value=(ok, 1)),
+                patch.object(
+                    impl.driver,
+                    "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+                    return_value=(ok, 1),
+                ),
+                patch.object(
+                    impl.driver, "cuFuncGetParamInfo", return_value=(ok, 4, 8)
+                ),
+            ):
+                self.assertIsNone(impl.compile_beam(object(), 2, device))
+            launch.assert_not_called()
+
     def test_calibration_cache(self):
         device = torch.device("cuda", 0)
         with (

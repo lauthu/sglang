@@ -32,8 +32,10 @@ from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
-    from sglang.kernels.ops.sampling.mega_beam_select import CuteTrieSelection
-    from sglang.kernels.ops.sampling.mega_vocab_select import CuteVocabSelection
+    from sglang.kernels.ops.sampling._single_beam import (
+        CuteTrieSelection,
+        CuteVocabSelection,
+    )
     from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -104,21 +106,16 @@ def _uses_tiled_vocab_head(vocab_size: int, rows: int) -> bool:
     )
 
 
-def _prepare_single_kernel(
-    vocab_size: Optional[int],
-    *,
-    trie_codebook_size: Optional[int] = None,
-    device: Optional[torch.device] = None,
+def _prepare_trie_reduction(
+    vocab_size: Optional[int], *, trie_codebook_size: int, device: torch.device
 ) -> bool:
     """Calibrate FP32 reductions at startup, outside the scheduler's launch half."""
     if not _single_kernel_enabled(vocab_size, trie_codebook_size=trie_codebook_size):
         return False
     from sglang.kernels.ops.sampling._single_beam import get_reduction_mode, num_tiles
 
-    if device is None:
-        device = torch.device("cuda", torch.cuda.current_device())
     mode = get_reduction_mode(
-        device, pack_tile_max=trie_codebook_size is None, n_tiles=num_tiles(vocab_size)
+        device, pack_tile_max=False, n_tiles=num_tiles(vocab_size)
     )
     if mode is not None:
         return True
@@ -154,6 +151,7 @@ def can_fuse_beam_vocab_logits(
     return (
         logits_metadata.logits_in_lm_head_dtype
         and mega_selection_enabled()
+        and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
         # Subclasses may mask padding, rescale logits, or override the projection.
         and type(processor) is LogitsProcessor
         and not logits_metadata.forward_mode.is_target_verify()
@@ -300,14 +298,73 @@ def _group_orphans(
     return old_kv[frontier_rows], new_kv[beams]
 
 
-class MegaBeamSelector:
-    """Segmented trie selection with a CuTe fallback for D0."""
+class _SegmentedSelector:
+    _no_finish: _NoFinishFieldsCache
+    _vocab_size: Optional[int]
+
+    def group_results(
+        self,
+        step: MegaSelectStep,
+        groups: Sequence[BeamGroup],
+        selected: Union[CuteVocabSelection, CuteTrieSelection],
+    ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
+        trie = isinstance(self, MegaBeamSelector)
+        results = []
+        for i, group in enumerate(groups):
+            beams = slice(selected.offsets[i], selected.offsets[i + 1])
+            tokens = selected.tokens[beams]
+            parent_idx = selected.parent_idx[beams]
+            scores = selected.cum_logprobs[beams]
+            if step.final:
+                selection = FinalSelect(
+                    tokens=tokens, parent_idx=parent_idx, cum_logprobs=scores
+                )
+            elif not trie and selected.num_survivors is not None:
+                c2w = slice(
+                    selected.cand_2w_offsets[i], selected.cand_2w_offsets[i + 1]
+                )
+                selection = SelectResult(
+                    next_tokens=tokens,
+                    parent_idx=parent_idx,
+                    new_cum_logprobs=scores,
+                    num_survivors=selected.num_survivors[i],
+                    fin_tokens=selected.fin_tokens[c2w],
+                    fin_parent_idx=selected.fin_parent_idx[c2w],
+                    fin_cum_logprobs=selected.fin_cum_logprobs[c2w],
+                    num_finished=selected.num_finished[i],
+                )
+            else:
+                selection = self._no_finish.build(
+                    tokens=tokens,
+                    parent_idx=parent_idx,
+                    cum_logprobs=scores,
+                    beam_width=group.beam_width,
+                    fin_capacity=group.beam_width if trie else 2 * group.beam_width,
+                )
+            results.append(
+                MegaGroupResult(
+                    selection=selection,
+                    prefix_codes=selected.prefix_codes[beams]
+                    if trie and not step.final
+                    else None,
+                    orphans=_group_orphans(
+                        selected.old_kv,
+                        selected.new_kv,
+                        selected.row_offsets,
+                        beams,
+                        i,
+                    ),
+                )
+            )
+        return results, selected.tokens
+
+
+class MegaBeamSelector(_SegmentedSelector):
+    """Cooperative trie selection with immutable indices prepared at startup."""
 
     def __init__(
         self, trie: BeamTrieConstraint, *, vocab_size: Optional[int] = None
     ) -> None:
-        from sglang.kernels.ops.sampling.mega_beam_select import trie_decode_width_limit
-
         self._trie = trie
         self._vocab_size = vocab_size
         codebook_size = trie.config.codebook_size
@@ -326,10 +383,9 @@ class MegaBeamSelector:
             if trie.level2_sparse is not None
             else None
         )
-        self._prefill_supported = trie_decode_width_limit(codebook_size) >= 1
         self._no_finish = _NoFinishFieldsCache()
         self._single_metadata = {}
-        decode_ready = _prepare_single_kernel(
+        decode_ready = _prepare_trie_reduction(
             vocab_size, trie_codebook_size=codebook_size, device=trie.root_mask.device
         )
         if decode_ready or (
@@ -340,6 +396,7 @@ class MegaBeamSelector:
         ):
             from sglang.kernels.ops.sampling._single_beam_trie import (
                 build_single_trie_metadata,
+                prepare_trie_decode,
                 prepare_trie_prefill,
             )
 
@@ -353,7 +410,7 @@ class MegaBeamSelector:
             for depth in depths:
                 masks = self._child_masks[depth]
                 try:
-                    self._single_metadata[depth] = build_single_trie_metadata(
+                    metadata = build_single_trie_metadata(
                         child_masks=masks,
                         sparse_csr=(
                             self._sparse_level2
@@ -362,6 +419,21 @@ class MegaBeamSelector:
                         ),
                         codebook_size=codebook_size,
                     )
+                    if metadata is None:
+                        logger.info(
+                            "Skipping Mega trie depth %d (unsupported index)", depth
+                        )
+                        continue
+                    if depth and not prepare_trie_decode(
+                        trie.root_mask.device,
+                        final=depth == 2,
+                        sparse=masks is None,
+                        max_degree=metadata.max_degree,
+                        width=envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get(),
+                    ):
+                        logger.warning("Could not prepare Mega trie depth %d", depth)
+                        continue
+                    self._single_metadata[depth] = metadata
                 except torch.cuda.OutOfMemoryError:
                     # The compact index is optional and can exceed the size of
                     # the source CSR. Keep the original masks or CSR available.
@@ -376,16 +448,13 @@ class MegaBeamSelector:
 
     def can_select(self, group: BeamGroup) -> bool:
         depth = group.num_generated
-        if depth == 0:
-            # The prefill kernel expands one leader row regardless of beam width.
-            return self._prefill_supported
         return (
             1 < group.beam_width <= 2048
             and self._single_metadata.get(depth) is not None
         )
 
     def can_fuse_prefill(self, group: BeamGroup) -> bool:
-        return self._single_metadata.get(0) is not None and 1 < group.beam_width <= 2048
+        return self.can_select(group)
 
     def next_step(self, group: BeamGroup) -> MegaSelectStep:
         depth = group.num_generated
@@ -396,42 +465,6 @@ class MegaBeamSelector:
             else 0
         )
         return MegaSelectStep(depth=depth, final=final, kv_len=kv_len)
-
-    def prepare_prefill_inputs(
-        self,
-        leader_logits: torch.Tensor,
-        leader_normalizer: Optional[torch.Tensor] = None,
-    ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
-        if leader_normalizer is not None:
-            return None
-        config = self._trie.config
-        logits = leader_logits.float()
-        lse = torch.logsumexp(logits, dim=-1, keepdim=True)
-        start = config.token_start_for_depth(0)
-        code_logits = logits[:, start : start + config.codebook_size]
-        return code_logits, torch.nn.functional.pad(lse, (1, 0))
-
-    def select_prefill(self, group, logits, normalizer):
-        from sglang.kernels.ops.sampling.mega_beam_select import (
-            cutedsl_select_trie_beams,
-        )
-
-        step = self.next_step(group)
-        config = self._trie.config
-        selected = cutedsl_select_trie_beams(
-            leader_logits=logits,
-            leader_normalizer=normalizer,
-            leader_rows=[0],
-            beam_widths=[group.beam_width],
-            cum_logprobs=group.frontier_cum_logprobs,
-            prefix_codes=group.trie_prefix_codes,
-            depth=0,
-            codebook_size=config.codebook_size,
-            token_start=config.token_start_for_depth(0),
-            final=step.final,
-            child_masks=self._child_masks[0],
-        )
-        return self.group_results(step, [group], selected)
 
     def try_select(self, step, groups, **inputs) -> Optional[CuteTrieSelection]:
         metadata = self._single_metadata.get(step.depth)
@@ -446,6 +479,7 @@ class MegaBeamSelector:
         return try_select_single_trie(
             **inputs,
             metadata=metadata,
+            prepared_only=True,
             prefix_codes=[g.trie_prefix_codes for g in groups] if step.depth else None,
             depth=step.depth,
             codebook_size=config.codebook_size,
@@ -454,95 +488,52 @@ class MegaBeamSelector:
             sparse_csr=self._sparse_level2 if masks is None else None,
         )
 
-    def group_results(
-        self,
-        step: MegaSelectStep,
-        groups: Sequence[BeamGroup],
-        selected: CuteTrieSelection,
-    ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
-        results = []
-        for i, group in enumerate(groups):
-            beams = slice(selected.offsets[i], selected.offsets[i + 1])
-            tokens = selected.tokens[beams]
-            parent_idx = selected.parent_idx[beams]
-            scores = selected.cum_logprobs[beams]
-            selection = (
-                FinalSelect(tokens=tokens, parent_idx=parent_idx, cum_logprobs=scores)
-                if step.final
-                else self._no_finish.build(
-                    tokens=tokens,
-                    parent_idx=parent_idx,
-                    cum_logprobs=scores,
-                    beam_width=group.beam_width,
-                    fin_capacity=group.beam_width,
-                )
-            )
-            results.append(
-                MegaGroupResult(
-                    selection=selection,
-                    prefix_codes=None if step.final else selected.prefix_codes[beams],
-                    orphans=_group_orphans(
-                        selected.old_kv,
-                        selected.new_kv,
-                        selected.row_offsets,
-                        beams,
-                        i,
-                    ),
-                )
-            )
-        return results, selected.tokens
 
-
-class MegaVocabBeamSelector:
-    """Segmented vocabulary selection with a CuTe fallback for D0."""
+class MegaVocabBeamSelector(_SegmentedSelector):
+    """Cooperative vocabulary selection for prefill, native and tiled decode."""
 
     def __init__(self, vocab_size: int) -> None:
-        from sglang.kernels.ops.sampling.mega_vocab_select import (
-            MAX_VOCAB_BEAM_WIDTH,
-        )
-
         self._vocab_size = int(vocab_size)
-        self._single_ready = (
-            mega_selection_enabled()
-            and _uses_tiled_vocab_head(self._vocab_size, 1)
-            and _prepare_single_kernel(self._vocab_size)
-        )
-        self._native_dtype = None
+        self._tiled_ready = False
+        self._native_dtypes: set[torch.dtype] = set()
         self._prefill_ready = False
-        if mega_selection_enabled():
+        if mega_selection_enabled() and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get():
             from sglang.kernels.ops.sampling._single_beam_vocab import (
                 prepare_native_decode,
+                prepare_tiled_decode,
                 prepare_vocab_prefill,
             )
             from sglang.srt.layers.logsumexp import row_logsumexp
 
             device = torch.device("cuda", torch.cuda.current_device())
             self._prefill_ready = prepare_vocab_prefill(device)
-            width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-            dtype = (
-                torch.bfloat16
-                if envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
-                else torch.float32
-            )
-            if (
-                envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
-                and (width is None or 32 < width <= 256)
-                and prepare_native_decode(
-                    device, dtype, self._vocab_size, row_logsumexp
-                )
+            if _uses_tiled_vocab_head(self._vocab_size, 1) and _single_kernel_enabled(
+                self._vocab_size, trie_codebook_size=None
             ):
-                self._native_dtype = dtype
+                self._tiled_ready = prepare_tiled_decode(device, self._vocab_size)
+            width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
+            if width is None or 32 < width <= 256:
+                # Even when shared context is requested, the batch or the
+                # attention backend can decline it. That forward emits FP32.
+                dtypes = [torch.float32]
+                if envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get():
+                    dtypes.append(torch.bfloat16)
+                for dtype in dtypes:
+                    if prepare_native_decode(
+                        device, dtype, self._vocab_size, row_logsumexp
+                    ):
+                        self._native_dtypes.add(dtype)
         # Token IDs are encoded as parent * vocab_size + token in int32.
-        self._width_limit = min(MAX_VOCAB_BEAM_WIDTH, (2**31 - 1) // vocab_size)
+        self._width_limit = min(2048, (2**31 - 1) // vocab_size)
         self._no_finish = _NoFinishFieldsCache()
 
     def can_select(self, group: BeamGroup) -> bool:
         if group.num_generated:
             return (
-                self._single_ready or self._native_dtype is not None
+                self._tiled_ready or bool(self._native_dtypes)
             ) and 1 < group.beam_width <= min(256, self._width_limit)
         return (
-            group.beam_width <= self._width_limit
+            1 < group.beam_width <= self._width_limit
             and 2 * group.beam_width <= self._vocab_size
         )
 
@@ -575,41 +566,14 @@ class MegaVocabBeamSelector:
         )
         return MegaSelectStep(depth=0 if first_step else 1, final=final, kv_len=kv_len)
 
-    def prepare_prefill_inputs(
-        self,
-        leader_logits: torch.Tensor,
-        leader_normalizer: Optional[torch.Tensor] = None,
-    ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
-        if not self.can_select_logits(leader_logits):
-            return None
-        return leader_logits, leader_normalizer
-
-    def select_prefill(self, group, logits, normalizer):
-        from sglang.kernels.ops.sampling.mega_vocab_select import (
-            cutedsl_select_vocab_beams,
-        )
-
-        step = self.next_step(group)
-        selected = cutedsl_select_vocab_beams(
-            leader_logits=logits,
-            leader_normalizer=normalizer,
-            leader_rows=[0],
-            beam_widths=[group.beam_width],
-            cum_logprobs=group.frontier_cum_logprobs,
-            first_step=True,
-            final=step.final,
-            stop_token_ids=None if step.final else [group.stop_token_ids],
-        )
-        return self.group_results(step, [group], selected)
-
     def try_select(self, step, groups, **inputs) -> Optional[CuteVocabSelection]:
         if not self.can_select_logits(inputs["leader_logits"]):
             return None
         if step.depth:
             if inputs.get("native_decode"):
-                if inputs["leader_logits"].dtype != self._native_dtype:
+                if inputs["leader_logits"].dtype not in self._native_dtypes:
                     return None
-            elif not self._single_ready:
+            elif not self._tiled_ready:
                 return None
         from sglang.kernels.ops.sampling._single_beam_vocab import (
             try_select_single_vocab,
@@ -620,59 +584,6 @@ class MegaVocabBeamSelector:
             first_step=step.depth == 0,
             stop_token_ids=None if step.final else [g.stop_token_ids for g in groups],
         )
-
-    def group_results(
-        self,
-        step: MegaSelectStep,
-        groups: Sequence[BeamGroup],
-        selected: CuteVocabSelection,
-    ) -> Tuple[List[MegaGroupResult], torch.Tensor]:
-        results = []
-        for i, group in enumerate(groups):
-            beams = slice(selected.offsets[i], selected.offsets[i + 1])
-            tokens = selected.tokens[beams]
-            parent_idx = selected.parent_idx[beams]
-            scores = selected.cum_logprobs[beams]
-            if step.final:
-                selection = FinalSelect(
-                    tokens=tokens, parent_idx=parent_idx, cum_logprobs=scores
-                )
-            elif selected.num_survivors is not None:
-                c2w = slice(
-                    selected.cand_2w_offsets[i], selected.cand_2w_offsets[i + 1]
-                )
-                selection = SelectResult(
-                    next_tokens=tokens,
-                    parent_idx=parent_idx,
-                    new_cum_logprobs=scores,
-                    num_survivors=selected.num_survivors[i],
-                    fin_tokens=selected.fin_tokens[c2w],
-                    fin_parent_idx=selected.fin_parent_idx[c2w],
-                    fin_cum_logprobs=selected.fin_cum_logprobs[c2w],
-                    num_finished=selected.num_finished[i],
-                )
-            else:
-                selection = self._no_finish.build(
-                    tokens=tokens,
-                    parent_idx=parent_idx,
-                    cum_logprobs=scores,
-                    beam_width=group.beam_width,
-                    fin_capacity=2 * group.beam_width,
-                )
-            results.append(
-                MegaGroupResult(
-                    selection=selection,
-                    prefix_codes=None,
-                    orphans=_group_orphans(
-                        selected.old_kv,
-                        selected.new_kv,
-                        selected.row_offsets,
-                        beams,
-                        i,
-                    ),
-                )
-            )
-        return results, selected.tokens
 
 
 def launch_mega_segments(entries_by_step, select):
@@ -711,6 +622,9 @@ def try_mega_prefill(selector, leaders, capture: BeamLogitsCapture):
         or capture.leader_normalizer is not None
         or capture.leader_logits.dtype != torch.float32
         or not capture.leader_logits.is_cuda
+        or capture.leader_logits.ndim != 2
+        or not capture.leader_logits.is_contiguous()
+        or capture.leader_logits.shape[1] != selector._vocab_size
     ):
         return {}
     entries_by_step = {}
@@ -743,6 +657,67 @@ def try_mega_prefill(selector, leaders, capture: BeamLogitsCapture):
     return selected
 
 
+def decode_layout(selector, capture: BeamLogitsCapture, groups: int) -> Optional[bool]:
+    """Return True for native logits, False for tiled K1, None to decline.
+
+    Splitting a segment cannot fix the dtype, layout, or calibration of
+    shared projection views. Check them once before any KV writes.
+    """
+    from sglang.kernels.ops.sampling._single_beam import (
+        MAX_GROUPS,
+        num_tiles,
+        projection_pair,
+    )
+
+    leader, tail = capture.leader_logits, capture.tail_logits
+    if tail is None or leader.ndim != 2 or tail.ndim != 2 or not leader.is_cuda:
+        return None
+    stats = capture.projection_tile_stats
+    vocab = selector._vocab_size
+    if vocab is None:
+        return None
+    rows = len(leader) + len(tail)
+    native = False
+    if isinstance(selector, MegaVocabBeamSelector):
+        # A variable-width batch can use the tiled head above the old
+        # request limit. Preserve its original native normalization.
+        native = stats is None or groups > MAX_GROUPS
+        if native:
+            from sglang.kernels.ops.sampling._single_beam_vocab import (
+                native_layout_ready,
+            )
+
+            if (
+                capture.leader_normalizer is not None
+                or leader.dtype not in selector._native_dtypes
+                or not native_layout_ready(leader)
+            ):
+                return None
+        elif not selector._tiled_ready:
+            return None
+        columns = vocab
+        dtype = leader.dtype if native else torch.bfloat16
+    else:
+        columns = selector._trie.config.codebook_size
+        dtype = torch.float32
+    if not native and (
+        stats is None
+        or stats.shape != (rows, num_tiles(vocab))
+        or stats.dtype != torch.int64
+        or stats.device != leader.device
+        or not stats.is_contiguous()
+    ):
+        return None
+    if (
+        projection_pair(
+            leader, tail, rows, columns, dtype, leader.device, allow_padded=native
+        )
+        is None
+    ):
+        return None
+    return native
+
+
 def try_mega_decode(
     selector: Union[MegaBeamSelector, MegaVocabBeamSelector],
     step: MegaSelectStep,
@@ -755,23 +730,11 @@ def try_mega_decode(
     native_decode: bool,
 ) -> Optional[Tuple[List[MegaGroupResult], torch.Tensor]]:
     """Consume the model's K1 views in place. A declined launch leaves KV untouched."""
-    from sglang.kernels.ops.sampling._single_beam import num_tiles
-
-    n = capture.leader_logits.shape[0]
-    stats = capture.projection_tile_stats
     if native_decode:
-        if not isinstance(selector, MegaVocabBeamSelector):
-            return None
         projection = dict(native_decode=True)
     else:
-        # Never calibrate an unexpected specialization on the launch stream.
-        if (
-            selector._vocab_size is None
-            or stats is None
-            or stats.ndim != 2
-            or stats.shape[1] != num_tiles(selector._vocab_size)
-        ):
-            return None
+        n = capture.leader_logits.shape[0]
+        stats = capture.projection_tile_stats
         projection = dict(leader_tile_stats=stats[:n], tail_tile_stats=stats[n:])
     remaps = step.kv_len > 0 and not step.final
     selected = selector.try_select(

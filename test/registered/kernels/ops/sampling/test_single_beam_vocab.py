@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bitwise parity of cooperative vocabulary selection with staged CuTe and native top-k."""
+"""Bitwise parity of cooperative vocabulary selection with tensor and native top-k references."""
 
 import unittest
 from itertools import accumulate
@@ -12,11 +12,12 @@ from sglang.kernels.ops.sampling import _single_beam_vocab
 from sglang.kernels.ops.sampling._single_beam import supported_arch
 from sglang.kernels.ops.sampling._single_beam_vocab import (
     prepare_native_decode,
+    prepare_tiled_decode,
     prepare_vocab_prefill,
     try_select_single_vocab,
 )
-from sglang.kernels.ops.sampling.mega_vocab_select import cutedsl_select_vocab_beams
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.beam_selection import reference_vocab
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -101,7 +102,7 @@ class TestSingleBeamVocab(CustomTestCase):
             "kv_starts": [(i + 3) % 9 for i in range(len(widths))],
             "kv_len": 5,
         }
-        expected = cutedsl_select_vocab_beams(
+        expected = reference_vocab(
             **common,
             leader_normalizer=norm[:leaders],
             tail_normalizer=norm[leaders:],
@@ -134,7 +135,9 @@ class TestSingleBeamVocab(CustomTestCase):
                 try_select_single_vocab(**{**args, "cum_logprobs": malformed})
             )
         self.assertTrue(torch.equal(table, before))
-        self.assertIsNotNone(try_select_single_vocab(**args))
+        # The first successful decode must work inside a graph immediately
+        # after startup. A probe of the row reduction alone is insufficient.
+        self.assertTrue(prepare_tiled_decode(logits.device, vocab))
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = try_select_single_vocab(**args)
@@ -167,7 +170,7 @@ class TestSingleBeamVocab(CustomTestCase):
             ],
         )
         self.assertEqual(cum.numel(), len(common["beam_widths"]))
-        expected = cutedsl_select_vocab_beams(**common, cum_logprobs=cum)
+        expected = reference_vocab(**common, cum_logprobs=cum)
         args = dict(
             **common,
             cum_logprobs=[piece.clone() for piece in cum.split(1)],
@@ -245,7 +248,9 @@ class TestSingleBeamVocab(CustomTestCase):
             with self.assertRaises(torch.cuda.OutOfMemoryError):
                 run([0, 1])
 
-    def _check_native(self, dtype, vocab, *, tied=False, final=False, masked=False):
+    def _check_native(
+        self, dtype, vocab, *, tied=False, final=False, masked=False, padded=False
+    ):
         from sglang.srt.beam_search.coordinator import _rows_topk_logprobs
         from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
         from sglang.srt.layers.logsumexp import row_logsumexp
@@ -256,6 +261,16 @@ class TestSingleBeamVocab(CustomTestCase):
         gen = torch.Generator(device=device).manual_seed(832)
         logits = torch.randn((width, vocab), generator=gen, device=device, dtype=dtype)
         prior = -torch.rand(width, generator=gen, device=device)
+        if padded:
+            # A padded ParallelLMHead is sliced to the logical vocabulary
+            # before beam selection. Neither inference pass may read padding.
+            # End the backing allocation at the last valid column. A
+            # vector load past the tail is also visible to memcheck.
+            pitch = vocab + (-vocab % 64)
+            backing = logits.new_full(((width - 1) * pitch + vocab,), torch.inf)
+            logits = backing.as_strided((width, vocab), (pitch, 1)).copy_(logits)
+            self.assertFalse(logits.is_contiguous())
+            logits[-1, -1] = 16
         if tied:
             # Overfill both radix winner buffers. These distinct logits round
             # to equal normalized scores. The original row top-k still puts
@@ -313,6 +328,15 @@ class TestSingleBeamVocab(CustomTestCase):
         self.assertIsNone(
             try_select_single_vocab(**dict(kwargs, leader_tile_stats=logits))
         )
+        if padded and vocab % 16 == 0:
+            # A row pitch that misaligns the second vector load is unsafe
+            # even when the first data pointer and logical width are aligned.
+            bad = torch.nn.functional.pad(logits, (0, 1))[:, :vocab]
+            self.assertIsNone(
+                try_select_single_vocab(
+                    **dict(kwargs, leader_logits=bad[:1], tail_logits=bad[1:])
+                )
+            )
 
     def test_native_probe_rejects_invalid_reference(self):
         device = torch.device("cuda", torch.cuda.current_device())
@@ -333,6 +357,12 @@ class TestSingleBeamVocab(CustomTestCase):
             self._check_native(dtype, vocab, tied=True, final=True)
             self._check_native(dtype, vocab, tied=True)
 
+    def test_native_padded_projection(self):
+        # The BF16 shape has V % 16 != 0 despite vector-aligned rows.
+        self._check_native(torch.bfloat16, 32008, padded=True)
+        self._check_native(torch.bfloat16, 16385, padded=True)
+        self._check_native(torch.float32, 32016, padded=True, final=True)
+
     def test_native_mixed_width_graph_and_kv(self):
         from sglang.srt.beam_search.coordinator import _rows_topk_logprobs
         from sglang.srt.beam_search.joint_select import joint_select
@@ -344,6 +374,7 @@ class TestSingleBeamVocab(CustomTestCase):
         n = sum(widths)
         gen = torch.Generator(device=device).manual_seed(99)
         x = torch.randn((n, vocab), generator=gen, dtype=dtype, device=device)
+        x = torch.nn.functional.pad(x, (0, -vocab % 64), value=torch.inf)[:, :vocab]
         # Only the first segment overflows the radix histogram. The second
         # finishes one EOS while the first is still refining its cutoff.
         x[0].zero_()
@@ -404,6 +435,48 @@ class TestSingleBeamVocab(CustomTestCase):
                 self.assertTrue(torch.equal(got.old_kv[beams, 0], initial[beams, 1]))
                 self.assertTrue(torch.equal(got.new_kv[beams, 0], expected))
                 self.assertTrue(torch.equal(table[beams, 1], expected))
+
+    def test_tiled_cutoff_keeps_local_logit_order(self):
+        # A single parent owns the best 2W candidates. Distinct BF16 logits
+        # collapse to the same FP32 score when subtracting the row max, so a
+        # cutoff based only on flat IDs would introduce excluded low tokens.
+        width, vocab = 64, 32000
+        prior = torch.full((width,), -100.0, device="cuda")
+        prior[0] = 0
+        self.assertTrue(prepare_tiled_decode(prior.device, vocab))
+        for spacing, count in ((1, 129), (128, 129), (1, 4096)):
+            # Exercise ties within a tile and across more tiles than winners.
+            logits = torch.full(
+                (width, vocab), -50, dtype=torch.bfloat16, device="cuda"
+            )
+            # Overfill the 2048-entry radix winner buffer in the third
+            # case. All raw logits near the top remain distinct.
+            cols = torch.arange(count, device="cuda")
+            logits[0, cols * spacing] = ((cols - count) * (2.0**-34)).bfloat16()
+            logits[0, -1] = 10
+            stats = self._packed_stats(logits)
+            got = try_select_single_vocab(
+                leader_logits=logits[:1],
+                tail_logits=logits[1:],
+                leader_tile_stats=stats[:1],
+                tail_tile_stats=stats[1:],
+                leader_rows=[0],
+                tail_starts=[0],
+                beam_widths=[width],
+                cum_logprobs=prior,
+                final=True,
+            )
+            self.assertIsNotNone(got)
+            raw = torch.topk(logits[0], 2 * width)
+            norm = merge_tile_stats(stats, pack_tile_max=True)
+            scores = (raw.values[:width].float() - norm[0, 0]) - norm[0, 1]
+            self.assertTrue(torch.equal(got.tokens, raw.indices[:width]))
+            self.assertTrue(torch.equal(got.parent_idx, torch.zeros_like(got.tokens)))
+            self.assertTrue(
+                torch.equal(
+                    got.cum_logprobs.view(torch.int32), scores.view(torch.int32)
+                )
+            )
 
     def test_dynamic_vocabulary(self):
         # EOS expands 2W tiles. At T=250 the token keys outgrow the tile keys.

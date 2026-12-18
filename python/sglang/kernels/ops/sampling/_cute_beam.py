@@ -13,14 +13,37 @@ import cutlass.cute as cute
 import torch
 from cuda.bindings import driver
 from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm
 from cutlass.base_dsl.common import DSLBaseError
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
-from sglang.kernels.ops.sampling.cutedsl_radix_topk import _asm
 
 logger = logging.getLogger(__name__)
 _THREADS = 256
+
+
+def _asm(
+    res_ty,
+    ptx: str,
+    constraints: str,
+    operands,
+    *,
+    side_effects=False,
+    loc=None,
+    ip=None,
+):
+    return llvm.inline_asm(
+        res_ty,
+        operands,
+        ptx,
+        constraints,
+        has_side_effects=side_effects,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @cute.jit
@@ -145,6 +168,32 @@ def reduce_row(stats, offset, warp, mode, tiles):
     return m, s
 
 
+@dsl_user_op
+def _grid_barrier_address(*, loc=None, ip=None) -> Int64:
+    # CUDA cooperative_groups/details/driver_abi.h defines the grid workspace
+    # as {size, barrier}, with its address in envreg1 (high) and envreg2 (low).
+    return Int64(
+        _asm(
+            T.i64(),
+            "{ .reg .u32 lo, hi; mov.u32 lo, %envreg2; mov.u32 hi, %envreg1; "
+            "mov.b64 $0, {lo, hi}; add.u64 $0, $0, 4; }",
+            "=l",
+            [],
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+class _GridWorkspaceProbe:
+    @cute.kernel
+    def addresses(self, params: tuple):
+        if cute.arch.thread_idx()[0] == 0:
+            x, y, _ = cute.arch.block_idx()
+            out = view(params[0], Int64)
+            out[x + y * 2] = _grid_barrier_address()
+
+
 class ReductionProbe:
     @cute.kernel
     def reduction_modes(self, params: tuple):
@@ -245,10 +294,13 @@ class _BeamKernel:
         )
         # Keep the library alive through every captured graph replay.
         self.executor = module.to(device.index)
-        (library,) = self.executor.jit_module.cuda_library
-        (handle,) = _check(
-            driver.cuLibraryEnumerateKernels(1, driver.CUlibrary(int(library)))
-        )
+        libraries = self.executor.jit_module.cuda_library
+        if len(libraries) != 1:
+            raise RuntimeError("Expected one CuTe beam library")
+        library = driver.CUlibrary(int(libraries[0]))
+        if _check(driver.cuLibraryGetKernelCount(library)) != 1:
+            raise RuntimeError("Expected one kernel in the CuTe beam library")
+        (handle,) = _check(driver.cuLibraryEnumerateKernels(1, library))
         self.function = _check(driver.cuKernelGetFunction(handle))
         resident = _check(
             driver.cuOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -291,12 +343,35 @@ class _BeamKernel:
 
 
 @cache
+def _check_grid_workspace(device):
+    """Check the cooperative launch ABI once, before dereferencing the barrier.
+
+    All CTAs must see the same non-null, word-aligned workspace. This checks
+    the register convention without reading an untrusted device address.
+    """
+    probe = _BeamKernel(_GridWorkspaceProbe().addresses, 1, device, 0)
+    addresses = torch.empty(4, dtype=torch.int64, device=device)
+    probe.launch([addresses.data_ptr()], (2, 2))
+    values = addresses.tolist()
+    return values[0] > 4 and values[0] % 4 == 0 and len(set(values)) == 1
+
+
+@cache
 def compile_beam(kernel, count, device, min_blocks_per_mp=0):
     """Only a pre-launch rejection is safe to retry with the original selector."""
     try:
         with torch.cuda.device(device):
+            if not _check_grid_workspace(device):
+                raise RuntimeError("Incompatible CUDA cooperative grid workspace")
             return _BeamKernel(kernel, count, device, min_blocks_per_mp)
-    except (DSLBaseError, RuntimeError, OSError, AttributeError) as exc:
+    except (
+        DSLBaseError,
+        RuntimeError,
+        OSError,
+        AttributeError,
+        ValueError,
+        TypeError,
+    ) as exc:
         logger.warning(
             "Failed to compile CuTe beam selector %s: %s", kernel, exc, exc_info=True
         )

@@ -55,7 +55,14 @@ def _block_reduce(x, warp, add: cutlass.Constexpr):
 
 @cute.jit
 def native_norm(
-    row, vocab, warp, partial, maxima, vec: cutlass.Constexpr, pack: cutlass.Constexpr
+    row,
+    vocab,
+    warp,
+    partial,
+    maxima,
+    vec: cutlass.Constexpr,
+    pack: cutlass.Constexpr,
+    partial_vector: cutlass.Constexpr,
 ):
     """Stream the original logits in blocks of 16K. Keep tile maxima in keys."""
     t = cute.arch.thread_idx()[0]
@@ -69,9 +76,9 @@ def native_norm(
         # dynamic loop here also unrolls the loads but slows native decode.
         for i in cutlass.range_constexpr(64 // vec):
             col = base + (i * 256 + t) * vec
-            if col < vocab:
+            if col + vec <= vocab:
                 if const_expr(vec > 1):
-                    # The admission check and V % 16 guarantee aligned rows.
+                    # Probe and admission check row alignment.
                     src = cute.make_ptr(
                         row.element_type,
                         (row.iterator + col).toint(),
@@ -85,6 +92,9 @@ def native_norm(
             else:
                 for j in cutlass.range_constexpr(vec):
                     x[i * vec + j] = row.element_type(-math.inf)
+                    if const_expr(partial_vector):  # noqa: SIM102
+                        if col + j < vocab:
+                            x[i * vec + j] = row[col + j]
 
             # fmax ignores individual NaNs, including the first element.
             part = Float32(-math.inf)
@@ -172,22 +182,25 @@ def raw_norm(stats, tiles, mode):
 class VocabNormProbe:
     """Use the same specialization as selection, on calibration rows only."""
 
-    def __init__(self, dtype, vec: int, pack: int):
+    def __init__(self, dtype, vec: int, pack: int, partial_vector: bool):
         self.dtype = dtype
         self.vec = vec
         self.pack = pack
+        self.partial_vector = partial_vector
 
     @cute.kernel
     def native(self, params: tuple):
         row = cute.arch.block_idx()[0]
         vocab = Int32(params[2])
         logits = view(
-            params[0] + Int64(row) * Int64(vocab) * (self.dtype.width // 8), self.dtype
+            params[0] + Int64(row) * params[3] * (self.dtype.width // 8), self.dtype
         )
         out = view(params[1], Float32)
         smem = cutlass.memory.SmemAllocator()
         warp = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
-        m, s = native_norm(logits, vocab, warp, None, None, self.vec, self.pack)
+        m, s = native_norm(
+            logits, vocab, warp, None, None, self.vec, self.pack, self.partial_vector
+        )
         if cute.arch.thread_idx()[0] == 0:
             out[row * 2] = m
             out[row * 2 + 1] = s

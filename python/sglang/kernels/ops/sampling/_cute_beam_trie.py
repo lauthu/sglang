@@ -19,6 +19,8 @@ from sglang.kernels.ops.sampling._cute_beam import (
     view,
 )
 from sglang.kernels.ops.sampling._cute_beam_radix import (
+    BINS,
+    BLOCK,
     STATE_SIZE,
     add_hist,
     decode,
@@ -26,12 +28,11 @@ from sglang.kernels.ops.sampling._cute_beam_radix import (
     reset_hist,
     segment_sync,
     select_topk,
+    shfl_up_add_scan_i32,
     sortable,
 )
 from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
 
-_BLOCK = 256
-_BINS = 2048
 _DECODE_BASE = 25
 _DECODE_STRIDE = 8
 _ROOT_BASE = 15
@@ -51,8 +52,8 @@ def _rank(winners, kept, width, order, limit: cutlass.Constexpr):
     dest = Int32(-1)
     mine = Uint64(0)
     if bx * 32 < kept:
-        for j in cutlass.range_constexpr(limit // _BLOCK):
-            i = t + j * _BLOCK
+        for j in cutlass.range_constexpr(limit // BLOCK):
+            i = t + j * BLOCK
             v = Uint64(0)
             if i < kept:
                 v = Uint64(winners[i])
@@ -103,22 +104,73 @@ def _padding_slot(slots, start, degree, j):
     return lo + j
 
 
+@cute.jit
+def _raw_key(z, i):
+    # Children are in physical slot order and a row has at most 8192.
+    return (Uint64(sortable(z)) << Uint64(16)) | Uint64(65535 - i)
+
+
+@cute.jit
+def _local_cutoff(logits, row_start, children, start, degree, width, hist, aux):
+    """Find a parent's raw-logit top-W cutoff before FP32 subtraction.
+
+    A smaller logit can tie a larger one after normalization. At the local
+    boundary that would admit a child the original per-row topk discarded.
+    Use the unused second half of the CTA's ranking buffer for an 8-bit
+    radix pass. Stop as soon as a prefix selects exactly W children.
+    """
+    t = cute.arch.thread_idx()[0]
+    cutoff = Uint64(0)
+    shift = Int32(40)
+    need = width
+    while shift >= 0:
+        hist[BINS + t] = Int32(0)
+        cute.arch.sync_threads()
+        mask = ~Uint64(0) << Uint64(shift + 8)
+        for i in cutlass.range(t, degree, BLOCK):
+            key = _raw_key(logits[row_start + children[start + i]], i)
+            if (key & mask) == cutoff:
+                digit = Int32(key >> Uint64(shift)) & 255
+                add_hist(hist, BINS + 255 - digit)
+        cute.arch.sync_threads()
+
+        count = hist[BINS + t]
+        inclusive = shfl_up_add_scan_i32(count)
+        if t % 32 == 31:
+            aux[t // 32] = inclusive
+        cute.arch.sync_threads()
+        for j in cutlass.range_constexpr(8):
+            if t // 32 > j:
+                inclusive += aux[j]
+        before = inclusive - count
+        if (before < need) & (need <= inclusive):
+            aux[8] = 255 - t
+            aux[9] = need - before
+            aux[10] = count
+        cute.arch.sync_threads()
+        cutoff = cutoff | (Uint64(aux[8]) << Uint64(shift))
+        need = aux[9]
+        shift = Int32(cutlass.select_(need == aux[10], -1, shift - 8))
+    return cutoff
+
+
 class TrieDecode:
     """D1 always remaps one KV slot. Final D2 uses dense or CSR children."""
 
     NUM_PARAMS = _DECODE_BASE + _DECODE_STRIDE * MAX_GROUPS
 
-    def __init__(self, final: bool, sparse: bool):
+    def __init__(self, final: bool, sparse: bool, truncate: bool = False):
         self.final = final
         self.sparse = sparse
+        self.truncate = truncate
 
     @cute.kernel
     def single_trie_kernel(self, params: tuple):
         t = cute.arch.thread_idx()[0]
         bx, group, _ = cute.arch.block_idx()
         blocks = cute.arch.grid_dim()[0]
-        first = bx * _BLOCK + t
-        stride = blocks * _BLOCK
+        first = bx * BLOCK + t
+        stride = blocks * BLOCK
 
         logits = view(params[0], Float32)
         stats = view(params[1], Float32)
@@ -153,12 +205,12 @@ class TrieDecode:
         kv_start = group_arg(params, _DECODE_BASE + 6, _DECODE_STRIDE, group)
         offset = Int32(group_arg(params, _DECODE_BASE + 7, _DECODE_STRIDE, group))
         state = view(params[14] + Int64(group * STATE_SIZE * 4), Int32)
-        winners = view(params[15] + Int64(group * _BINS * 8), Uint64)
+        winners = view(params[15] + Int64(group * BINS * 8), Uint64)
         keys = view(params[16] + Int64(offset * key_stride) * Int64(8), Uint64)
         codes = view(params[17] + Int64(offset * row_stride) * Int64(4), Int32)
 
         smem = cutlass.memory.SmemAllocator()
-        order = smem.allocate_tensor(Uint64, cute.make_layout(_BINS), byte_alignment=16)
+        order = smem.allocate_tensor(Uint64, cute.make_layout(BINS), byte_alignment=16)
         hist = cute.recast_tensor(order, Int32)
         warp = smem.allocate_tensor(Float32, cute.make_layout(16), byte_alignment=8)
         aux = smem.allocate_tensor(Int32, cute.make_layout(11), byte_alignment=4)
@@ -190,7 +242,13 @@ class TrieDecode:
                     old_kv[offset + row] = table[kv_rows[row] * pitch + kv_start]
             mx, lse = reduce_row(stats, src * tiles, warp, mode, tiles)
             pos = base[0]
-            for i in cutlass.range(t, count, _BLOCK):
+            cutoff = Uint64(0)
+            if const_expr(self.truncate):  # noqa: SIM102
+                if (degree > width) & (prior != Float32(-math.inf)):
+                    cutoff = _local_cutoff(
+                        logits, src * c, children, start, degree, width, hist, aux
+                    )
+            for i in cutlass.range(t, count, BLOCK):
                 key = neg
                 slot = Int32(0)
                 code = Int32(0)
@@ -201,8 +259,11 @@ class TrieDecode:
                     else:
                         slot = code
                     z = logits[src * c + code]
-                    if prior != Float32(-math.inf):
+                    if (prior != Float32(-math.inf)) & (z != Float32(-math.inf)):
                         key = sortable(add_rn(prior, sub_rn(sub_rn(z, mx), lse)))
+                        if const_expr(self.truncate):  # noqa: SIM102
+                            if _raw_key(z, i) < cutoff:
+                                key = neg
                     if const_expr(self.sparse):
                         code = Int32(
                             cutlass.select_(
@@ -226,7 +287,7 @@ class TrieDecode:
         kept, phase = select_topk(
             keys, winners, state, Int32(-1), width, hist, aux, phase
         )
-        rank, key, flat = _rank(winners, kept, width, order, _BINS)
+        rank, key, flat = _rank(winners, kept, width, order, BINS)
         if rank >= 0:
             row = flat // row_stride
             dest = offset + rank
@@ -336,8 +397,8 @@ class TriePrefill:
         t = cute.arch.thread_idx()[0]
         bx, group, _ = cute.arch.block_idx()
         blocks = cute.arch.grid_dim()[0]
-        first = bx * _BLOCK + t
-        stride = blocks * _BLOCK
+        first = bx * BLOCK + t
+        stride = blocks * BLOCK
         cum = view(group_arg(params, _ROOT_BASE, _ROOT_STRIDE, group), Float32)
         leader = Int32(group_arg(params, _ROOT_BASE + 1, _ROOT_STRIDE, group))
         width = Int32(group_arg(params, _ROOT_BASE + 2, _ROOT_STRIDE, group))
@@ -354,16 +415,16 @@ class TriePrefill:
         scores = view(params[5], Float32)
         prefix = params[6]
         state = view(params[7] + Int64(group * STATE_SIZE * 4), Int32)
-        winners = view(params[8] + Int64(group * _BINS * 8), Uint64)
+        winners = view(params[8] + Int64(group * BINS * 8), Uint64)
         keys = view(params[9] + Int64(group * c * 8), Uint64)
-        partial = view(params[10] + Int64(group * 2 * _BLOCK * 4), Float32)
+        partial = view(params[10] + Int64(group * 2 * BLOCK * 4), Float32)
 
         smem = cutlass.memory.SmemAllocator()
-        order = smem.allocate_tensor(Uint64, cute.make_layout(_BINS), byte_alignment=16)
+        order = smem.allocate_tensor(Uint64, cute.make_layout(BINS), byte_alignment=16)
         hist = cute.recast_tensor(order, Int32)
         warp = smem.allocate_tensor(Float32, cute.make_layout(16), byte_alignment=8)
         scratch = smem.allocate_tensor(
-            Float32, cute.make_layout(_BLOCK), byte_alignment=4
+            Float32, cute.make_layout(BLOCK), byte_alignment=4
         )
         aux = smem.allocate_tensor(Int32, cute.make_layout(11), byte_alignment=4)
         best = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
@@ -371,7 +432,7 @@ class TriePrefill:
         target = min(width, c)
         n = max(target, valid)
         neg = sortable(Float32(-math.inf))
-        if n > _BINS:
+        if n > BINS:
             for i in cutlass.range(first, STATE_SIZE, stride):
                 state[i] = Int32(0)
             reset_hist(hist)
@@ -383,7 +444,7 @@ class TriePrefill:
             if i < valid:
                 key = sortable(row[token_start + code])
             packed = _pack(key, code)
-            if n <= _BINS:
+            if n <= BINS:
                 winners[i] = packed
             else:
                 keys[i] = packed
@@ -414,12 +475,12 @@ class TriePrefill:
         if bx < parts:
             lane = bx * 512 + t
             a = _partial(row, columns, shift, lane, parts * 512)
-            b = _partial(row, columns, shift, lane + _BLOCK, parts * 512)
+            b = _partial(row, columns, shift, lane + BLOCK, parts * 512)
             value = _block_sum(add_rn(a, b), scratch)
             if t == 0:
-                partial[_BLOCK + bx] = value
+                partial[BLOCK + bx] = value
         kept = n
-        if n > _BINS:
+        if n > BINS:
             publish(hist, state)
             kept, phase = select_topk(
                 keys, winners, state, n, target, hist, aux, phase, min_pass=1
@@ -428,7 +489,7 @@ class TriePrefill:
             phase = segment_sync(state, phase)
         piece = Float32(0)
         if t < parts:
-            piece = partial[_BLOCK + t]
+            piece = partial[BLOCK + t]
         total = _block_sum(piece, scratch)
         if t == 0:
             warp[0] = add_rn(cute.math.log(total, fastmath=False), shift)
@@ -440,7 +501,7 @@ class TriePrefill:
         if kept <= 256:
             rank, key, slot = _rank(winners, kept, target, order, 256)
         else:
-            rank, key, slot = _rank(winners, kept, target, order, _BINS)
+            rank, key, slot = _rank(winners, kept, target, order, BINS)
         if rank >= 0:
             prior = cum[0]
             score = Float32(-math.inf)
@@ -462,7 +523,7 @@ class TriePrefill:
             # Only the block containing rank zero needs to pad W > C.
             cute.arch.sync_threads()
             if best[0] >= 0:
-                for i in cutlass.range(target + t, width, _BLOCK):
+                for i in cutlass.range(target + t, width, BLOCK):
                     _write_root(
                         tokens,
                         parents,

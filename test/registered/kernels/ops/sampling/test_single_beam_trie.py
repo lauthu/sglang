@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bitwise comparisons of single-launch trie selection with staged CuTe selection."""
+"""Bitwise checks for cooperative D0, dense D1 and dense or CSR D2."""
 
 import unittest
 from unittest.mock import patch
@@ -12,11 +12,12 @@ from sglang.kernels.ops.sampling._single_beam import supported_arch
 from sglang.kernels.ops.sampling._single_beam_trie import (
     _PREFILL_CALIBRATION,
     build_single_trie_metadata,
+    prepare_trie_decode,
     prepare_trie_prefill,
     try_select_single_trie,
 )
-from sglang.kernels.ops.sampling.mega_beam_select import cutedsl_select_trie_beams
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.beam_selection import reference_trie
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -61,15 +62,15 @@ class TestSingleBeamTrie(CustomTestCase):
         logits = torch.randn((12, vocab_size), device="cuda", generator=gen)
         self.assertTrue(prepare_trie_prefill(logits.device, vocab_size))
         priors = torch.randn(len(widths), device="cuda", generator=gen)
-        args = dict(
-            leader_rows=leaders,
-            beam_widths=widths,
-            depth=0,
-            final=final,
-            codebook_size=c,
-            token_start=start,
-            child_masks=mask,
-        )
+        args = {
+            "leader_rows": leaders,
+            "beam_widths": widths,
+            "depth": 0,
+            "final": final,
+            "codebook_size": c,
+            "token_start": start,
+            "child_masks": mask,
+        }
 
         candidate = dict(
             **args,
@@ -96,7 +97,7 @@ class TestSingleBeamTrie(CustomTestCase):
         def compare(out):
             compact = logits[:, start : start + c].contiguous()
             lse = torch.cat([torch.logsumexp(x, dim=-1) for x in logits.split(1)])
-            ref = cutedsl_select_trie_beams(
+            ref = reference_trie(
                 **args,
                 leader_logits=compact,
                 leader_normalizer=torch.nn.functional.pad(lse[:, None], (1, 0)),
@@ -232,7 +233,7 @@ class TestSingleBeamTrie(CustomTestCase):
         def compare(out):
             self.assertIsNotNone(out)
             norm = merge_tile_stats(stats, pack_tile_max=False)
-            ref = cutedsl_select_trie_beams(
+            ref = reference_trie(
                 **args,
                 leader_normalizer=norm[:leaders],
                 tail_normalizer=norm[leaders:],
@@ -314,6 +315,108 @@ class TestSingleBeamTrie(CustomTestCase):
         prior.zero_()
         z.fill_(-torch.inf)
         replay()
+        # A fully masked parent has max = -inf. Its log probability must
+        # stay -inf even when the row subtraction would produce NaN.
+        pairs[leader_rows[0], :, 0] = -torch.inf
+        pairs[leader_rows[0], :, 1] = 0
+        z[tail_starts[0] + leaders].zero_()
+        replay()
+
+    def test_raw_cutoff_before_rounded_ties(self):
+        # A larger raw logit can tie a smaller one after subtracting the
+        # row max. The original per-row topk already discarded the smaller
+        # value. Global ranking must not reintroduce it by flat index.
+        w, c = 64, 512
+        device = torch.device("cuda", torch.cuda.current_device())
+        z = torch.zeros((w, c), device=device)
+        prior = torch.full((w,), -torch.inf, device=device)
+        prior[0] = 0
+        pairs = torch.zeros((w, 1187, 2), device=device)
+        pairs[:, :, 0] = -torch.inf
+        pairs[:, 0, 0] = 10
+        pairs[:, 0, 1] = 1
+        stats = pairs.view(torch.int64).squeeze(-1)
+        for depth, sparse in ((1, False), (2, False), (2, True)):
+            with self.subTest(depth=depth, sparse=sparse):
+                final = depth == 2
+                mask, csr = None, None
+                z[0, :65] = torch.arange(65, device=device) * 2**-29
+                expected = list(range(1, 65))
+                if sparse:
+                    # A repeated child leaves a gap in the physical slots.
+                    # The last valid child occupies physical slot 16382.
+                    # Its compact index is only 64 after deduplication.
+                    slots = 16383
+                    csr = (
+                        torch.zeros(1, device=device, dtype=torch.int32),
+                        torch.tensor([0, slots], device=device, dtype=torch.int32),
+                        torch.arange(65 - slots, 65, device=device).clamp_min(0),
+                        slots,
+                    )
+                    self.assertIsNone(
+                        build_single_trie_metadata(
+                            codebook_size=c,
+                            child_masks=None,
+                            sparse_csr=(*csr[:3], slots + 1),
+                        )
+                    )
+                else:
+                    # The dense D2 mask is 128 MiB but its index is tiny.
+                    mask = torch.zeros((c**depth, c), device=device, dtype=torch.bool)
+                    if final:
+                        # A tie spanning two CTA iterations must retain all
+                        # three larger logits and use index order for the rest.
+                        mask[0] = True
+                        z[0] = 2**-29
+                        z[0, -3:] = 2**-28
+                        expected = [*range(w - 3), *range(c - 3, c)]
+                    else:
+                        mask[0, :65] = True
+                meta = build_single_trie_metadata(
+                    codebook_size=c, child_masks=mask, sparse_csr=csr
+                )
+                self.assertIsNotNone(meta)
+                self.assertTrue(
+                    prepare_trie_decode(
+                        device,
+                        final=final,
+                        sparse=sparse,
+                        max_degree=meta.max_degree,
+                        width=w,
+                    )
+                )
+                table = torch.arange(w, device=device, dtype=torch.int32).view(w, 1)
+                out = try_select_single_trie(
+                    metadata=meta,
+                    leader_logits=z[:1],
+                    tail_logits=z[1:],
+                    leader_tile_stats=stats[:1],
+                    tail_tile_stats=stats[1:],
+                    leader_rows=[0],
+                    tail_starts=[0],
+                    beam_widths=[w],
+                    prefix_codes=torch.zeros(
+                        (w, depth), device=device, dtype=torch.long
+                    ),
+                    cum_logprobs=prior,
+                    depth=depth,
+                    final=final,
+                    codebook_size=c,
+                    token_start=32000,
+                    child_masks=mask,
+                    sparse_csr=csr,
+                    req_to_token=None if final else table,
+                    kv_rows=None if final else torch.arange(w, device=device),
+                    kv_starts=None if final else [0],
+                    kv_len=0 if final else 1,
+                    prepared_only=True,
+                )
+                self.assertIsNotNone(out)
+                self.assertEqual((out.tokens - 32000).tolist(), expected)
+                self.assertEqual(out.parent_idx.tolist(), [0] * w)
+                self.assertEqual(out.cum_logprobs.tolist(), [-10.0] * w)
+                if not final:
+                    self.assertEqual(table.flatten().tolist(), [0] * w)
 
     def test_dense_d1_remap(self):
         self._check(1, [2000], 8192)

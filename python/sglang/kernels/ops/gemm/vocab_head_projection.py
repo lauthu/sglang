@@ -83,6 +83,7 @@ def fused_vocab_head_project(
     out_dtype = torch.float32 if has_softcap else torch.bfloat16
     if (
         out_logits is not None
+        and out_logits.device == hidden_states.device
         and out_logits.dtype == out_dtype
         and out_logits.shape == (num_rows, vocab_size)
         and out_logits.is_contiguous()

@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.beam_search import shared_context_attention
-from sglang.srt.beam_search.mega_selection import mega_selection_enabled
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
 from sglang.srt.environ import envs
@@ -57,9 +56,7 @@ def asks_logits_in_lm_head_dtype(
     logits, and the selection of a model without a trie reads them in any dtype."""
     return (
         runs_shared_context_attention
-        and (
-            envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get() or mega_selection_enabled()
-        )
+        and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
         and get_beam_trie_config(model_config) is None
     )
 

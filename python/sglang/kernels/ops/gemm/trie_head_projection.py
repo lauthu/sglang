@@ -50,8 +50,8 @@ from quack.epilogue.ops import (
 )
 from quack.utils import f32x2_to_i64, i64_to_f32x2
 
-# quack-kernels 0.6.4 launches SM120 GEMMs with PDL without waiting on the prior
-# grid (0.6.5 adds the wait); disable PDL until quack >= 0.6.5 is pinned.
+# Preserve the validated SM120 launch order. QuACK 0.6.5 adds the grid
+# wait, but enabling PDL here also changes scheduling of the consumer.
 _SM120_POST_INIT_ATTRS = (("use_pdl", False),)
 LM_HEAD_TILE_M = 128
 LM_HEAD_TILE_N = 128
@@ -319,6 +319,7 @@ def lm_head_gemm_supported_base(
         or torch.version.hip is not None
         or hidden_states.ndim != 2
         or weight.ndim != 2
+        or weight.device != hidden_states.device
         or hidden_states.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
         or not hidden_states.is_contiguous()
@@ -555,6 +556,7 @@ def fused_trie_head_projection_supported(
     """Whether CuTe-DSL fused trie projection covers this call on SM90/SM100/SM120."""
     return (
         depths.ndim == 1
+        and depths.device == hidden_states.device
         and depths.dtype == torch.int64
         and depths.is_contiguous()
         and depths.shape[0] == hidden_states.shape[0]

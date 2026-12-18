@@ -14,18 +14,10 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32, Uint64, const_expr
+from cutlass import Float32, Int32, Uint32, Uint64, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from sglang.kernels.ops.sampling.cutedsl_radix_topk import (
-    _asm,
-    fp32_to_sortable_u32,
-    shfl_up_add_scan_i32,
-    sortable_u32_to_fp32,
-)
-
-sortable = fp32_to_sortable_u32
-decode = sortable_u32_to_fp32
+from sglang.kernels.ops.sampling._cute_beam import _asm, _grid_barrier_address
 
 BLOCK = 256
 BINS = 2048
@@ -34,16 +26,51 @@ STATE_SIZE = 4 + 6 * BINS
 
 
 @dsl_user_op
-def _grid_barrier_address(*, loc=None, ip=None) -> Int64:
-    # CUDA cooperative_groups/details/driver_abi.h defines the grid workspace
-    # as {size, barrier}, with its address in envreg1 (high) and envreg2 (low).
-    return Int64(
+def sortable(v: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
         _asm(
-            T.i64(),
-            "{ .reg .u32 lo, hi; mov.u32 lo, %envreg2; mov.u32 hi, %envreg1; "
-            "mov.b64 $0, {lo, hi}; add.u64 $0, $0, 4; }",
-            "=l",
-            [],
+            T.i32(),
+            "{ .reg .b32 b; .reg .pred p; mov.b32 b, $1; setp.lt.s32 p, b, 0; @p not.b32 $0, b; @!p or.b32 $0, b, 0x80000000; }",
+            "=r,f",
+            [Float32(v).ir_value(loc=loc, ip=ip)],
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def decode(k: Uint32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            "{ .reg .b32 b; .reg .pred p; setp.lt.s32 p, $1, 0; @p and.b32 b, $1, 0x7fffffff; @!p not.b32 b, $1; mov.b32 $0, b; }",
+            "=f,r",
+            [Uint32(k).ir_value(loc=loc, ip=ip)],
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def shfl_up_add_scan_i32(val: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(
+            T.i32(),
+            "{\n"
+            "  .reg .s32 acc, tmp;\n"
+            "  .reg .pred p;\n"
+            "  mov.s32 acc, $1;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 1, 0, 0xffffffff;  @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 2, 0, 0xffffffff;  @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 4, 0, 0xffffffff;  @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 8, 0, 0xffffffff;  @p add.s32 acc, acc, tmp;\n"
+            "  shfl.sync.up.b32 tmp|p, acc, 16, 0, 0xffffffff; @p add.s32 acc, acc, tmp;\n"
+            "  mov.s32 $0, acc;\n"
+            "}",
+            "=r,r",
+            [Int32(val).ir_value(loc=loc, ip=ip)],
             loc=loc,
             ip=ip,
         )
@@ -245,7 +272,7 @@ def select_topk(
     if n < 0:
         n = state[0]
 
-    # Native vocabulary search orders by score, parent, raw logit and index.
+    # Vocabulary decode orders by score, parent, raw logit and index.
     # For all other paths the inverted flat index resolves score ties.
     cutoff, need, kept, phase = _refine(
         keys,

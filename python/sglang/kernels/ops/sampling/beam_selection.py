@@ -42,7 +42,7 @@ def _snapshot_selection_kernel(
 
 
 def snapshot_selection(tokens, parents, scores, prefix=None):
-    # Total packed width changes with the number of active groups.
+    # Per-request graphs can replay with different beam widths across requests.
     width = tokens.numel()
     ids = torch.empty((2, width), dtype=tokens.dtype, device=tokens.device)
     owned_scores = torch.empty_like(scores)

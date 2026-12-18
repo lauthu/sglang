@@ -38,10 +38,10 @@ from sglang.kernels.ops.sampling._cute_beam_row_norm import (
     raw_norm,
     raw_tile,
 )
+from sglang.kernels.ops.sampling._cute_beam_row_stats import _TORCH_TO_CUTE_DTYPE
 from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS, NUM_TILES
-from sglang.kernels.ops.sampling.mega_vocab_select import _TORCH_TO_CUTE_DTYPE
 
-_COMMON = 13
+_COMMON = 14
 _STRIDE = 10
 _ARGS = _COMMON + MAX_GROUPS * _STRIDE
 
@@ -171,7 +171,9 @@ def _route_stops(output, keys, aux, counts, stop, nstop, width, limit, vocab, fi
 
 
 class VocabKernel:
-    def __init__(self, dtype, default_vocab, first, native, aligned, device_id):
+    def __init__(
+        self, dtype, default_vocab, first, native, aligned, device_id, partial_vector
+    ):
         self.dtype = _TORCH_TO_CUTE_DTYPE[dtype]
         self.nbytes = self.dtype.width // 8
         self.default_vocab = default_vocab
@@ -179,7 +181,8 @@ class VocabKernel:
         self.native = native
         self.vec = 16 // self.nbytes if aligned else 1
         self.pack = 2 if torch.cuda.get_device_capability(device_id)[0] >= 10 else 1
-        self._probe = VocabNormProbe(self.dtype, self.vec, self.pack)
+        self.partial_vector = partial_vector
+        self._probe = VocabNormProbe(self.dtype, self.vec, self.pack, partial_vector)
         self._compiled = None
 
     def probe(self, logits, out):
@@ -191,11 +194,11 @@ class VocabKernel:
         )
 
     def probe_norm(self, logits, out):
-        fn = compile_beam(self._probe.native, 3, logits.device)
+        fn = compile_beam(self._probe.native, 4, logits.device)
         if fn is None:
             raise RuntimeError("Unable to build vocabulary row calibration")
         fn.launch(
-            [logits.data_ptr(), out.data_ptr(), logits.shape[1]],
+            [logits.data_ptr(), out.data_ptr(), logits.shape[1], logits.stride(0)],
             (len(logits), 1),
             cooperative=False,
         )
@@ -256,6 +259,7 @@ class VocabKernel:
             scores.data_ptr(),
             out.data_ptr() + 16 * n if stops else 0,
             w,
+            logits.stride(0),
         ]
         # Each group may own independent device allocations. Pass their addresses
         # and offsets by value. No GPU-side packing or descriptor copy is needed.
@@ -322,6 +326,9 @@ class VocabKernel:
         if const_expr(self.default_vocab):
             vocab = Int32(NUM_TILES * 128)
             tiles = Int32(NUM_TILES)
+        # Native logits can be a [:, :vocab] view of a padded LM head.
+        # Only address arithmetic uses the pitch. IDs always use logical V.
+        pitch = params[13] if const_expr(self.native) else Int64(vocab)
         target = Int32(cutlass.select_(nstop > 0, 2 * width, width))
         rows = Int32(1) if const_expr(self.first) else width
         tile_count = rows * tiles
@@ -337,7 +344,10 @@ class VocabKernel:
             raw_stats = view(state_addr, Float32)
             state_addr += Int64(tiles) * 8
         state = view(state_addr, Int32)
-        if const_expr(self.native):
+        if const_expr(not self.first):
+            # Original decode takes a raw top-2W per parent before applying
+            # FP32 normalization. Break rounded ties by raw logit in both
+            # radix rounds so an excluded token can never cross that cutoff.
             raw_addr = state_addr + 8 * STATE_SIZE
             values = view(raw_addr, Uint32)
             winning_values = view(raw_addr + Int64(capacity) * 4, Uint32)
@@ -389,12 +399,19 @@ class VocabKernel:
 
                 if const_expr(self.native):
                     logits = view(
-                        params[0] + Int64(input_row) * Int64(vocab) * self.nbytes,
+                        params[0] + Int64(input_row) * pitch * self.nbytes,
                         self.dtype,
                     )
                     maxima = view(scratch + Int64(row * tiles) * 8, Uint64)
                     m, s = native_norm(
-                        logits, vocab, warp, partial, maxima, self.vec, self.pack
+                        logits,
+                        vocab,
+                        warp,
+                        partial,
+                        maxima,
+                        self.vec,
+                        self.pack,
+                        self.partial_vector,
                     )
                 else:
                     stats = view(params[1], Float32)
@@ -409,9 +426,9 @@ class VocabKernel:
                     idx = row * tiles + i
                     if const_expr(self.native):
                         z = decode(Uint32(Uint64(keys[idx]) >> Uint64(32)))
-                        values[idx] = sortable(z)
                     else:
                         z = stats[(stats_offset + Int64(i)) * 2]
+                    values[idx] = sortable(z)
                     uk = _score(z, m, s, prior, self.native)
                     keys[idx] = (Uint64(uk) << Uint64(32)) | Uint64(~Uint32(idx))
                     add_hist(hist, uk >> Uint32(21))
@@ -447,6 +464,7 @@ class VocabKernel:
             leader,
             tail,
             vocab,
+            pitch,
             tiles,
             cum,
             norms,
@@ -518,6 +536,7 @@ class VocabKernel:
         leader,
         tail,
         vocab,
+        pitch,
         tiles,
         cum,
         norms,
@@ -545,7 +564,7 @@ class VocabKernel:
                 row = tile // tiles
                 input_row = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
                 logits = view(
-                    logits_addr + Int64(input_row) * Int64(vocab) * self.nbytes,
+                    logits_addr + Int64(input_row) * pitch * self.nbytes,
                     self.dtype,
                 )
                 m = norms[2 * row]
@@ -561,7 +580,6 @@ class VocabKernel:
                             uk = sortable(z)
                         else:
                             uk = _score(z, m, s, prior, self.native)
-                        if const_expr(self.native):
                             values[dst] = sortable(z)
                         uk = max(uk, Uint32(1))
                         flat = row * vocab + col
