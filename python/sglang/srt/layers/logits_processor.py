@@ -314,6 +314,8 @@ class LogitsProcessorOutput:
     # selection; see beam_search.logits_capture.
     beam: Optional[BeamLogitsCapture] = None
     beam_normalizer: Optional[torch.Tensor] = None
+    # Trie decode packs each tile's FP32 maximum and shifted exp sum into one int64.
+    beam_tile_stats: Optional[torch.Tensor] = None
 
     ## Part 5: Customized Info
     customized_info: Optional[Dict[str, List[Any]]] = None
@@ -857,13 +859,13 @@ class LogitsProcessor(nn.Module):
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
             # Compute logits for both input and sampled tokens.
-            beam_normalizer = None
+            beam_normalizer = beam_tile_stats = None
             if self.beam_trie_output_head is None:
                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 
-                logits, beam_normalizer = beam_trie_logits(
+                logits, beam_normalizer, beam_tile_stats = beam_trie_logits(
                     self, pruned_states, lm_head, logits_metadata
                 )
             sampled_logits = (
@@ -877,6 +879,7 @@ class LogitsProcessor(nn.Module):
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
                 beam_normalizer=beam_normalizer,
+                beam_tile_stats=beam_tile_stats,
             )
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(

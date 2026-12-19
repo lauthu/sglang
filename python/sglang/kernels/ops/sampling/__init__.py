@@ -296,3 +296,17 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
+
+# Cooperative prefill and decode selectors can decline before launch.
+for _kind in ("trie", "vocab"):
+    register_kernel(
+        KernelSpec(
+            op=f"sampling.try_select_single_{_kind}",
+            backend=KernelBackend.CUTE_DSL,
+            target=f"sglang.kernels.ops.sampling._single_beam_{_kind}:try_select_single_{_kind}",
+            capabilities=frozenset(
+                CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+                for sm in ((9, 0), (10, 0), (12, 0))
+            ),
+        )
+    )
