@@ -466,12 +466,12 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         super()._init_replay_attn_metadata(forward_batch, **kwargs)
 
     def _process_output_after_replay(self, output, forward_batch: ForwardBatch):
-        norm, raw = output.beam_normalizer, output.beam_vocab_logits
-        if norm is None and raw is None:
+        norm, stats = output.beam_normalizer, output.beam_tile_stats
+        if norm is None and stats is None:
             return output
         n = self.raw_num_token
         return dataclasses.replace(
             output,
             beam_normalizer=norm[:n] if norm is not None else None,
-            beam_vocab_logits=raw[:n] if raw is not None else None,
+            beam_tile_stats=stats[:n] if stats is not None else None,
         )

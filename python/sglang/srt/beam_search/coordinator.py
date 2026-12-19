@@ -522,14 +522,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return
         capture = logits_output.beam
         mega_selected = self._mega_select_decode(tail, capture, batch.forward_iter)
-        if self.trie_constraint is not None and capture.vocab_logits is not None:
+        if self.trie_constraint is not None and capture.tile_stats is not None:
             if len(mega_selected) < len(tail.entries):
                 # Resolve all declined groups once after the last Mega launch.
                 capture.ensure_normalizers()
             else:
-                # Do not carry an eager full-vocabulary projection into the
-                # next overlap tick through the scheduler's result queue.
-                capture.vocab_logits = None
+                # Release the deferred tile statistics before the next overlap tick.
+                capture.tile_stats = None
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if (

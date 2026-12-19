@@ -10,7 +10,6 @@ import math
 
 import cutlass
 from cutlass import (
-    BFloat16,
     Float32,
     Int32,
     Int64,
@@ -42,11 +41,9 @@ from sglang.kernels.ops.sampling._cute_beam_radix import (
     sortable,
     winner_rank,
 )
-from sglang.kernels.ops.sampling._cute_trie_norm import chunk_norm, merge_norm
 from sglang.kernels.ops.sampling._single_beam import MAX_GROUPS
-from sglang.kernels.ops.sampling._single_trie_norm import TRIE_CHUNK_SIZE
 
-_DECODE_BASE = 28
+_DECODE_BASE = 23
 _DECODE_STRIDE = 8
 _ROOT_BASE = 15
 _ROOT_STRIDE = 4
@@ -104,13 +101,13 @@ def _parent(prefix, row, c, index, final: cutlass.Constexpr, sparse: cutlass.Con
 
 
 @cute.jit
-def _padding_slot(slots, start, degree, j):
-    # Invert the rank of the j-th gap. slots[i] - i counts preceding gaps.
+def _padding_code(children, start, degree, j):
+    # Invert the rank of the j-th gap. children[start + i] - i counts preceding gaps.
     lo = Int32(0)
     hi = degree
     while lo < hi:
         mid = (lo + hi) // 2
-        if slots[start + mid] - mid <= j:
+        if children[start + mid] - mid <= j:
             lo = mid + 1
         else:
             hi = mid
@@ -119,7 +116,7 @@ def _padding_slot(slots, start, degree, j):
 
 @cute.jit
 def _raw_key(z, i):
-    # Children are in physical slot order and a row has at most 8192.
+    # Children are sorted by code and a row has at most 8192.
     return (Uint64(sortable(z)) << Uint64(16)) | Uint64(65535 - i)
 
 
@@ -129,7 +126,8 @@ def _local_cutoff(logits, row_start, children, start, degree, width, hist, aux):
 
     A smaller logit can tie a larger one after normalization. At the local
     boundary that would admit a child the original per-row topk discarded.
-    Use the last 256 bins for an 8-bit radix pass. Stop as soon as a prefix selects exactly W children.
+    Use the last 256 bins for an 8-bit radix pass. Stop as soon as a prefix
+    selects exactly W children.
     """
     t = cute.arch.thread_idx()[0]
     cutoff = Uint64(0)
@@ -166,52 +164,12 @@ def _local_cutoff(logits, row_start, children, start, degree, width, hist, aux):
     return cutoff
 
 
-@cute.jit
-def _normalize_projection(
-    addr, scratch, vocab, width, leader, tail, warp, state, pack: cutlass.Constexpr
-):
-    """Reduce all 8K chunks, then fold them in the original vocabulary order.
-
-    Chunks are independent across CTAs. Chunk-major scratch lets adjacent
-    threads merge adjacent rows. The first barrier also publishes cleared
-    per-request state and the first chunk doubles as the final output.
-    """
-    t = cute.arch.thread_idx()[0]
-    bx = cute.arch.block_idx()[0]
-    blocks = cute.arch.grid_dim()[0]
-    chunks = (vocab - 1) // TRIE_CHUNK_SIZE + 1
-    for i in cutlass.range(bx, width * chunks, blocks):
-        row = i // chunks
-        piece = i - row * chunks
-        src = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
-        start = piece * TRIE_CHUNK_SIZE
-        data = view(addr + (Int64(src) * Int64(vocab) + Int64(start)) * 2, BFloat16)
-        mx, lse = chunk_norm(data, min(TRIE_CHUNK_SIZE, vocab - start), warp, pack)
-        if t == 0:
-            at = (piece * width + row) * 2
-            scratch[at] = mx
-            scratch[at + 1] = lse
-    phase = segment_sync(state, Int32(0))
-    for row in cutlass.range(bx * BLOCK + t, width, blocks * BLOCK):
-        mx = Float32(scratch[row * 2])
-        lse = Float32(scratch[row * 2 + 1])
-        for k in cutlass.range(1, chunks, unroll=3):
-            at = (k * width + row) * 2
-            mx, lse = merge_norm(mx, lse, scratch[at], scratch[at + 1])
-        scratch[row * 2] = mx
-        scratch[row * 2 + 1] = lse
-    return segment_sync(state, phase)
-
-
 class TrieDecode:
     """D1 always remaps one KV slot. Final D2 uses dense or CSR children."""
 
     NUM_PARAMS = _DECODE_BASE + _DECODE_STRIDE * MAX_GROUPS
 
-    def __init__(
-        self, final: bool, sparse: bool, truncate: bool = False, pack: int = 0
-    ):
-        self.pack = pack
+    def __init__(self, final: bool, sparse: bool, truncate: bool = False):
         self.final = final
         self.sparse = sparse
         self.truncate = truncate
@@ -228,23 +186,20 @@ class TrieDecode:
         stats = view(params[1], Float32)
         ptr = view(params[2], Int32)
         children = view(params[3], Int32)
-        slots = view(params[4], Int32)
-        index = view(params[5], Int32)
-        mask = view(params[6], Uint8)
-        table = view(params[7], Int32)
-        tokens = view(params[8], Int64)
-        parents = view(params[9], Int64)
-        scores = view(params[10], Float32)
-        out_prefix = view(params[11], Int64)
-        old_kv = view(params[12], Int32)
-        new_kv = view(params[13], Int32)
-        pitch = params[18]
-        c = Int32(params[19])
-        row_stride = Int32(params[20])
-        key_stride = Int32(params[21])
-        token_start = Int32(params[22])
-        mode = Int32(params[23])
-        columns = Int32(params[24])
+        index = view(params[4], Int32)
+        table = view(params[5], Int32)
+        tokens = view(params[6], Int64)
+        parents = view(params[7], Int64)
+        scores = view(params[8], Float32)
+        out_prefix = view(params[9], Int64)
+        old_kv = view(params[10], Int32)
+        new_kv = view(params[11], Int32)
+        pitch = params[17]
+        c = Int32(params[18])
+        key_stride = Int32(params[19])
+        token_start = Int32(params[20])
+        mode = Int32(params[21])
+        columns = Int32(params[22])
 
         prefix = view(group_arg(params, _DECODE_BASE, _DECODE_STRIDE, group), Int64)
         cum = view(group_arg(params, _DECODE_BASE + 1, _DECODE_STRIDE, group), Float32)
@@ -256,10 +211,11 @@ class TrieDecode:
         tail = Int32(group_arg(params, _DECODE_BASE + 5, _DECODE_STRIDE, group))
         kv_start = group_arg(params, _DECODE_BASE + 6, _DECODE_STRIDE, group)
         offset = Int32(group_arg(params, _DECODE_BASE + 7, _DECODE_STRIDE, group))
-        state = view(params[14] + Int64(group * STATE_SIZE * 4), Int32)
-        winners = view(params[15] + Int64(group * BINS * 8), Uint64)
-        keys = view(params[16] + Int64(offset * key_stride) * Int64(8), Uint64)
-        codes = view(params[17] + Int64(offset * row_stride) * Int64(4), Int32)
+        state = view(params[12] + Int64(group * STATE_SIZE * 4), Int32)
+        winners = view(params[13] + Int64(group * BINS * 8), Uint64)
+        keys = view(params[14] + Int64(offset * key_stride) * 8, Uint64)
+        raw = view(params[15] + Int64(offset * key_stride) * 4, Uint32)
+        raw_winners = view(params[16] + Int64(group * BINS * 4), Uint32)
 
         smem = cutlass.memory.SmemAllocator()
         hist = smem.allocate_tensor(
@@ -269,26 +225,13 @@ class TrieDecode:
         aux = smem.allocate_tensor(Int32, cute.make_layout(11), byte_alignment=4)
         base = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
 
-        raw = None
-        raw_winners = None
-        if const_expr(self.pack > 0):
-            raw = view(params[25] + Int64(offset * key_stride) * 4, Uint32)
-            raw_winners = view(params[26] + Int64(group * BINS * 4), Uint32)
-
         # Reset private state inside the launch so graph replay needs no memset.
         neg = sortable(Float32(-math.inf))
-        lower = min(width, min(c, row_stride))
+        lower = min(width, c)
         for i in cutlass.range(first, STATE_SIZE, stride):
             state[i] = Int32(0)
         reset_hist(hist)
-        if const_expr(self.pack > 0):
-            chunks = (columns - 1) // TRIE_CHUNK_SIZE + 1
-            norms = view(params[27] + Int64(offset * chunks) * 8, Float32)
-            phase = _normalize_projection(
-                params[1], norms, columns, width, leader, tail, warp, state, self.pack
-            )
-        else:
-            phase = segment_sync(state, Int32(0))
+        phase = segment_sync(state, Int32(0))
         for row in cutlass.range(bx, width, blocks):
             src = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
             parent = _parent(prefix, row, c, index, self.final, self.sparse)
@@ -306,11 +249,7 @@ class TrieDecode:
                 )
                 if const_expr(not self.final):
                     old_kv[offset + row] = table[kv_rows[row] * pitch + kv_start]
-            if const_expr(self.pack > 0):
-                mx, lse = norms[row * 2], norms[row * 2 + 1]
-                cute.arch.sync_threads()
-            else:
-                mx, lse = reduce_row(stats, src * columns, warp, mode, columns)
+            mx, lse = reduce_row(stats, src * columns, warp, mode, columns)
             pos = base[0]
             cutoff = Uint64(0)
             if const_expr(self.truncate):  # noqa: SIM102
@@ -321,14 +260,9 @@ class TrieDecode:
             for i in cutlass.range(t, count, BLOCK):
                 key = neg
                 raw_value = neg
-                slot = Int32(0)
                 code = Int32(0)
                 if i < degree:
                     code = children[start + i]
-                    if const_expr(self.sparse and self.pack == 0):
-                        slot = slots[start + i]
-                    else:
-                        slot = code
                     z = logits[src * c + code]
                     raw_value = sortable(z)
                     if (prior != Float32(-math.inf)) & (z != Float32(-math.inf)):
@@ -337,25 +271,12 @@ class TrieDecode:
                             if _raw_key(z, i) < cutoff:
                                 key = neg
                                 raw_value = neg
-                    if const_expr(self.sparse and self.pack == 0):
-                        code = Int32(
-                            cutlass.select_(
-                                z == Float32(-math.inf), children[start], code
-                            )
-                        )
                 else:
-                    if const_expr(self.sparse and self.pack == 0):
-                        slot = _padding_slot(slots, start, degree, i - degree)
-                        if degree > 0:
-                            code = children[start]
-                    else:
-                        slot = _padding_slot(children, start, degree, i - degree)
-                flat = row * row_stride + slot
-                if const_expr(self.sparse and self.pack == 0):
-                    codes[flat] = code
-                keys[pos + i] = _pack(key, flat)
-                if const_expr(self.pack > 0):
-                    raw[pos + i] = raw_value
+                    code = _padding_code(children, start, degree, i - degree)
+                # Both the dense and CSR references rank a C-wide masked row.
+                # Keep the code in the key even when CSR has very few children.
+                keys[pos + i] = _pack(key, row * c + code)
+                raw[pos + i] = raw_value
                 add_hist(hist, Int32(key >> Uint32(21)))
             cute.arch.sync_threads()
         publish(hist, state)
@@ -371,7 +292,7 @@ class TrieDecode:
             2,
             raw,
             raw_winners,
-            row_stride,
+            c,
         )
         # Within a parent the original local top-k precedes normalization.
         # Preserve that order even if distinct logits round to the same score.
@@ -379,34 +300,17 @@ class TrieDecode:
             winner = Uint64(winners[i])
             key = Uint32(winner >> Uint64(32))
             flat = Int32(~Uint32(winner))
-            rank = winner_rank(winners, kept, i, raw_winners, row_stride)
+            rank = winner_rank(winners, kept, i, raw_winners, c)
             if (t % 32 == 0) & (rank < width):
-                row = flat // row_stride
+                row = flat // c
                 dest = offset + rank
-                if const_expr(self.pack > 0):
-                    # The original dense and sparse masks both scatter
-                    # children into a C-wide row before top-k. Keep the
-                    # code in the key, including when C exceeds CSR stride.
-                    code = flat % c
-                    if raw_winners[i] == neg:
-                        parent = _parent(prefix, row, c, index, self.final, self.sparse)
-                        start = ptr[parent]
-                        code = Int32(0)
-                        if start < ptr[parent + 1]:
-                            code = children[start]
-                elif const_expr(self.sparse):
-                    code = codes[flat]
-                else:
-                    code = flat % row_stride
-                    if key == neg:
-                        parent = _parent(prefix, row, c, index, self.final, self.sparse)
-                        if (cum[row] != Float32(-math.inf)) | (
-                            mask[parent * c + code] == Uint8(0)
-                        ):
-                            start = ptr[parent]
-                            code = Int32(0)
-                            if start < ptr[parent + 1]:
-                                code = children[start]
+                code = flat % c
+                if raw_winners[i] == neg:
+                    parent = _parent(prefix, row, c, index, self.final, self.sparse)
+                    start = ptr[parent]
+                    code = Int32(0)
+                    if start < ptr[parent + 1]:
+                        code = children[start]
                 tokens[dest] = Int64(token_start + code)
                 parents[dest] = Int64(row)
                 scores[dest] = decode(key)

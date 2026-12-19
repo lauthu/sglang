@@ -55,12 +55,12 @@ def _single_kernel_enabled(
 ) -> bool:
     if (
         vocab_size is None
+        or not 0 < vocab_size < 2**31
         or not mega_selection_enabled()
         or not 32 < trie_codebook_size <= 8192
     ):
         return False
-    from sglang.kernels.ops.sampling._single_beam import supported_arch
-    from sglang.kernels.ops.sampling._single_trie_norm import supports_trie_norm
+    from sglang.kernels.ops.sampling._single_beam import num_tiles, supported_arch
 
     width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
     if width is not None and not 32 < width <= 2048:
@@ -69,23 +69,25 @@ def _single_kernel_enabled(
     # original rows even if more than MAX_GROUPS requests share a projection.
     if rows is not None and (
         rows < 2
-        or rows * trie_codebook_size >= 2**31
+        or rows * max(trie_codebook_size, num_tiles(vocab_size)) >= 2**31
         or (width is not None and rows % width)
     ):
         return False
-    return supports_trie_norm(vocab_size) and supported_arch()
+    return supported_arch()
 
 
 def _prepare_trie_reduction(
     vocab_size: Optional[int], *, trie_codebook_size: int, device: torch.device
 ) -> bool:
-    """Check both stages of the original full-vocabulary normalizer at startup."""
+    """Match the cooperative tile reduction to the fallback merge at startup."""
     if not _single_kernel_enabled(vocab_size, trie_codebook_size=trie_codebook_size):
         return False
-    from sglang.kernels.ops.sampling._single_trie_norm import prepare_trie_norm
-    from sglang.srt.layers.logsumexp import row_logsumexp
+    from sglang.kernels.ops.sampling._single_beam import get_reduction_mode, num_tiles
 
-    return prepare_trie_norm(device, vocab_size, row_logsumexp)
+    mode = get_reduction_mode(
+        device, pack_tile_max=False, n_tiles=num_tiles(vocab_size)
+    )
+    return mode is not None
 
 
 def defer_mega_merge(
@@ -95,12 +97,17 @@ def defer_mega_merge(
     vocab_size: int,
     trie_codebook_size: int,
 ) -> bool:
-    """Whether the selector can consume the pre-normalization BF16 projection."""
+    """Whether the selector can merge the LM head's online LSE tile statistics."""
+    from sglang.kernels.ops.sampling._single_beam import is_reduction_ready, num_tiles
+
     return (
         hidden.is_cuda
         and metadata.forward_mode.is_decode()
         and _single_kernel_enabled(
             vocab_size, trie_codebook_size=trie_codebook_size, rows=hidden.shape[0]
+        )
+        and is_reduction_ready(
+            hidden.device, pack_tile_max=False, n_tiles=num_tiles(vocab_size)
         )
     )
 
@@ -303,7 +310,6 @@ class MegaBeamSelector(_SegmentedSelector):
                         sparse=masks is None,
                         max_degree=metadata.max_degree,
                         width=envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get(),
-                        retain_logits=True,
                     ):
                         logger.warning("Could not prepare Mega trie depth %d", depth)
                         continue
@@ -535,13 +541,14 @@ def decode_layout(selector, capture: BeamLogitsCapture) -> Optional[bool]:
     shared projection views. Check them once before any KV writes.
     """
     from sglang.kernels.ops.sampling._single_beam import (
+        num_tiles,
         projection_pair,
     )
 
     leader, tail = capture.leader_logits, capture.tail_logits
     if tail is None or leader.ndim != 2 or tail.ndim != 2 or not leader.is_cuda:
         return None
-    raw = capture.vocab_logits
+    stats = capture.tile_stats
     vocab = selector._vocab_size
     if vocab is None:
         return None
@@ -553,7 +560,7 @@ def decode_layout(selector, capture: BeamLogitsCapture) -> Optional[bool]:
         )
 
         if (
-            raw is not None
+            stats is not None
             or capture.leader_normalizer is not None
             or leader.dtype not in selector._native_dtypes
             or not native_layout_ready(leader)
@@ -566,12 +573,11 @@ def decode_layout(selector, capture: BeamLogitsCapture) -> Optional[bool]:
         columns = selector._trie.config.codebook_size
         dtype = torch.float32
     if not native and (
-        raw is None
-        or raw.shape != (rows, vocab)
-        or raw.dtype != torch.bfloat16
-        or raw.device != leader.device
-        or not raw.is_contiguous()
-        or raw.data_ptr() % 16
+        stats is None
+        or stats.shape != (rows, num_tiles(vocab))
+        or stats.dtype != torch.int64
+        or stats.device != leader.device
+        or not stats.is_contiguous()
     ):
         return None
     if (
@@ -599,7 +605,9 @@ def try_mega_decode(
     if native_decode:
         projection = dict(native_decode=True)
     else:
-        projection = dict(vocab_logits=capture.vocab_logits)
+        n = capture.leader_logits.shape[0]
+        stats = capture.tile_stats
+        projection = dict(leader_tile_stats=stats[:n], tail_tile_stats=stats[n:])
     remaps = step.kv_len > 0 and not step.final
     selected = selector.try_select(
         step,

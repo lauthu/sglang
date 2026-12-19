@@ -11,20 +11,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Fused BF16 LM-head projection with online full-vocabulary LSE and SID extraction.
+"""Fused BF16 LM-head projection for trie beam search on SM90, SM100 and SM120.
 
-Stage 1 of Two-Stage MegaBeamSelection for trie-constrained beam search
-(`gemm.fused_trie_head_project` on SM90, SM100, and SM120). Computes in a single
-LM-head pass. By default, without materializing full-vocabulary logits:
-- FP32 MMA accumulation rounded to BF16 (matching `_project_lm_head`), optional
-  `logit_scale` (matching BF16 `Tensor.mul_`) and `final_logit_softcapping` in FP32;
-- active-depth SID codebook logits `[rows, codebook_size]` in FP32;
-- per-row full-vocabulary normalizer `[rows, 2]` as `(row_max, row_log_sum)` in FP32,
-  merged from per-N-tile online LSE partials via a CuTe-DSL reduction kernel.
-
-For original-order normalization, retain the BF16 output alongside the active
-SID extraction instead. A shifted tile sum loses the information needed to
-reproduce the original 8192-column FP32 reduction in the selector.
+One GEMM extracts the active SID codebook and computes online full-vocabulary
+LSE statistics without writing the full logits. Its epilogue rounds the FP32
+accumulator to BF16, applies optional BF16 scaling and FP32 softcapping, then
+uses the same values for both outputs. Merging the tile statistics can round
+differently from reducing the original 8192-column chunks.
 """
 
 from __future__ import annotations
@@ -141,12 +134,10 @@ def build_lm_head_epilogue_mod(
     has_softcap: bool,
     check_oob: bool,
     extra_ops: Tuple[object, ...] = (),
-    online_lse: bool = True,
 ):
     """Builds a `@gemm_epilogue` module applying BF16 rounding + optional scale/softcap."""
-    if online_lse:
-        outs = {"tile_stats": _TileLsePair("tile_stats", check_oob=check_oob), **outs}
-        out_keys = (*out_keys, "tile_stats")
+    outs = {"tile_stats": _TileLsePair("tile_stats", check_oob=check_oob), **outs}
+    out_keys = (*out_keys, "tile_stats")
     ops = {}
     if has_scale:
         ops["logit_scale"] = Scalar("logit_scale", Float32)
@@ -352,7 +343,7 @@ def launch_lm_head_gemm(
     *,
     logit_scale: Optional[float],
     softcap: Optional[float],
-    retain_logits: bool = False,
+    static_sm90: bool = False,
 ) -> None:
     if logit_scale is not None and logit_scale != 1.0:
         epi_args["logit_scale"] = float(logit_scale)
@@ -361,8 +352,9 @@ def launch_lm_head_gemm(
         epi_args["softcap"] = float(softcap)
 
     major, _ = torch.cuda.get_device_capability(hidden_states.device)
-    # Avoid a semaphore fill kernel on the two-stage SM90 path.
-    static_schedule = retain_logits and major == 9
+    # Deferred trie selection on SM90 uses a static schedule to avoid
+    # capturing a separate counter initialization kernel before the GEMM.
+    static_schedule = major == 9 and static_sm90
     # The SM90 dynamic scheduler mutates this work counter. A launch-local
     # allocation keeps overlapping streams and separately captured graphs
     # independent, with the zero initialization captured alongside the GEMM.
@@ -374,15 +366,7 @@ def launch_lm_head_gemm(
     post_attrs = _SM120_POST_INIT_ATTRS if major == 12 else ()
     # SM10x 2-CTA tcgen05 splits tile_M=256 across cluster_M=2 (128 CTA-local rows).
     tile_m = 256 if major == 10 else LM_HEAD_TILE_M
-    cluster_m = 2 if major == 10 else 1
-    tile_n = LM_HEAD_TILE_N
-    if retain_logits:
-        # The retained output has no per-tile LSE layout constraint. Wider
-        # N tiles reuse hidden rows. Hopper also shares weights across M.
-        if major == 9:
-            tile_n, cluster_m = 192, 2
-        elif major == 10:
-            tile_n = 256
+    cluster_m = 2 if major == 10 or static_schedule else 1
     pingpong = major != 10
 
     mod.gemm(
@@ -392,7 +376,7 @@ def launch_lm_head_gemm(
         None,
         epi_args=epi_args,
         tile_M=tile_m,
-        tile_N=tile_n,
+        tile_N=LM_HEAD_TILE_N,
         cluster_M=cluster_m,
         cluster_N=1,
         pingpong=pingpong,
@@ -544,7 +528,6 @@ def _build_trie_stage1_mod(
     has_scale: bool,
     has_softcap: bool,
     check_oob: bool,
-    retain_logits: bool,
 ):
     depths_op = ColVecLoad("depths")
     sid_extract_op = ActiveSidExtract(
@@ -557,8 +540,7 @@ def _build_trie_stage1_mod(
     )
     return build_lm_head_epilogue_mod(
         outs={"sid_out": sid_extract_op},
-        out_keys=("sid_out", "D") if retain_logits else ("sid_out",),
-        online_lse=not retain_logits,
+        out_keys=("sid_out",),
         has_scale=has_scale,
         has_softcap=has_softcap,
         check_oob=check_oob,
@@ -595,42 +577,20 @@ def fused_trie_head_project(
     logit_scale: Optional[float] = None,
     softcap: Optional[float] = None,
     defer_merge: bool = False,
-    retain_logits: bool = False,
-    logits_buffer: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return SID logits [M, C] and the full-vocabulary normalizer [M, 2].
 
-    With defer_merge, return packed int64 (max, shifted exp sum) per tile
-    instead of the normalizer so selection can perform the row reduction.
-    With retain_logits and defer_merge, the second output is BF16 [M,V] for
-    the original per-chunk logsumexp reduction inside the selection kernel.
+    With defer_merge, the cooperative selector consumes [M, ceil(V / 128)]
+    int64 words, each packing an FP32 tile maximum and shifted exponential sum.
     """
     num_rows = hidden_states.shape[0]
     has_scale = logit_scale is not None and logit_scale != 1.0
     has_softcap = softcap is not None and softcap > 0.0
 
-    if retain_logits and (not defer_merge or has_softcap or vocab_size % 16):
-        raise ValueError(
-            "Retained BF16 logits require aligned deferred projection without softcap"
-        )
-    cols = vocab_size if retain_logits else math.ceil(vocab_size / LM_HEAD_TILE_N)
-    if (
-        retain_logits
-        and logits_buffer is not None
-        and logits_buffer.device == hidden_states.device
-        and logits_buffer.dtype == torch.bfloat16
-        and logits_buffer.is_contiguous()
-        and logits_buffer.numel() >= num_rows * cols
-        and logits_buffer.data_ptr() % 16 == 0
-    ):
-        # LM-head weights can be padded. K2 expects a logical vocab stride.
-        payload = logits_buffer.view(-1)[: num_rows * cols].view(num_rows, cols)
-    else:
-        payload = torch.empty(
-            (num_rows, cols),
-            dtype=torch.bfloat16 if retain_logits else torch.int64,
-            device=hidden_states.device,
-        )
+    n_tiles = math.ceil(vocab_size / LM_HEAD_TILE_N)
+    tile_stats = torch.empty(
+        (num_rows, n_tiles), dtype=torch.int64, device=hidden_states.device
+    )
     sid_logits = torch.empty(
         (num_rows, codebook_size), dtype=torch.float32, device=hidden_states.device
     )
@@ -641,22 +601,18 @@ def fused_trie_head_project(
         has_scale,
         has_softcap,
         check_oob=vocab_size % LM_HEAD_TILE_N != 0,
-        retain_logits=retain_logits,
     )
-    args = {"sid_out": sid_logits, "depths": depths}
-    if not retain_logits:
-        args["tile_stats"] = payload
     launch_lm_head_gemm(
         mod,
         hidden_states,
         weight[:vocab_size],
-        payload if retain_logits else None,
-        args,
-        retain_logits=retain_logits,
+        None,
+        {"sid_out": sid_logits, "depths": depths, "tile_stats": tile_stats},
+        static_sm90=defer_merge,
         logit_scale=logit_scale,
         softcap=softcap,
     )
 
     if defer_merge:
-        return sid_logits, payload
-    return sid_logits, merge_tile_stats(payload, pack_tile_max=False)
+        return sid_logits, tile_stats
+    return sid_logits, merge_tile_stats(tile_stats, pack_tile_max=False)

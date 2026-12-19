@@ -124,13 +124,22 @@ def get_reduction_mode(
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
+        from cutlass.base_dsl.common import DSLBaseError
+
         try:
             _MODES[key] = _calibrate(device, pack_tile_max, n_tiles)
-        except (OSError, RuntimeError) as exc:
+        except (DSLBaseError, ImportError, OSError, RuntimeError) as exc:
             # Calibration only touches temporary tensors, never a live KV table.
             logger.warning("Could not calibrate beam reduction for %s: %s", key, exc)
             _MODES[key] = None
     return _MODES[key]
+
+
+def is_reduction_ready(
+    device: torch.device, *, pack_tile_max: bool, n_tiles: int
+) -> bool:
+    """Check the startup calibration without launching a probe on the forward path."""
+    return _MODES.get((device, n_tiles, pack_tile_max)) is not None
 
 
 def valid(tensor, device, dtype, shape) -> bool:

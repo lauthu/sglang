@@ -43,7 +43,6 @@ from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint, _SparseLe
 from sglang.srt.beam_search.trie_output_head import (
     BeamTrieOutputHead,
     compute_beam_trie_logits,
-    normalize_trie_logits,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import (
@@ -368,18 +367,25 @@ class TestMegaSelection(CustomTestCase):
         group.beam_width = 1024
         self.assertTrue(vocab.can_fuse_prefill(group))
 
-    def test_trie_chunk_reduction_preserves_parent_order(self):
+    def test_trie_projection_preserves_parent_order(self):
         if torch.cuda.get_device_capability() != (12, 0):
             self.skipTest("The compact BF16 projection fix targets SM120")
 
-        from sglang.kernels.ops.sampling._single_trie_norm import prepare_trie_norm
-        from sglang.srt.layers.logsumexp import row_logsumexp
+        from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
+        from sglang.kernels.ops.sampling._single_beam import (
+            get_reduction_mode,
+            num_tiles,
+        )
 
         # Four width-256 requests. Only a non-SID logit differs between
         # parents. Rounding 256 + 1 to BF16 mid-reduction gives 12 instead
         # of 13 after cancellation, reversing the normalized SID ranking.
         hidden = torch.zeros((1024, HIDDEN), dtype=torch.bfloat16, device="cuda")
-        self.assertTrue(prepare_trie_norm(hidden.device, VOCAB, row_logsumexp))
+        self.assertIsNotNone(
+            get_reduction_mode(
+                hidden.device, pack_tile_max=False, n_tiles=num_tiles(VOCAB)
+            )
+        )
         hidden[0, 0], hidden[0, 1], hidden[0, -1] = 1, 1, 1
         hidden[1, 2] = 1
         weight = hidden.new_zeros((VOCAB, HIDDEN))
@@ -411,17 +417,24 @@ class TestMegaSelection(CustomTestCase):
                     out = compute_beam_trie_logits(processor, hidden, lm_head, metadata)
                     if mega:
                         self.assertIsNone(out.normalizer)
-                        self.assertIsNotNone(out.vocab_logits)
-                        normalizer = normalize_trie_logits(out.vocab_logits)
+                        self.assertIsNotNone(out.tile_stats)
+                        normalizer = merge_tile_stats(
+                            out.tile_stats, pack_tile_max=False
+                        )
                     else:
-                        self.assertIsNone(out.vocab_logits)
+                        self.assertIsNone(out.tile_stats)
                         self.assertIsNotNone(out.normalizer)
                         normalizer = out.normalizer
-                    normalizers.append(normalizer.view(torch.int32))
+                    normalizers.append(normalizer)
                     scores = out.logits[:2, 0] - normalizer[:2].sum(dim=1)
                     self.assertEqual(scores.argmax().item(), 1)
                     torch.testing.assert_close(scores, expected, atol=5e-6, rtol=0)
-        torch.testing.assert_close(*normalizers, atol=0, rtol=0)
+        # The online LSE sums columns in a different order. The projected
+        # maxima and chosen parent must still match exactly.
+        torch.testing.assert_close(
+            normalizers[0][:, 0], normalizers[1][:, 0], atol=0, rtol=0
+        )
+        torch.testing.assert_close(*normalizers, atol=5e-6, rtol=0)
 
     def test_custom_logits_processor_keeps_model_transforms(self):
         class MaskedProcessor(LogitsProcessor):
@@ -729,6 +742,10 @@ class TestMegaSelection(CustomTestCase):
             envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
             envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
             envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(256),
+            patch(
+                "sglang.kernels.ops.sampling._single_beam.is_reduction_ready",
+                return_value=True,
+            ),
         ):
             self.assertTrue(deferred())
             self.assertFalse(deferred(codebook=16384))
@@ -752,22 +769,37 @@ class TestMegaSelection(CustomTestCase):
                 self.assertTrue(deferred())
 
     def test_prefill_is_independent_of_decode_calibration(self):
-        from sglang.kernels.ops.sampling import _single_beam_trie
+        from cutlass.base_dsl.common import DSLBaseError
+
+        from sglang.kernels.ops.sampling import _single_beam, _single_beam_trie
 
         trie = _make_trie()
+        hidden = torch.empty((256, 64), dtype=torch.bfloat16, device="cuda")
         with (
             envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(True),
-            patch(
-                "sglang.srt.beam_search.mega_selection._prepare_trie_reduction",
-                return_value=False,
-            ),
+            envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(256),
+            patch.dict(_single_beam._MODES, clear=True),
+            patch.object(_single_beam, "supported_arch", return_value=True),
+            patch.object(
+                _single_beam, "_calibrate", side_effect=DSLBaseError("JIT failed")
+            ) as calibrate,
             patch.object(_single_beam_trie, "prepare_trie_prefill", return_value=True),
             patch.object(
                 _single_beam_trie, "build_single_trie_metadata", return_value=object()
             ),
         ):
             selector = MegaBeamSelector(trie, vocab_size=151936)
-        self.assertEqual(list(selector._single_metadata), [0])
+            self.assertEqual(list(selector._single_metadata), [0])
+            self.assertFalse(
+                defer_mega_merge(
+                    hidden,
+                    LogitsMetadata(forward_mode=ForwardMode.DECODE),
+                    vocab_size=151936,
+                    trie_codebook_size=CODEBOOK,
+                )
+            )
+            self.assertIsNone(_single_beam.get_reduction_mode(hidden.device, False))
+            calibrate.assert_called_once_with(hidden.device, False, 1187)
 
     def test_trie_index_oom_preserves_other_depth_and_original_csr(self):
         trie = _make_trie(sparse_level2=True)
@@ -801,7 +833,9 @@ class TestMegaSelection(CustomTestCase):
     def test_batched_trie_mixed_depth_and_partial_fallback(self):
         if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)):
             self.skipTest("Cooperative decode requires SM90, SM100 or SM120")
+        from sglang.kernels.ops.gemm.trie_head_projection import merge_tile_stats
         from sglang.kernels.ops.sampling import _single_beam_trie
+        from sglang.kernels.ops.sampling._single_beam import num_tiles
 
         trie = _make_trie(sparse_level2=True)
         trie.level1_masks[:, 1] = True
@@ -816,15 +850,11 @@ class TestMegaSelection(CustomTestCase):
         logits = torch.full((rows, CODEBOOK), -100.0, device="cuda")
         logits[:, 0] = 0
         logits[:, 1] = -0.5
-        vocab_logits = torch.full(
-            (rows, vocab), -100.0, dtype=torch.bfloat16, device="cuda"
-        )
-        # Keep every chunk in the reduction. The non-SID maximum moves
-        # between physical rows in the last, partial vocabulary chunk.
-        vocab_logits[:, ::8192] = -4.5
-        for depth in set(depths):
-            start = trie.config.token_start_for_depth(depth)
-            vocab_logits[:, start : start + CODEBOOK] = logits
+        # Each 128-column tile carries its maximum and shifted exp sum.
+        # Move the last tile's peak between rows to expose stale reductions.
+        pairs = torch.ones((rows, num_tiles(vocab), 2), device="cuda")
+        pairs[..., 0] = -4.5
+        stats = pairs.view(torch.int64).squeeze(-1)
         cache = TrieSelectionGraphCache()
 
         def run(*, mega, detach=False):
@@ -833,13 +863,15 @@ class TestMegaSelection(CustomTestCase):
             coord._trie_selection_graph_cache = cache if mega else None
             out = LogitsProcessorOutput(
                 next_token_logits=logits,
-                beam_normalizer=(None if mega else normalize_trie_logits(vocab_logits)),
-                beam_vocab_logits=vocab_logits if mega else None,
+                beam_normalizer=(
+                    None if mega else merge_tile_stats(stats, pack_tile_max=False)
+                ),
+                beam_tile_stats=stats if mega else None,
             )
             fb = SimpleNamespace(positions=torch.zeros(rows, device="cuda"))
             capture_pre_sample_logits(batch, fb, out)
             if mega:
-                self.assertIs(out.beam.vocab_logits, vocab_logits)
+                self.assertIs(out.beam.tile_stats, stats)
             if detach:
                 out.beam.tail_logits = out.beam.tail_logits.clone()
             coord.select_and_relay_decode(batch, out)
@@ -867,7 +899,7 @@ class TestMegaSelection(CustomTestCase):
         comparisons = []
         for i, omitted in enumerate((None, 1, 2, "detached", "jit")):
             maxima = torch.arange(rows, device="cuda").roll(i) * 2 + 1
-            vocab_logits[:, -1].copy_(maxima)
+            pairs[:, -1, 0].copy_(maxima)
             expected = run(mega=False)
             replays = cache.replays
             missing = {omitted: None} if omitted in (1, 2) else {}
@@ -895,7 +927,7 @@ class TestMegaSelection(CustomTestCase):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     def test_trie_graph_replay_preserves_pending_state_per_group(self):
-        # Without deferred K1 logits both configurations use the original graph.
+        # Without deferred K1 statistics both configurations use the original graph.
         # Move an eager-only request from last to first before any commit.
         widths = (8, 16, 8, 12)
         n = len(widths)
@@ -1047,7 +1079,7 @@ class TestMegaSelection(CustomTestCase):
                 extend_seq_lens=None if tick else torch.ones_like(ids),
                 logits_in_lm_head_dtype=bool(tick) and not trie,
                 beam_trie_levels=torch.full_like(ids, tick) if tick and trie else None,
-                # D1 uses the graph runner's shared output. D2 allocates eagerly.
+                # The graph runner may provide a dense buffer. K1 must not use it.
                 next_token_logits_buffer=(
                     torch.empty((rows, VOCAB), device="cuda", dtype=torch.float32)
                     if tick == 1 and trie
@@ -1056,18 +1088,20 @@ class TestMegaSelection(CustomTestCase):
             )
             out = processor(ids, hidden, lm_head, metadata)
             if tick and trie and coord._mega_selector is not None:
-                self.assertIsNotNone(out.beam_vocab_logits)
+                self.assertIsNotNone(out.beam_tile_stats)
                 self.assertIsNone(out.beam_normalizer)
-                self.assertEqual(out.beam_vocab_logits.dtype, torch.bfloat16)
-                self.assertEqual(out.beam_vocab_logits.shape, (rows, VOCAB))
-                self.assertTrue(out.beam_vocab_logits.is_contiguous())
+                self.assertEqual(out.beam_tile_stats.dtype, torch.int64)
+                self.assertEqual(
+                    out.beam_tile_stats.shape, (rows, (VOCAB + 127) // 128)
+                )
+                self.assertTrue(out.beam_tile_stats.is_contiguous())
                 if tick == 1:
-                    self.assertEqual(
-                        out.beam_vocab_logits.data_ptr(),
+                    self.assertNotEqual(
+                        out.beam_tile_stats.data_ptr(),
                         metadata.next_token_logits_buffer.data_ptr(),
                     )
             else:
-                self.assertIsNone(out.beam_vocab_logits)
+                self.assertIsNone(out.beam_tile_stats)
             batch = SimpleNamespace(
                 reqs=reqs,
                 beam_tail=None,
@@ -1088,7 +1122,7 @@ class TestMegaSelection(CustomTestCase):
             capture_pre_sample_logits(batch, forward, out)
             coord.maybe_select_and_relay(batch, SimpleNamespace(logits_output=out))
             if tick and trie:
-                self.assertIsNone(out.beam.vocab_logits)
+                self.assertIsNone(out.beam.tile_stats)
             # Save the relay before the following step overwrites it.
             for req in reqs:
                 group = req.beam_group
@@ -1229,7 +1263,7 @@ class TestMegaSelection(CustomTestCase):
                 self.assertEqual(out.next_token_logits.dtype, torch.bfloat16)
                 self.assertIsNone(out.beam_normalizer)
                 # Non-trie selection always consumes the model's logits.
-                self.assertIsNone(out.beam_vocab_logits)
+                self.assertIsNone(out.beam_tile_stats)
 
         # 3. `enable_lm_head_output_fp32=True`: must bypass BF16-rounding fused Stage-1
         # and preserve exact FP32 dot-product ordering (`token 11 > token 10`) in beam selection!

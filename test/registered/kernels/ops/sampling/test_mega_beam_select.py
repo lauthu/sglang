@@ -20,6 +20,7 @@ import torch
 from sglang.kernels.ops.gemm.trie_head_projection import (
     fused_trie_head_project,
     fused_trie_head_projection_supported,
+    merge_tile_stats,
 )
 from sglang.kernels.ops.gemm.vocab_head_projection import (
     fused_vocab_head_project,
@@ -121,6 +122,49 @@ class TestBeamHeadProjection(CustomTestCase):
             self.assertTrue(torch.allclose(sid_out, ref_c_sid, atol=2e-2, rtol=1e-2))
             self.assertTrue(
                 torch.allclose(norm[:, 0] + norm[:, 1], ref_c_lse, atol=2e-3, rtol=1e-3)
+            )
+
+    def test_deferred_trie_projection_replays_partial_tile(self):
+        if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
+            self.skipTest("CuTe-DSL Stage-1 targets SM90, SM100, and SM120")
+
+        # One-hot rows isolate the epilogue from GEMM rounding. A large logit
+        # in the final 16-column tile must change normalization, but no SID.
+        rows, hidden, vocab, c = 256, 1024, 8192 + 16, 256
+        x = torch.eye(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        gen = torch.Generator(device=x.device).manual_seed(1219)
+        weight = torch.randn(
+            (vocab, hidden), dtype=x.dtype, device=x.device, generator=gen
+        )
+        idx = torch.arange(rows, device=x.device)
+        depths = idx % 3
+
+        def project():
+            return fused_trie_head_project(
+                x,
+                weight,
+                depths,
+                vocab_size=vocab,
+                token_start=TOKEN_START,
+                codebook_size=c,
+                defer_merge=True,
+            )
+
+        project()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            sid, stats = project()
+        self.assertEqual(stats.dtype, torch.int64)
+        self.assertEqual(stats.shape, (rows, 65))
+        for peak in (0, 20):
+            weight[-1, :rows:2] = peak
+            graph.replay()
+            ref = weight[:, :rows].T.float()
+            codes = ref[:, TOKEN_START : TOKEN_START + 3 * c].view(rows, 3, c)
+            self.assertTrue(torch.equal(sid, codes[idx, depths]))
+            norm = merge_tile_stats(stats, pack_tile_max=False)
+            torch.testing.assert_close(
+                norm.sum(1), torch.logsumexp(ref, dim=1), atol=5e-6, rtol=0
             )
 
     def test_stage1_concurrent_projections_use_independent_counters(self):

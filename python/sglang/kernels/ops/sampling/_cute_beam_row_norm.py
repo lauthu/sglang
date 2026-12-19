@@ -59,9 +59,9 @@ def native_norm(
     vec: cutlass.Constexpr,
     pack: cutlass.Constexpr,
     partial_vector: cutlass.Constexpr,
-    items: cutlass.Constexpr = 64,
 ):
-    """Reduce 16K columns, or 8K for a trie chunk. Optionally emit tile maxima."""
+    """Reduce 16K columns per step. Optionally emit tile maxima."""
+    items = 64
     t = cute.arch.thread_idx()[0]
     m = Float32(-math.inf)
     total = Float32(0)
@@ -125,8 +125,7 @@ def native_norm(
         for j in cutlass.range_constexpr(items):
             values[j] = _legacy_exp(Float32(x[j]) - mb)
         # Blackwell reduces FP32x2 values before adding the two components.
-        levels = 6 if const_expr(items == 64) else 5
-        for level in cutlass.range_constexpr(levels if pack == 1 else levels - 1):
+        for level in cutlass.range_constexpr(6 if pack == 1 else 5):
             d = pack << level
             for i in cutlass.range_constexpr(0, items, 2 * d):
                 for j in cutlass.range_constexpr(pack):

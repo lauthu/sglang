@@ -19,13 +19,11 @@ from sglang.kernels.ops.sampling._single_beam_trie import (
     prepare_trie_prefill,
     try_select_single_trie,
 )
-from sglang.kernels.ops.sampling._single_trie_norm import prepare_trie_norm
 from sglang.srt.beam_search.fork import remap_kv_mapping
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
 from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint, _SparseLevel2
 from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead, _project_lm_head
-from sglang.srt.layers.logsumexp import row_logsumexp
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
@@ -97,8 +95,6 @@ def benchmark(depth: int, c: int, groups: int, impl: str):
     if single:
         if depth == 0 and not prepare_trie_prefill(x.device, vocab):
             marker.skip("D0 reduction did not match torch.logsumexp")
-        if depth and not prepare_trie_norm(x.device, vocab, row_logsumexp):
-            marker.skip("Decode reduction did not match the original head")
         meta = build_single_trie_metadata(
             codebook_size=c, child_masks=mask, sparse_csr=csr
         )
@@ -110,7 +106,6 @@ def benchmark(depth: int, c: int, groups: int, impl: str):
                 sparse=csr is not None,
                 max_degree=meta.max_degree,
                 width=width,
-                retain_logits=True,
             )
         ):
             marker.skip("No matching cooperative trie selector")
@@ -135,9 +130,9 @@ def benchmark(depth: int, c: int, groups: int, impl: str):
     def run(x, weight, depths, prefix, cum, kv, rows):
         if depth == 0:
             logits = torch.nn.functional.linear(x, weight).float()
-            raw = None
+            stats = None
         elif single:
-            logits, raw = fused_trie_head_project(
+            logits, stats = fused_trie_head_project(
                 x,
                 weight,
                 depths,
@@ -145,7 +140,6 @@ def benchmark(depth: int, c: int, groups: int, impl: str):
                 token_start=start,
                 codebook_size=c,
                 defer_merge=True,
-                retain_logits=True,
             )
         else:
             out = head.project_mixed(
@@ -202,9 +196,10 @@ def benchmark(depth: int, c: int, groups: int, impl: str):
             metadata=meta,
             prepared_only=True,
             leader_logits=logits[:groups],
-            vocab_logits=raw,
+            leader_tile_stats=None if depth == 0 else stats[:groups],
             leader_rows=list(range(groups)),
             tail_logits=None if depth == 0 else logits[groups:],
+            tail_tile_stats=None if depth == 0 else stats[groups:],
             tail_starts=None
             if depth == 0
             else [i * (width - 1) for i in range(groups)],

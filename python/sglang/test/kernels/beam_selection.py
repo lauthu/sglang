@@ -6,7 +6,7 @@ packed keys, precomputed indices, or kernel workspace are shared with the
 implementation. Tests use the same row normalizers to isolate ranking.
 """
 
-from itertools import accumulate
+from itertools import accumulate, pairwise
 
 import torch
 
@@ -28,7 +28,7 @@ def _remap(table, rows, starts, length, offsets, parents):
     if not length:
         return None, None
     old, new = [], []
-    for i, (lo, hi) in enumerate(zip(offsets, offsets[1:])):
+    for i, (lo, hi) in enumerate(pairwise(offsets)):
         cols = slice(starts[i], starts[i] + length)
         ids = rows[lo:hi]
         before = table[ids, cols]
@@ -39,19 +39,18 @@ def _remap(table, rows, starts, length, offsets, parents):
     return torch.cat(old), torch.cat(new)
 
 
-def _csr_slots(prefix, csr, c):
+def _csr_mask(prefix, csr, c):
+    # Materialize the original C-wide mask, including missing and empty rows.
+    # Duplicate entries in the CSR describe the same candidate.
     keys, offsets, values, degree = csr
-    # Keep the first physical slot of each repeated child. Missing rows
-    # and duplicate slots participate in -inf tie ordering.
     pair = prefix[:, 0] * c + prefix[:, 1]
     row = torch.searchsorted(keys.long(), pair).clamp_max(len(keys) - 1)
-    slots = torch.arange(max(32, 1 << degree.bit_length()), device=prefix.device)
-    pos = offsets[row, None].long() + slots
+    pos = offsets[row, None].long() + torch.arange(degree, device=prefix.device)
     valid = (keys[row, None] == pair[:, None]) & (pos < offsets[row + 1, None])
-    codes = torch.nn.functional.pad(values.long(), (0, 1))[pos.clamp_max(len(values))]
-    codes.masked_fill_(~valid, 0)
-    valid[:, 1:] &= codes[:, 1:] != codes[:, :-1]
-    return codes, valid
+    r, i = valid.nonzero(as_tuple=True)
+    mask = torch.zeros((len(prefix), c), dtype=torch.bool, device=prefix.device)
+    mask[r, values[pos[r, i]].long()] = True
+    return mask
 
 
 def reference_trie(
@@ -89,43 +88,36 @@ def reference_trie(
             leader_normalizer, tail_normalizer, g, leader_rows, tail_starts, hi - lo
         )
         if sparse_csr is not None:
-            codes, valid = _csr_slots(prefix, sparse_csr, c)
-            x = x.gather(1, codes)
+            valid = _csr_mask(prefix, sparse_csr, c)
+        elif depth:
+            row = prefix[:, 0] if depth == 1 else prefix[:, 0] * c + prefix[:, 1]
+            valid = child_masks[row]
         else:
             valid = child_masks
-            if depth:
-                row = prefix[:, 0] if depth == 1 else prefix[:, 0] * c + prefix[:, 1]
-                valid = valid[row]
-            codes = torch.arange(c, device=x.device).expand_as(x)
+        # Sort before normalization. Distinct logits can round to equal scores,
+        # in which case the global sort must preserve local logit order.
         raw = x.masked_fill(~valid, -torch.inf)
-        score = prior + ((raw - norm[:, :1]) - norm[:, 1:2])
-        score.masked_fill_(raw.isneginf() | prior.isneginf(), -torch.inf)
-        if depth and w < raw.shape[1]:
-            # Decide local membership on raw logits. Preserve the logits
-            # themselves to distinguish a masked child from a dead parent.
-            losers = raw.argsort(dim=1, descending=True, stable=True)[:, w:]
-            score.scatter_(1, losers, -torch.inf)
-        key = score if depth else raw
-        # Every legal child occupies a slot, even at -inf. Only the first
-        # gaps needed to reach the local top-k width participate in ties.
-        # Extra gaps would displace legal children of a dead parent.
-        padding = min(w, c) - valid.sum(1, keepdim=True, dtype=torch.int32)
-        eligible = valid | ((~valid).cumsum(1, dtype=torch.int32) <= padding)
-        slots = eligible.flatten().nonzero().flatten()
-        order = key.flatten()[slots].argsort(descending=True, stable=True)
-        picked = slots[order[:w]]
-        parent = picked // raw.shape[1]
-        code = codes.flatten()[picked]
-        live = score.flatten()[picked]
-        if sparse_csr is None:
-            fallback = valid.long().argmax(1)[parent]
-            use_first = key.flatten()[picked].isneginf() & (
-                ~prior[parent, 0].isneginf() | ~valid.flatten()[picked]
-            )
+        if depth:
+            ids = raw.argsort(dim=1, descending=True, stable=True)[:, :w]
         else:
-            fallback = codes[parent, 0]
-            use_first = raw.flatten()[picked].isneginf()
-        code = torch.where(use_first, fallback, code)
+            # D0 ranks one root, padding with just enough masked positions.
+            padding = min(w, c) - valid.sum()
+            eligible = valid | ((~valid).cumsum(1) <= padding)
+            ids = eligible.nonzero(as_tuple=True)[1][None, :]
+        values = raw.gather(1, ids)
+        fallback = valid.long().argmax(1, keepdim=True)
+        use_first = values.isneginf()
+        if not depth:
+            # A dead root keeps its masked legal children.
+            use_first &= ~prior.isneginf() | ~valid.gather(1, ids)
+        ids = torch.where(use_first, fallback, ids)
+        score = prior + ((values - norm[:, :1]) - norm[:, 1:2])
+        score.masked_fill_(values.isneginf() | prior.isneginf(), -torch.inf)
+        key = score if depth else values
+        picked = key.flatten().argsort(descending=True, stable=True)[:w]
+        parent = picked // ids.shape[1]
+        code = ids.flatten()[picked]
+        live = score.flatten()[picked]
         if len(code) < w:
             pad = w - len(code)
             code = torch.cat((code, code[:1].expand(pad)))
