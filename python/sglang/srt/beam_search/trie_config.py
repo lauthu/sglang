@@ -66,12 +66,6 @@ class TrieOutputHeadConfig(msgspec.Struct, frozen=True):
     codebook_size: int
     num_codebooks: int
 
-    def read_root_count(self) -> int:
-        """Read only the tensor shape when planning graphs before trie loading."""
-        with safe_open(self.tensor_path, framework="pt", device="cpu") as file:
-            (count,) = file.get_slice("root_token_ids").get_shape()
-        return count
-
     @property
     def token_end(self) -> int:
         return self.token_start + self.num_codebooks * self.codebook_size

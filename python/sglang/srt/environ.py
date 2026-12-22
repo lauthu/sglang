@@ -835,8 +835,6 @@ class Envs:
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
     # Beam width of the shared-context beam graphs; a variable-width kernel needs none.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
-    # Unset infers the compact D2 width from the trie. Empty disables inference.
-    SGLANG_BEAM_DECODE_GRAPH_EXTRA_WIDTHS = EnvTuple(None)
     # Tokens per request the fixed-width beam graphs hold; needed without a trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
 
