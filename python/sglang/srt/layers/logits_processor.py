@@ -1527,6 +1527,8 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
         embedding_bias: Optional[torch.Tensor] = None,
         use_logits_buffer: bool = True,
+        *,
+        use_lm_head_buffer: bool = True,
     ) -> torch.Tensor:
         """Get logits from hidden_states."""
         if self._is_lm_head_vp(lm_head):
@@ -1565,7 +1567,9 @@ class LogitsProcessor(nn.Module):
         )
         logits_buffer = (
             logits_metadata.next_token_logits_buffer
-            if use_logits_buffer and not self.do_tensor_parallel_all_gather
+            if use_logits_buffer
+            and use_lm_head_buffer
+            and not self.do_tensor_parallel_all_gather
             else None
         )
         keeps_lm_head_dtype = (
