@@ -15,11 +15,15 @@
 
 import itertools
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import torch
 
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+    BEAM_GRAPH_VARIANT,
+    BeamDecodeCudaGraphRunner,
     BeamGraphInputs,
     FixedWidthGraphConfig,
     FixedWidthSharedContextInput,
@@ -29,6 +33,9 @@ from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
 from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
+)
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -72,6 +79,94 @@ def _metadata(prompt_lens, decode_lens, width=2) -> BeamAttentionMetadata:
             )
         ],
     )
+
+
+class TestBeamOnlyDecodeGraphs(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.runner = object.__new__(BeamDecodeCudaGraphRunner)
+        self.runner._beam_graph_inputs = _inputs(8)
+        self.runner._beam_only = True
+        self.runner._capturing_beam_graph = False
+
+    def test_capture_keys_and_eager_fallback(self):
+        """A padded ordinary or mixed batch must never replay a missing graph."""
+        keys = []
+
+        def capture(runner, size, forward, variant_label, attention_variant):
+            keys.append((size, variant_label, runner._capturing_beam_graph))
+
+        with patch.object(DecodeCudaGraphRunner, "capture_one_shape", capture):
+            for size in (1, 2, 3, 4):
+                self.runner.capture_one_shape(size, None)
+            self.assertEqual(
+                keys, [(2, BEAM_GRAPH_VARIANT, True), (4, BEAM_GRAPH_VARIANT, True)]
+            )
+            self.assertFalse(self.runner._capturing_beam_graph)
+            for disable_padding in (False, True):
+                self.runner.disable_padding = disable_padding
+                self.assertFalse(
+                    self.runner.can_run_graph(SimpleNamespace(beam=None, batch_size=2))
+                )
+
+            keys.clear()
+            self.runner._beam_only = False
+            self.runner.capture_one_shape(2, None)
+            self.assertEqual(keys, [(2, None, False), (2, BEAM_GRAPH_VARIANT, True)])
+
+    def test_filter_after_alignment_and_pool_clamp(self):
+        """A clamped last bucket can be ineligible even if every configured size fits."""
+        with patch.object(
+            DecodeCudaGraphRunner,
+            "_get_capture_batch_sizes",
+            return_value=([1, 2, 4, 5], [1, 2]),
+        ) as sizes:
+            self.assertEqual(self.runner._get_capture_batch_sizes(), ([2, 4], [2]))
+            sizes.return_value = ([1], [])
+            with self.assertRaisesRegex(ValueError, "No decode graph size"):
+                self.runner._get_capture_batch_sizes()
+
+    def test_shared_output_omitted_only_with_eligible_beam_graphs(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor import graph_shared_output, model_runner
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+
+        mr = object.__new__(model_runner.ModelRunner)
+        mr.device = "cpu"
+        mr.decode_graph_runner_cls = BeamDecodeCudaGraphRunner
+        mr.beam_trie_compact_enabled = True
+        cfg = CudaGraphConfig()
+        cfg.decode.backend = Backend.FULL
+        cfg.decode.bs = [2, 4]
+        exec_config = SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=cfg))
+        shared = graph_shared_output.GraphSharedOutput
+        with (
+            patch.object(model_runner, "get_exec", return_value=exec_config),
+            patch.object(graph_shared_output, "get_exec", return_value=exec_config),
+            patch.object(shared, "_process_shared", shared(device="cpu", max_rows=4)),
+            envs.SGLANG_ENABLE_BEAM_ONLY_DECODE_GRAPH.override(True),
+        ):
+            mr.beam_only_decode_graphs = mr._resolve_beam_only_decode_graphs()
+            self.assertIsNone(shared.create_for_model_runner(mr))
+            for head, runner, backend, sizes in [
+                (False, BeamDecodeCudaGraphRunner, Backend.FULL, [2]),
+                (True, DecodeCudaGraphRunner, Backend.FULL, [2]),
+                (True, BeamDecodeCudaGraphRunner, Backend.DISABLED, [2]),
+                (True, BeamDecodeCudaGraphRunner, Backend.FULL, []),
+            ]:
+                mr.beam_trie_compact_enabled = head
+                mr.decode_graph_runner_cls = runner
+                cfg.decode.backend = backend
+                cfg.decode.bs = sizes
+                with self.assertRaisesRegex(ValueError, "BEAM_ONLY_DECODE_GRAPH"):
+                    mr._resolve_beam_only_decode_graphs()
+
+    def test_reject_dense_output_during_warmup(self):
+        """An unsupported LM head must not pin a dense result for every beam size."""
+        with self.assertRaisesRegex(RuntimeError, "compact trie logits"):
+            self.runner._run_capture_tail_hooks(
+                SimpleNamespace(beam_normalizer=None), None, 2
+            )
 
 
 class TestBeamGraphInputs(CustomTestCase):

@@ -424,11 +424,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._resolve_attention_variant = self.attention_graph_variants.select
 
         # --- bucket sizes ---------------------------------------------
-        self.capture_bs, self.compile_bs = get_batch_sizes_to_capture(
-            model_runner,
-            self.captured_req_width,
-            gathered_buffer_required=self.require_gathered_buffer,
-        )
+        self.capture_bs, self.compile_bs = self._get_capture_batch_sizes()
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
@@ -539,9 +535,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.backend = resolve_decode_backend(self)
 
         # --- buffers ---------------------------------------------------
-        logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
-            self.max_num_token
-        )
+        shared_output = model_runner.graph_shared_output
         self.buffers: DecodeInputBuffers = DecodeInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
@@ -550,8 +544,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # A DFlash draft uses the target's embeddings, so this buffer needs the
             # target's hidden size, which is larger than a narrow draft's.
             input_embeds_hidden_size=self._dflash_input_embeds_hidden_size(),
-            next_token_logits_buffer=self.model_runner.graph_shared_output.get_logits_buffer(
-                self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
+            next_token_logits_buffer=(
+                shared_output.get_logits_buffer(
+                    model_runner.model_config.vocab_size,
+                    rows=self._next_token_logits_buffer_capacity_rows(
+                        self.max_num_token
+                    ),
+                )
+                if shared_output is not None
+                else None
             ),
             dtype=self.model_runner.model_config.dtype,
             num_dp_ranks=self.num_dp_ranks,
@@ -708,6 +709,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if isinstance(model, DFlashDraftModel):
             return model.input_embeds_hidden_size
         return None
+
+    def _get_capture_batch_sizes(self) -> tuple[list[int], list[int]]:
+        return get_batch_sizes_to_capture(
+            self.model_runner,
+            self.captured_req_width,
+            gathered_buffer_required=self.require_gathered_buffer,
+        )
 
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
@@ -1169,7 +1177,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             _slot("encoder_lens") if registry.has_slot("encoder_lens") else None
         )
         mrope_positions = _slot("mrope_positions")
-        next_token_logits_buffer = buffers.next_token_logits_buffer[:num_tokens]
+        next_token_logits_buffer = buffers.next_token_logits_buffer
+        if next_token_logits_buffer is not None:
+            next_token_logits_buffer = next_token_logits_buffer[:num_tokens]
         aux_hidden_states_buffer = (
             buffers.aux_hidden_states[:num_tokens]
             if buffers.aux_hidden_states is not None

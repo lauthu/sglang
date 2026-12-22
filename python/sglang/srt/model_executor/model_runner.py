@@ -950,6 +950,7 @@ class ModelRunner:
             self.device,
             lora_enabled=self.lora_manager is not None,
         )
+        self.beam_only_decode_graphs = self._resolve_beam_only_decode_graphs()
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
         # after every post-load change to the model, before the KV cache is sized
@@ -1213,12 +1214,38 @@ class ModelRunner:
             is_draft_worker=self.is_draft_worker,
         )
 
+    def _resolve_beam_only_decode_graphs(self) -> bool:
+        if not envs.SGLANG_ENABLE_BEAM_ONLY_DECODE_GRAPH.get():
+            return False
+
+        from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+            BeamDecodeCudaGraphRunner,
+        )
+
+        cfg = get_exec().graph.cuda_graph_config
+        if (
+            not self.beam_trie_compact_enabled
+            or self._decode_cuda_graph_runner_cls() is not BeamDecodeCudaGraphRunner
+            or cfg is None
+            or cfg.decode.backend != Backend.FULL
+            or not cfg.decode.bs
+        ):
+            raise ValueError(
+                "SGLANG_ENABLE_BEAM_ONLY_DECODE_GRAPH requires a compact trie "
+                "head, SGLANG_ENABLE_BEAM_DECODE_GRAPH and full decode graph sizes."
+            )
+        return True
+
     def max_shared_logits_buffer_rows(self) -> int:
         """Maximum rows in the persistent logits buffer used by graph runners.
 
         This includes outputs produced inside a graph as well as eager logits
         tails that reuse the runner-owned buffer after graph replay.
         """
+        if self.beam_only_decode_graphs:
+            # Prefill builds its eager tail before the first decode capture.
+            # Suppress only the persistent dense output, not the beam row capacity.
+            return 0
         return self.max_decode_logits_rows()
 
     def alloc_memory_pool(

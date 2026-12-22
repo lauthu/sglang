@@ -376,10 +376,40 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(self, model_runner: ModelRunner, **kwargs):
         # Set before the parent's __init__, which captures the graphs.
+        self._beam_only = model_runner.beam_only_decode_graphs
         self._beam_graph_inputs = BeamGraphInputs.create(model_runner)
+        if self._beam_only and (
+            self._beam_graph_inputs is None
+            or self._beam_graph_inputs.trie_levels_input is None
+        ):
+            raise ValueError("Beam-only decode graphs require compact trie inputs.")
         self._capturing_beam_graph = False
         super().__init__(model_runner, **kwargs)
         self._log_captured_beam_graphs()
+
+    def _get_capture_batch_sizes(self) -> tuple[list[int], list[int]]:
+        capture, compile_sizes = super()._get_capture_batch_sizes()
+        if not self._beam_only:
+            return capture, compile_sizes
+        fits = self._beam_graph_inputs.can_capture
+        capture = [size for size in capture if fits(size)]
+        if not capture:
+            raise ValueError("No decode graph size fits the configured beam width.")
+        return capture, [size for size in compile_sizes if fits(size)]
+
+    def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # With padding, the parent checks the row limit without looking up
+        # the ordinary graph key. Mixed batches also have no beam inputs.
+        if self._beam_only and forward_batch.beam is None:
+            return False
+        return super().can_run_graph(forward_batch)
+
+    def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
+        # A head that cannot project the trie falls back to dense logits.
+        # Retaining one such output per bucket defeats beam-only capture.
+        if self._beam_only and out.beam_normalizer is None:
+            raise RuntimeError("Beam-only decode capture requires compact trie logits.")
+        super()._run_capture_tail_hooks(out, forward_batch, num_tokens)
 
     def _log_captured_beam_graphs(self) -> None:
         graph_inputs = self._beam_graph_inputs
@@ -415,7 +445,8 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
     def capture_one_shape(
         self, size, forward, variant_label=None, attention_variant=None
     ):
-        super().capture_one_shape(size, forward, variant_label, attention_variant)
+        if not self._beam_only:
+            super().capture_one_shape(size, forward, variant_label, attention_variant)
         graph_inputs = self._beam_graph_inputs
         if graph_inputs is None or not graph_inputs.can_capture(size):
             return
