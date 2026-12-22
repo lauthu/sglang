@@ -6,6 +6,12 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.beam_search.batch_tail import (
+    append_beam_tail,
+    num_beam_member_rows,
+    strip_beam_tail,
+)
+from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.beam_search.fork import (
     StagedOrphans,
     collect_orphan_slots,
@@ -113,6 +119,98 @@ class _FakeStorage:
         self.requests.free_rows(rows)
 
 
+class _Leader(SimpleNamespace):
+    """BeamGroup needs a weak-referenceable owner."""
+
+
+class TestCompactRows(CustomTestCase):
+    def setUp(self):
+        group = self.group = BeamGroup(
+            beam_width=4, max_new_tokens=3, device_history=True
+        )
+        group.prompt_len = 5
+        group.d2_width = group.active_width = 2
+        group.all_rows = torch.tensor([7, 2, 0, 5])
+        group.member_rows = group.all_rows[1:]
+        group.member_rows_cpu = group.member_rows.clone()
+        self.leader = _Leader(beam_group=group, kv=ReqKvInfo())
+        self.leader.kv.set_row_len(group.prompt_len)
+        group.leader = self.leader
+        self.table = torch.zeros(8, 7, dtype=torch.int64)
+        # Only the first two rows own these slots. The rest are stale.
+        self.table[group.all_rows, 5] = torch.tensor([40, 41, 77, 78])
+
+    def test_mixed_tail_keeps_leader_only_entry(self):
+        full = BeamGroup(beam_width=3, max_new_tokens=3)
+        full.member_rows = torch.tensor([4, 6])
+        full.member_rows_cpu = full.member_rows.clone()
+        batch = SimpleNamespace(
+            reqs=[
+                self.leader,
+                SimpleNamespace(beam_group=None),
+                _Leader(beam_group=full),
+            ],
+            device=torch.device("cpu"),
+            beam_tail=None,
+            req_pool_indices=torch.tensor([7, 1, 3]),
+            req_pool_indices_cpu=torch.tensor([7, 1, 3]),
+            seq_lens=torch.tensor([5, 9, 8]),
+            seq_lens_cpu=torch.tensor([5, 9, 8]),
+            orig_seq_lens=torch.tensor([5, 9, 8]),
+            input_ids=None,
+        )
+        for width, rows, lens in (
+            (1, [7, 1, 3, 4, 6], [5, 9, 8, 8, 8]),
+            (2, [7, 1, 3, 2, 4, 6], [5, 9, 8, 5, 8, 8]),
+        ):
+            self.group.d2_width = self.group.active_width = width
+            append_beam_tail(batch)
+            self.assertEqual(num_beam_member_rows(batch.reqs), len(rows) - 3)
+            self.assertEqual(
+                [e[1:] for e in batch.beam_tail.entries],
+                [(0, 0, width - 1), (2, width - 1, width + 1)],
+            )
+            self.assertEqual(batch.req_pool_indices.tolist(), rows)
+            self.assertEqual(batch.req_pool_indices_cpu.tolist(), rows)
+            for seq in (batch.seq_lens, batch.seq_lens_cpu, batch.orig_seq_lens):
+                self.assertEqual(seq.tolist(), lens)
+            strip_beam_tail(batch)
+            self.assertEqual(self.group.extra_uncached_tokens(), 0)
+
+    def test_remap_reads_active_parents_before_overwriting_them(self):
+        rows = self.group.all_rows
+        old, new = remap_kv_mapping(
+            self.table, rows, torch.tensor([1, 0, 1, 1]), 5, 6, active_width=2
+        )
+        self.assertEqual(self.table[rows, 5].tolist(), [41, 40, 41, 41])
+        self.assertEqual(collect_orphan_slots(old, new).tolist(), [])
+        self.assertEqual(old.tolist(), [[40], [41]])
+
+    def test_cancel_before_expansion_releases_all_rows_but_only_live_kv(self):
+        self.leader.kv.set_row_len(6)
+        pool, allocator = _FakeReqToTokenPool(self.table), _FakeAllocator()
+        storage = _FakeStorage(pool, allocator)
+        free_member_rows(self.group, storage)
+        free_member_rows(self.group, storage)
+        self.assertCountEqual(allocator.freed, [40, 41])
+        self.assertCountEqual(pool.freed, [2, 0, 5])
+        self.assertEqual(self.leader.kv.kv_allocated_len, 5)
+        self.assertEqual(self.group.num_member_rows, 0)
+        self.assertEqual(self.group.extra_uncached_tokens(), 0)
+
+    def test_held_kv_tracks_allocation_width_across_expansion(self):
+        group = self.group
+        self.assertEqual(group.decode_slot_budget(), 8)
+        self.leader.kv.set_row_len(6)
+        group.active_width = group.beam_width
+        self.assertEqual(group.extra_uncached_tokens(), 1)
+        # D3 allocates four slots before D2's deferred commit returns one.
+        self.leader.kv.set_row_len(7)
+        self.assertEqual(group.extra_uncached_tokens(), 4)
+        group.slots_freed = 1
+        self.assertEqual(group.extra_uncached_tokens(), 3)
+
+
 class TestFreeMemberRows(CustomTestCase):
     def _make_group(self, req_to_token, allocated_len):
         leader = SimpleNamespace(
@@ -123,6 +221,7 @@ class TestFreeMemberRows(CustomTestCase):
         return SimpleNamespace(
             leader=leader,
             prompt_len=5,
+            active_width=3,
             member_rows=torch.tensor([1, 2], dtype=torch.int64),
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
             all_rows=torch.tensor([0, 1, 2], dtype=torch.int64),
@@ -211,6 +310,7 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
             member_rows=torch.tensor([1, 2], dtype=torch.int64),
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
             all_rows=rows,
+            active_width=3,
             pending_orphans=[StagedOrphans(7, old_map, new_map)],
             slots_freed=0,
             retired=False,

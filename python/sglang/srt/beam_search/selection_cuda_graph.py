@@ -114,6 +114,55 @@ class _CapturedSelection:
         return ids[0], ids[1]
 
 
+def _selection_layout(constraint, group, pieces, normalizers):
+    prefix = group.trie_prefix_codes
+    depth = group.num_generated
+    if (
+        constraint is None
+        or not group.device_history
+        or group.stop_token_ids.numel()
+        or depth not in (1, 2)
+        or prefix is None
+        or prefix.ndim != 2
+        or len(pieces) != 2
+        or normalizers is None
+        or len(normalizers) != 2
+    ):
+        return None
+
+    # D2 can have a compact input frontier. D3 always consumes the full
+    # beam, and a single active row has no tail to replay.
+    rows = prefix.shape[0]
+    size = constraint.config.codebook_size
+    if (
+        not 1 < rows <= group.beam_width
+        or (depth == 2 and rows != group.beam_width)
+        or prefix.shape[1] != depth
+        or group.frontier_cum_logprobs.shape != (rows,)
+        or pieces[0].shape != (1, size)
+        or pieces[1].shape != (rows - 1, size)
+        or normalizers[0].shape != (1, 2)
+        or normalizers[1].shape != (rows - 1, 2)
+    ):
+        return None
+
+    def layout(tensor):
+        return (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
+
+    # Capture reads the masks by address. Keep the trie alive and isolate
+    # graphs for different tries even if every tensor layout matches.
+    return (
+        constraint,
+        group.beam_width,
+        depth,
+        group.max_new_tokens,
+        tuple(layout(part) for part in pieces),
+        tuple(layout(part) for part in normalizers),
+        layout(prefix),
+        layout(group.frontier_cum_logprobs),
+    )
+
+
 # Distinct (depth, width, stream, layout) keys a server touches stay well below this.
 _MAX_CAPTURED_GRAPHS = 32
 
@@ -125,35 +174,14 @@ class TrieSelectionGraphCache:
         self.replays = 0
 
     def select(self, coordinator, group, pieces, normalizers, tick):
-        constraint = coordinator.trie_constraint
-        if (
-            constraint is None
-            or not group.device_history
-            or group.stop_token_ids.numel()
-            or group.num_generated <= 0
-            or len(pieces) != 2
-            or not all(part.is_cuda for part in pieces)
-            or normalizers is None
-            or pieces[0].shape != (1, constraint.config.codebook_size)
-            or pieces[1].shape
-            != (group.beam_width - 1, constraint.config.codebook_size)
-        ):
+        if not all(part.is_cuda for part in pieces):
             return None
-
-        def layout(tensor):
-            return (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
-
-        key = (
-            pieces[0].device,
-            torch.cuda.current_stream().cuda_stream,
-            group.beam_width,
-            group.num_generated,
-            group.max_new_tokens,
-            tuple(layout(part) for part in pieces),
-            tuple(layout(part) for part in normalizers),
-            layout(group.trie_prefix_codes),
-            layout(group.frontier_cum_logprobs),
+        layout = _selection_layout(
+            coordinator.trie_constraint, group, pieces, normalizers
         )
+        if layout is None:
+            return None
+        key = (pieces[0].device, torch.cuda.current_stream().cuda_stream, layout)
         if key not in self.graphs:
             if len(self.graphs) >= _MAX_CAPTURED_GRAPHS:
                 self.graphs.popitem(last=False)

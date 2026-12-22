@@ -48,11 +48,29 @@ TRIE_OUTPUT_HEAD_CONFIG_KEY = "beam_trie_output_head"
 TRIE_OUTPUT_HEAD_FORMAT_VERSION = 1
 
 
+def compact_d2_enabled() -> bool:
+    from sglang.srt.environ import envs
+
+    mode = (envs.SGLANG_BEAM_FIRST_LEVEL_MODE.get() or "native").strip().lower()
+    if mode not in ("native", "compact_d2"):
+        raise ValueError(
+            f"Unsupported SGLANG_BEAM_FIRST_LEVEL_MODE={mode!r}. "
+            "Expected native or compact_d2."
+        )
+    return mode == "compact_d2"
+
+
 class TrieOutputHeadConfig(msgspec.Struct, frozen=True):
     tensor_path: str
     token_start: int
     codebook_size: int
     num_codebooks: int
+
+    def read_root_count(self) -> int:
+        """Read only the tensor shape when planning graphs before trie loading."""
+        with safe_open(self.tensor_path, framework="pt", device="cpu") as file:
+            (count,) = file.get_slice("root_token_ids").get_shape()
+        return count
 
     @property
     def token_end(self) -> int:

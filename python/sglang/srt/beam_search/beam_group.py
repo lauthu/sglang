@@ -15,7 +15,7 @@
 
 BeamGroup holds search state and consumes joint_select results. Members are
 not requests: the group tracks them columnarly as req_to_token rows
-(member_rows) that decode in lockstep with the leader row.
+(member_rows) whose active prefix decodes in lockstep with the leader row.
 
 advance_*_frontier / commit_pending are this class's halves of the overlap
 split documented in coordinator.py.
@@ -107,7 +107,7 @@ class BeamGroup:
         self.retired = False
 
         # Scheduler wiring, filled in from outside the search core. Members have
-        # no Req, so their seq len and KV lengths are implied by the leader's.
+        # no Req. Active rows share the leader's sequence and KV lengths.
         self._leader: Optional[weakref.ref] = None
         # Device [k-1] member row indices, and the same rows on host (for
         # row-slot free). None until the post-prefill spawn / after free.
@@ -115,6 +115,10 @@ class BeamGroup:
         self.member_rows_cpu: Optional[torch.Tensor] = None
         # Device [k]: leader row first, then member_rows (frontier-row order).
         self.all_rows: Optional[torch.Tensor] = None
+        # All rows stay reserved. Only the first decode (D2) may run a
+        # narrower prefix. Keep its width for KV accounting after expansion.
+        self.d2_width = beam_width
+        self.active_width = beam_width
         # Staged by the launch half; the deferred half frees them, gated on the
         # tick whose copy_done sync already happened.
         self.pending_orphans: List[StagedOrphans] = []
@@ -134,19 +138,20 @@ class BeamGroup:
 
     @property
     def num_member_rows(self) -> int:
-        return 0 if self.member_rows is None else self.member_rows.shape[0]
+        return 0 if self.member_rows is None else self.active_width - 1
 
     def extra_uncached_tokens(self) -> int:
         """Uncached KV the group holds beyond the leader's own window, which the
         generic per-req sum already counts."""
         if self.all_rows is None:
             return 0
-        end = self.leader.kv.kv_allocated_len
-        start = self.prompt_len
-        # Host-side arithmetic, not distinct slots off req_to_token: that would
-        # read the launch half's staged tensors, unsafe on the checker's stream.
-        held = self.beam_width * (end - start) - self.slots_freed
-        return held - (end - start)
+        depth = self.leader.kv.kv_allocated_len - self.prompt_len
+        if depth == 0:
+            return 0
+        # Only the first allocation can be narrow. Counting distinct slots
+        # would read staged tensors on the checker's stream before commit.
+        allocated = self.d2_width + (depth - 1) * self.beam_width
+        return allocated - self.slots_freed - depth
 
     def decode_slot_budget(self) -> Optional[int]:
         """Unallocated decode slots needed to finish, for fixed-length (trie)

@@ -26,6 +26,10 @@ from sglang.kernels.ops.attention.beam_shared_context_split_kv import (
     partial_buffers,
     shared_context_attention_split_kv,
 )
+from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+    FixedWidthSharedContextInput,
+)
+from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -252,6 +256,49 @@ class TestBeamSharedContextAttention(CustomTestCase):
                 torch.testing.assert_close(
                     output.float(), reference, rtol=1e-2, atol=1e-2
                 )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_graph_replay_with_compact_and_full_width_groups(self):
+        """One captured graph must handle either arrival order of the two widths."""
+        a = _case({3: ([65], [1]), 8: ([39], [2])}, decode_capacity=2)
+        b = _case({8: ([17], [2]), 3: ([9], [1])}, decode_capacity=2)
+        rows = a.q.shape[0]
+        shared = FixedWidthSharedContextInput(
+            capture_sizes=[rows],
+            device=a.q.device,
+            widths=(3, 8),
+            max_context_len=65,
+            max_decode_len=2,
+        )
+        staged = SimpleNamespace(
+            q=torch.empty_like(a.q),
+            k_buffer=torch.empty_like(a.k_buffer),
+            v_buffer=torch.empty_like(a.v_buffer),
+            softmax_scale=a.softmax_scale,
+            buckets=shared.prepare_capture_inputs(rows).buckets,
+        )
+
+        def load(case):
+            metadata = BeamAttentionMetadata(case.buckets, rows)
+            self.assertTrue(shared.can_replay(metadata, graph_size=rows))
+            shared.load_replay_inputs(metadata)
+            staged.q.copy_(case.q)
+            staged.k_buffer.copy_(case.k_buffer)
+            staged.v_buffer.copy_(case.v_buffer)
+
+        for name, kernel in KERNELS.items():
+            with self.subTest(kernel=name):
+                load(a)
+                _run(kernel, staged)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = _run(kernel, staged)
+                for case in (a, b, a):
+                    load(case)
+                    graph.replay()
+                    torch.testing.assert_close(
+                        output.float(), case.reference, rtol=1e-2, atol=1e-2
+                    )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_graph_replay_refreshes_mixed_depths_and_row_mapping(self):

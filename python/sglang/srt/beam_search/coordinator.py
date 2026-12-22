@@ -22,7 +22,7 @@ sees them. Hooks: admission (validate_and_init), selection at the forward's
 relay point, and lifecycle (member spawn at the leader's prefill relay,
 finalize at group finish).
 
-All rows decode in lockstep over [prompt_len, leader_allocated), but
+Active rows decode in lockstep over [prompt_len, leader_allocated), but
 share-on-fork lets several of them reference the same slot, so the group --
 not the individual row -- owns that region: it is freed once, deduped, at
 group finish.
@@ -54,7 +54,7 @@ from sglang.srt.beam_search.fork import (
     remap_kv_mapping,
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
-from sglang.srt.beam_search.trie_config import get_beam_trie_config
+from sglang.srt.beam_search.trie_config import compact_d2_enabled, get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -130,6 +130,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     future_map: FutureMap
 
     trie_constraint: Optional[BeamTrieConstraint] = None
+    compact_d2: bool = msgspec.field(default_factory=compact_d2_enabled)
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
@@ -252,7 +253,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     "Trie-conditioned beam output requires max_new_tokens == "
                     f"{config.num_codebooks}; got {max_new_tokens}."
                 )
-            # Trie groups always decode max_new_tokens steps, so this bound is exact.
+            # Reserve full width even when compact D2 will use fewer slots.
             required_kv_slots = (
                 prompt_len
                 + beam_width * max(max_new_tokens - 1, 0)
@@ -419,6 +420,21 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return
         self._spawn_member_rows(group, req)
         req.output_ids.append(0)  # length placeholder; DAG owns history
+        if (
+            self.compact_d2
+            and self.trie_constraint is not None
+            and group.device_history
+        ):
+            roots = self.trie_constraint.level_cardinalities[0]
+            if roots < group.beam_width:
+                # Native D1 ranks all live roots before the -inf padding.
+                # Keep the staged selection intact for history and reserve
+                # every member row for D3. Only the D2 inputs shrink.
+                group.d2_width = group.active_width = roots
+                group.frontier_cum_logprobs = group.frontier_cum_logprobs[:roots]
+                group.trie_prefix_codes = group.trie_prefix_codes[:roots]
+                self._stash_next_tokens(group.all_rows[:roots], next_tokens[:roots])
+                return
         self._stash_next_tokens(group.all_rows, next_tokens)
 
     def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:
@@ -529,6 +545,16 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             )
             group.advance_final_frontier(fsel, tick)
             return fsel.tokens, None
+        # Capture runs on a scratch group without the scheduler's row table.
+        # D1 also has a short input, so check the depth before padding D2.
+        pad_to = None
+        if (
+            self.trie_constraint is not None
+            and group.device_history
+            and group.num_generated == 1
+            and top_logprobs.shape[0] < k
+        ):
+            pad_to = k
         sel = joint_select(
             group.frontier_cum_logprobs,
             top_logprobs,
@@ -538,6 +564,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             num_output_candidates=(
                 k if self.trie_constraint is not None else group.num_candidates
             ),
+            pad_parent_rows_to=pad_to,
         )
         group.advance_frontier(sel, tick)
         if self.trie_constraint is not None:
@@ -601,12 +628,15 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             old_map, new_map = remap_kv_mapping(
                 self.req_to_token_pool.req_to_token,
                 rows=rows,
+                active_width=group.active_width,
                 parent_idx=parent_idx,
                 prefix_len=group.prompt_len,
                 # All rows are synchronized; the leader's committed length
                 # covers the KV computed through this step.
                 seq_len=group.leader.kv.kv_committed_len,
             )
+            # Only now do all reserved rows have a valid decode suffix.
+            group.active_width = group.beam_width
             group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
             # Length placeholder only; the DAG owns history and member rows
             # have no host state.

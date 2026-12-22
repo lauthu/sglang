@@ -827,12 +827,16 @@ class Envs:
     # Beam search without a trie: select with the row logsumexp kernel, on the LM
     # head's logits instead of an fp32 copy. False restores torch.logsumexp on fp32.
     SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
+    # Decode only live trie roots on the first decode step with compact_d2.
+    SGLANG_BEAM_FIRST_LEVEL_MODE = EnvStr("native")
     # Replay the trie beam selection step as a CUDA graph.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
     # Beam width of the shared-context beam graphs; a variable-width kernel needs none.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
+    # Unset infers the compact D2 width from the trie. Empty disables inference.
+    SGLANG_BEAM_DECODE_GRAPH_EXTRA_WIDTHS = EnvTuple(None)
     # Tokens per request the fixed-width beam graphs hold; needed without a trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
 

@@ -24,7 +24,6 @@ import dataclasses
 import logging
 from typing import TYPE_CHECKING, Optional
 
-import msgspec
 import torch
 
 from sglang.srt.beam_search import shared_context_attention
@@ -36,7 +35,7 @@ from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
 )
-from sglang.srt.beam_search.trie_config import get_beam_trie_config
+from sglang.srt.beam_search.trie_config import compact_d2_enabled, get_beam_trie_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
@@ -51,7 +50,6 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.shared_context_attention_variable_width import (
         VariableWidthSharedContextInput,
     )
-    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -85,155 +83,83 @@ class TrieLevelsInput:
         self._graph_levels[: trie_levels.shape[0]].copy_(trie_levels)
 
 
-class FixedWidthGraphConfig(msgspec.Struct, frozen=True):
-    """What the fixed-width shared-context graphs are captured for."""
+class _BucketBuffers:
+    """One pair of stable buffers per width, reused across captured sizes.
 
-    beam_width: int
-    max_context_len: int
-    # Decode-slot capacity per beam. The kernel loops over the runtime decode
-    # length, so a replay pays only for the steps its groups have taken.
-    max_decode_len: int
-
-
-class FixedWidthSharedContextInput:
-    """Graph buffers for shared-context attention with one beam width.
-
-    The beams of one request are a group. The kernel takes whole groups and no
-    padding rows, so only sizes that are a multiple of the beam width get a graph,
-    and a batch replays only the graph of exactly its own row count.
-
-    All sizes share two buffers, sized for the largest graph. _packed_buffer holds
-    four tensors back to back so that one torch.cat loads them; their offsets
-    depend on the graph's number of groups.
+    The first four fields share a single torch.cat. Their offsets vary with the
+    group count, so every capture initializes its own views before recording.
     """
 
-    def __init__(self, *, max_rows: int, device, config: FixedWidthGraphConfig):
-        self.config = config
-        max_groups = max_rows // config.beam_width
+    def __init__(
+        self,
+        width: int,
+        max_groups: int,
+        max_context_len: int,
+        max_decode_len: int,
+        device,
+    ):
+        self.width = width
+        self.max_context_len = max_context_len
+        self.max_decode_len = max_decode_len
         int32 = {"dtype": torch.int32, "device": device}
         self._packed_buffer = torch.zeros(sum(self._packed_sizes(max_groups)), **int32)
         self._decode_slots_buffer = torch.zeros(
-            (max_groups, config.beam_width * config.max_decode_len), **int32
+            (max_groups, width * max_decode_len), **int32
         )
-
-    @classmethod
-    def create(
-        cls, model_runner: ModelRunner, *, max_rows: int
-    ) -> Optional[FixedWidthSharedContextInput]:
-        beam_width = cls._read_beam_width()
-        new_token_capacity = cls._read_new_token_capacity(model_runner.model_config)
-        reason = None
-        if model_runner.lora_manager is not None:
-            reason = "LoRA is enabled"
-        elif beam_width is None:
-            reason = (
-                "SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH is not set; set it to the "
-                "requests' beam width"
-            )
-        elif new_token_capacity is None:
-            reason = (
-                "the model bundles no trie and "
-                "SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY is not set"
-            )
-        if reason is not None:
-            logger.warning(
-                "SGLANG_ENABLE_BEAM_DECODE_GRAPH is set, but shared-context beam "
-                "batches get no decode graph (%s); they run eagerly.",
-                reason,
-            )
-            return None
-        config = FixedWidthGraphConfig(
-            beam_width=beam_width,
-            max_context_len=model_runner.model_config.context_len,
-            # The step that generates token n attends the n - 1 earlier tokens.
-            max_decode_len=new_token_capacity - 1,
-        )
-        return cls(max_rows=max_rows, device=model_runner.device, config=config)
-
-    @staticmethod
-    def _read_beam_width() -> Optional[int]:
-        beam_width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-        if beam_width is not None and beam_width < 2:
-            raise ValueError(
-                "SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH must be at least 2 (a beam "
-                f"request has a beam width above 1), got {beam_width}."
-            )
-        return beam_width
-
-    @staticmethod
-    def _read_new_token_capacity(model_config: ModelConfig) -> Optional[int]:
-        trie_config = get_beam_trie_config(model_config)
-        if trie_config is not None:
-            # Admission pins a trie request's max_new_tokens to the codebook count.
-            return trie_config.num_codebooks
-        new_token_capacity = envs.SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY.get()
-        if new_token_capacity is not None and new_token_capacity < 2:
-            raise ValueError(
-                "SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY must be at least 2 "
-                "(the first token comes from the prefill), got "
-                f"{new_token_capacity}."
-            )
-        return new_token_capacity
 
     def _packed_sizes(self, num_groups: int) -> tuple[int, int, int, int]:
         """Element counts of row_indices, context_cu_seqlens, decode_lens and
         context_slots, in buffer order."""
         return (
-            num_groups * self.config.beam_width,
+            num_groups * self.width,
             num_groups + 1,
             num_groups,
-            num_groups * self.config.max_context_len,
+            num_groups * self.max_context_len,
         )
 
-    def _graph_bucket(self, num_groups: int) -> BeamAttentionBucket:
+    def prepare_bucket(self, num_groups: int, row_offset: int) -> BeamAttentionBucket:
         sizes = self._packed_sizes(num_groups)
         packed = self._packed_buffer[: sum(sizes)]
         row_indices, context_cu_seqlens, decode_lens, context_slots = packed.split(
             sizes
         )
-        return BeamAttentionBucket(
-            row_indices=row_indices.view(num_groups, self.config.beam_width),
+        bucket = BeamAttentionBucket(
+            row_indices=row_indices.view(num_groups, self.width),
             context_slots=context_slots,
             context_cu_seqlens=context_cu_seqlens,
             decode_slots=self._decode_slots_buffer[:num_groups],
-            beam_width=self.config.beam_width,
+            beam_width=self.width,
             decode_lens=decode_lens,
         )
 
-    def can_capture(self, graph_size: int) -> bool:
-        return graph_size % self.config.beam_width == 0
+        rows = torch.arange(num_groups * self.width, device=self._packed_buffer.device)
+        bucket.context_cu_seqlens.copy_(rows[: num_groups + 1])
+        if row_offset:
+            rows.add_(row_offset)
+        bucket.row_indices.copy_(rows.view_as(bucket.row_indices))
+        bucket.decode_lens.fill_(self.max_decode_len)
+        bucket.context_slots.zero_()
+        bucket.decode_slots.zero_()
+        return bucket
 
-    def prepare_capture_inputs(self, graph_size: int) -> BeamAttentionMetadata:
-        num_groups = graph_size // self.config.beam_width
-        graph_bucket = self._graph_bucket(num_groups)
-        # Each size writes its own values: a smaller graph reads the packed buffer
-        # at other offsets.
-        rows = torch.arange(graph_size, device=self._packed_buffer.device)
-        graph_bucket.row_indices.copy_(rows.view_as(graph_bucket.row_indices))
-        graph_bucket.context_cu_seqlens.copy_(rows[: num_groups + 1])
-        graph_bucket.decode_lens.fill_(self.config.max_decode_len)
-        graph_bucket.context_slots.zero_()
-        graph_bucket.decode_slots.zero_()
-        return BeamAttentionMetadata(buckets=[graph_bucket], num_rows=graph_size)
-
-    def can_replay(
-        self, metadata: Optional[BeamAttentionMetadata], *, graph_size: int
-    ) -> bool:
-        # One bucket per beam width among the requests.
-        if metadata is None or len(metadata.buckets) != 1:
-            return False
-        batch_bucket = metadata.buckets[0]
-        decode_width = batch_bucket.decode_slots.shape[1]
+    def can_load_bucket(self, bucket: BeamAttentionBucket, groups: int) -> bool:
+        # The first three packed fields have fixed offsets in the captured graph.
+        # Only the slot arrays may be shorter than their reserved capacity.
+        width = self.width
         return (
-            batch_bucket.beam_width == self.config.beam_width
-            and metadata.num_rows == graph_size
-            and decode_width <= self.config.beam_width * self.config.max_decode_len
+            bucket.beam_width == width
+            and bucket.row_indices.shape == (groups, width)
+            and bucket.context_cu_seqlens.shape == (groups + 1,)
+            and bucket.decode_lens.shape == (groups,)
+            and bucket.context_slots.ndim == 1
+            and bucket.context_slots.numel() <= groups * self.max_context_len
+            and bucket.decode_slots.ndim == 2
+            and bucket.decode_slots.shape[0] == groups
+            and bucket.decode_slots.shape[1] <= width * self.max_decode_len
         )
 
-    def load_replay_inputs(self, metadata: BeamAttentionMetadata) -> None:
-        # Slots past the batch's lengths keep an earlier batch's values; the kernel
-        # reads no slot past a length.
-        batch_bucket = metadata.buckets[0]
+    def load_bucket(self, batch_bucket: BeamAttentionBucket) -> None:
+        # The kernel only reads up to the current lengths.
         # The order of _packed_sizes.
         packed = (
             batch_bucket.row_indices.reshape(-1),
@@ -247,6 +173,189 @@ class FixedWidthSharedContextInput:
         self._decode_slots_buffer[:num_groups, :decode_width].copy_(
             batch_bucket.decode_slots
         )
+
+
+# A graph key has room for just one layout per row count. Each pair gives
+# the beam width and number of whole groups in one attention launch.
+_Layout = tuple[tuple[int, int], ...]
+
+
+def _capture_layouts(
+    sizes: list[int], widths: tuple[int, ...], preferred_width: Optional[int]
+) -> dict[int, _Layout]:
+    if len(widths) == 1:
+        width = widths[0]
+        return {n: ((width, n // width),) for n in sizes if n % width == 0}
+
+    # Add widths in order so permutations count only once. None marks an
+    # ambiguous sum. Extending it cannot make the partition unique again.
+    plans: dict[int, Optional[_Layout]] = {0: ()}
+    max_size = max(sizes)
+    for width in widths:
+        for n in range(width, max_size + 1):
+            if n - width not in plans:
+                continue
+            prefix = plans[n - width]
+            if n in plans or prefix is None:
+                plans[n] = None
+            elif prefix and prefix[-1][0] == width:
+                plans[n] = prefix[:-1] + ((width, prefix[-1][1] + 1),)
+            else:
+                plans[n] = prefix + ((width, 1),)
+
+    # Apply the automatic D3 preference only after resolving all sums.
+    # Preferring a full-width graph must not make a larger layout unique.
+    result = {}
+    for n in sizes:
+        if preferred_width and n % preferred_width == 0:
+            result[n] = ((preferred_width, n // preferred_width),)
+        elif plan := plans.get(n):
+            result[n] = plan
+    return result
+
+
+class FixedWidthSharedContextInput:
+    """One bucket per width for the default and split-KV attention kernels.
+
+    Each graph replays only the whole groups in its captured layout. The
+    variable-width kernels have their own packed layout and allow padding.
+    """
+
+    def __init__(
+        self,
+        *,
+        capture_sizes: list[int],
+        device,
+        widths: tuple[int, ...],
+        max_context_len: int,
+        max_decode_len: int,
+        preferred_width: Optional[int] = None,
+    ):
+        self.widths = tuple(sorted(set(widths)))
+        if not self.widths or self.widths[0] < 2:
+            raise ValueError(f"Beam graph widths must be at least 2, got {widths}.")
+        self._layouts = _capture_layouts(capture_sizes, self.widths, preferred_width)
+        # Ordinary decode buckets can dwarf the largest usable beam graph.
+        capacity = {}
+        for layout in self._layouts.values():
+            for width, groups in layout:
+                capacity[width] = max(capacity.get(width, 0), groups)
+        self._per_width = {
+            width: _BucketBuffers(
+                width, groups, max_context_len, max_decode_len, device
+            )
+            for width, groups in capacity.items()
+        }
+
+    def can_capture(self, graph_size: int) -> bool:
+        return graph_size in self._layouts
+
+    def prepare_capture_inputs(self, graph_size: int) -> BeamAttentionMetadata:
+        spec = self._layouts[graph_size]
+        buckets = []
+        row_cursor = 0
+        for width, num_groups in spec:
+            buckets.append(
+                self._per_width[width].prepare_bucket(num_groups, row_cursor)
+            )
+            row_cursor += width * num_groups
+        return BeamAttentionMetadata(buckets=buckets, num_rows=graph_size)
+
+    def can_replay(
+        self, metadata: Optional[BeamAttentionMetadata], *, graph_size: int
+    ) -> bool:
+        if metadata is None or metadata.num_rows != graph_size:
+            return False
+        spec = self._layouts.get(graph_size)
+        if spec is None or len(metadata.buckets) != len(spec):
+            return False
+        if len(spec) == 1:
+            width, groups = spec[0]
+            return self._per_width[width].can_load_bucket(metadata.buckets[0], groups)
+        by_width = {b.beam_width: b for b in metadata.buckets}
+        for width, num_groups in spec:
+            bucket = by_width.get(width)
+            if bucket is None or not self._per_width[width].can_load_bucket(
+                bucket, num_groups
+            ):
+                return False
+        return True
+
+    def load_replay_inputs(self, metadata: BeamAttentionMetadata) -> None:
+        for bucket in metadata.buckets:
+            self._per_width[bucket.beam_width].load_bucket(bucket)
+
+
+def _fixed_width_input(
+    model_runner: ModelRunner, sizes: list[int]
+) -> Optional[FixedWidthSharedContextInput]:
+    if model_runner.lora_manager is not None:
+        logger.warning("Shared-context beam graphs are disabled with LoRA.")
+        return None
+
+    width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
+    if width is not None and width < 2:
+        raise ValueError("SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH must be at least 2.")
+    extra = envs.SGLANG_BEAM_DECODE_GRAPH_EXTRA_WIDTHS.get()
+    try:
+        widths = {int(w) for w in extra or ()}
+        if any(w < 2 for w in widths):
+            raise ValueError
+    except ValueError:
+        raise ValueError(
+            "SGLANG_BEAM_DECODE_GRAPH_EXTRA_WIDTHS requires comma-separated "
+            f"integers of at least 2, got {extra!r}."
+        ) from None
+
+    config = model_runner.model_config
+    trie = get_beam_trie_config(config)
+    preferred_width = None
+    if width is not None:
+        widths.add(width)
+        if extra is None and trie is not None and compact_d2_enabled():
+            roots = trie.read_root_count()
+            if 1 < roots < width:
+                widths.add(roots)
+                preferred_width = width
+                if roots not in sizes:
+                    logger.warning(
+                        "Single-request compact D2 will run eagerly. Include "
+                        "%d rows in --cuda-graph-bs-decode for the trie roots "
+                        "and keep %d rows for full-width decode.",
+                        roots,
+                        width,
+                    )
+    if not widths:
+        logger.warning(
+            "Set SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH to enable "
+            "shared-context beam graphs. Running eagerly."
+        )
+        return None
+
+    capacity = (
+        trie.num_codebooks
+        if trie
+        else envs.SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY.get()
+    )
+    if capacity is None:
+        logger.warning(
+            "Without a trie, set SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY "
+            "to enable shared-context beam graphs. Running eagerly."
+        )
+        return None
+    if capacity < 2:
+        raise ValueError(
+            "SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY must be at least 2."
+        )
+    # The step that generates token n attends the n - 1 earlier tokens.
+    return FixedWidthSharedContextInput(
+        device=model_runner.device,
+        widths=tuple(widths),
+        max_context_len=config.context_len,
+        max_decode_len=capacity - 1,
+        capture_sizes=sizes,
+        preferred_width=preferred_width,
+    )
 
 
 class BeamGraphInputs:
@@ -312,20 +421,26 @@ class BeamGraphInputs:
                 graph_input.load_replay_inputs(batch_value)
 
     @classmethod
-    def create(cls, model_runner: ModelRunner) -> Optional[BeamGraphInputs]:
-        max_rows = model_runner.max_decode_logits_rows()
+    def create(
+        cls, model_runner: ModelRunner, capture_sizes: list[int]
+    ) -> Optional[BeamGraphInputs]:
+        max_rows = max(capture_sizes)
         shared_context_input = None
         if shared_context_attention.enabled() and (
             shared_context_attention.supports_shared_context(model_runner)
         ):
-            input_class = FixedWidthSharedContextInput
             if shared_context_attention.selected_kernel().variable_width:
                 from sglang.srt.beam_search import (
                     shared_context_attention_variable_width as variable_width,
                 )
 
-                input_class = variable_width.VariableWidthSharedContextInput
-            shared_context_input = input_class.create(model_runner, max_rows=max_rows)
+                shared_context_input = (
+                    variable_width.VariableWidthSharedContextInput.create(
+                        model_runner, max_rows=max_rows
+                    )
+                )
+            else:
+                shared_context_input = _fixed_width_input(model_runner, capture_sizes)
             if shared_context_input is None:
                 # Every all-beam batch carries shared-context metadata here, so a
                 # graph without that input would never replay.
@@ -355,11 +470,9 @@ class BeamGraphInputs:
 class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
     """Decode graph runner that also replays decode batches of beam requests.
 
-    With shared-context attention, a beam graph replays only a batch whose
-    requests all have SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH and whose rows equal a
-    captured size. With a variable-width kernel (SGLANG_BEAM_SHARED_CONTEXT_KERNEL)
-    or the compact trie head alone, requests may differ in width and the batch pads
-    like any decode batch. Other batches run as on the parent.
+    The default and split-KV shared-context kernels require the exact row count
+    and group layout. Variable-width attention and trie-only batches may pad to
+    the next captured size. Ordinary batches use the parent's graphs.
     """
 
     @staticmethod
@@ -376,47 +489,47 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(self, model_runner: ModelRunner, **kwargs):
         # Set before the parent's __init__, which captures the graphs.
-        self._beam_graph_inputs = BeamGraphInputs.create(model_runner)
+        self._beam_graph_inputs = None
+        self._captured_beam_sizes: set[int] = set()
         self._capturing_beam_graph = False
         super().__init__(model_runner, **kwargs)
         self._log_captured_beam_graphs()
+
+    def capture(self) -> None:
+        # The parent has now resolved the actual buckets, including alignment
+        # and request-pool limits. Only allocate buffers for those sizes.
+        if self._beam_graph_inputs is None:
+            self._beam_graph_inputs = BeamGraphInputs.create(
+                self.model_runner, self.capture_bs
+            )
+        super().capture()
 
     def _log_captured_beam_graphs(self) -> None:
         graph_inputs = self._beam_graph_inputs
         if graph_inputs is None:
             return
-        captured_sizes = [
-            size for size in self.capture_bs if graph_inputs.can_capture(size)
-        ]
-        if captured_sizes:
+        if self._captured_beam_sizes:
             logger.info(
                 "Beam decode graphs captured for %s rows (compact trie head %s, "
                 "shared-context attention %s).",
-                captured_sizes,
+                sorted(self._captured_beam_sizes),
                 "on" if graph_inputs.trie_levels_input is not None else "off",
                 "on" if graph_inputs.shared_context_input is not None else "off",
             )
         else:
-            width = graph_inputs.shared_context_input.config.beam_width
             logger.warning(
-                "SGLANG_ENABLE_BEAM_DECODE_GRAPH is set, but no decode graph size "
-                "in %s holds a beam graph, so all-beam batches run eagerly. With "
-                "SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH=%d a beam graph needs a size "
-                "that is a multiple of %d rows: add %d, %d, ... to "
-                "--cuda-graph-bs-decode, one size per number of requests that "
-                "decode together.",
+                "No beam graph captured for decode buckets %s. Beam batches run "
+                "eagerly. Set --cuda-graph-bs-decode to include sizes with a "
+                "unique partition into the configured beam widths.",
                 self.capture_bs,
-                width,
-                width,
-                width,
-                2 * width,
             )
 
     def capture_one_shape(
         self, size, forward, variant_label=None, attention_variant=None
     ):
-        super().capture_one_shape(size, forward, variant_label, attention_variant)
         graph_inputs = self._beam_graph_inputs
+        # Every configured bucket is also an ordinary decode padding target.
+        super().capture_one_shape(size, forward, variant_label, attention_variant)
         if graph_inputs is None or not graph_inputs.can_capture(size):
             return
         self._set_profile_trace_tag(
@@ -427,6 +540,7 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
             super().capture_one_shape(
                 size, forward, BEAM_GRAPH_VARIANT, attention_variant
             )
+            self._captured_beam_sizes.add(size)
         finally:
             self._capturing_beam_graph = False
 
@@ -448,10 +562,25 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         rows = forward_batch.batch_size
         if graph_inputs is None or rows > self.max_bs:
             return False
-        graph_size = (
-            rows if self.disable_padding else self._pad_to_bucket(rows, self.capture_bs)
+        # Fixed layouts require the raw row count. Variable-width attention
+        # and trie levels allow padding, which the parent handles separately.
+        return graph_inputs.can_replay(forward_batch.beam, graph_size=rows)
+
+    def can_run_graph(self, forward_batch: ForwardBatch):
+        if not super().can_run_graph(forward_batch):
+            return False
+        if self.disable_padding or self._beam_graph_inputs is None:
+            return True
+        # The parent only checks capacity when padding is enabled. This runner
+        # excludes DP attention and speculative decoding, so load_batch uses the
+        # local bucket with no verify logits variant.
+        size = self._pad_to_bucket(forward_batch.batch_size, self.capture_bs)
+        key = self._make_graph_key(
+            size,
+            self._resolve_lora_variant(forward_batch),
+            self._resolve_attention_variant(forward_batch, size),
         )
-        return graph_inputs.can_replay(forward_batch.beam, graph_size=graph_size)
+        return self.backend.can_run(forward_batch, key)
 
     def load_batch(self, forward_batch: ForwardBatch, pp_proxy_tensors=None):
         if forward_batch.beam is not None:

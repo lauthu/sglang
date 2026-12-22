@@ -59,11 +59,25 @@ def _scatter_fixed(src: torch.Tensor, slot: torch.Tensor, size: int) -> torch.Te
     return buf[:size]
 
 
-def _ranked_candidates(cum_logprobs, top_logprobs, top_tokens, num_out):
-    num_candidates = top_logprobs.shape[1]
+def _ranked_candidates(
+    cum_logprobs, top_logprobs, top_tokens, num_out, *, pad_parent_rows_to=None
+):
+    rows, num_candidates = top_logprobs.shape
     scores = cum_logprobs.unsqueeze(1) + top_logprobs
+    if pad_parent_rows_to is not None:
+        # topk may break ties differently on a shorter input. Restore only
+        # the scores of the omitted D1 parents to keep the native layout.
+        assert 0 < rows < pad_parent_rows_to
+        scores = torch.nn.functional.pad(
+            scores, (0, 0, 0, pad_parent_rows_to - rows), value=-torch.inf
+        )
     cand_scores, cand_idx = scores.reshape(-1).topk(num_out, sorted=True)
     parent = cand_idx // num_candidates
+    if pad_parent_rows_to is not None:
+        # A padded slot can win if even legal paths score -inf. Keep its
+        # score but bound both the parent and the unpadded token lookup.
+        parent = parent.clamp_max(rows - 1)
+        cand_idx = parent * num_candidates + cand_idx % num_candidates
     tokens = top_tokens.reshape(-1).gather(0, cand_idx)
     return cand_scores, parent, tokens
 
@@ -75,6 +89,8 @@ def joint_select(
     stop_token_ids: torch.Tensor,  # [num_stop] int64, may be empty (ignore_eos)
     beam_width: int,
     num_output_candidates: int | None = None,
+    *,
+    pad_parent_rows_to: int | None = None,
 ) -> SelectResult:
     num_candidates = (
         top_logprobs.shape[1]
@@ -84,7 +100,11 @@ def joint_select(
     k = beam_width
 
     cand_scores, parent, tokens = _ranked_candidates(
-        cum_logprobs, top_logprobs, top_tokens, num_candidates
+        cum_logprobs,
+        top_logprobs,
+        top_tokens,
+        num_candidates,
+        pad_parent_rows_to=pad_parent_rows_to,
     )
 
     if stop_token_ids.numel() == 0 and num_candidates >= k:
