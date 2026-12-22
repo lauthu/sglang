@@ -110,21 +110,26 @@ def beam_trie_logits(
             get_is_capture_mode,
         )
 
-        # A normal decode graph is captured alongside each beam bucket. Share
-        # their final FP32 outputs so each bucket does not pin a vocabulary-wide
-        # tensor. Keep the projection unbuffered to preserve LM-head rounding.
+        # Ordinary decode graphs share one full-vocabulary output across buckets.
+        # Prefill, eager and dense beam fallback still own their outputs.
         share_output = (
             logits_metadata.beam_trie_levels is None
             and logits_metadata.forward_mode.is_decode()
             and get_is_capture_mode()
         )
+        # With explicit FP32 logits, out= selects mm.dtype_out and bypasses
+        # the batch-invariant mm.dtype kernel. Share the result after projection.
+        copy_after_projection = share_output and (
+            processor.use_fp32_lm_head or processor.use_fp32_lm_head_output
+        )
         logits = processor._get_logits(
             hidden_states,
             lm_head,
             logits_metadata,
-            use_logits_buffer=share_output,
-            use_lm_head_buffer=False,
+            use_logits_buffer=share_output and not copy_after_projection,
         )
+        if copy_after_projection:
+            logits = processor._copy_logits_to_buffer(logits, logits_metadata)
         return logits, None
     return head_output.logits, head_output.normalizer
 

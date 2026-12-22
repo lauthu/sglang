@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -39,7 +40,12 @@ class TestLogitsCapture(CustomTestCase):
     @torch.inference_mode()
     def test_trie_dense_decode_graphs_share_rounded_logits(self):
         """Ordinary graph buckets must not each retain full-vocabulary logits."""
-        with published_topology():
+        for fp32 in (False, True):
+            with self.subTest(fp32=fp32):
+                self._check_trie_dense_decode(fp32)
+
+    def _check_trie_dense_decode(self, fp32):
+        with published_topology(enable_fp32_lm_head=fp32):
             processor = LogitsProcessor(SimpleNamespace(vocab_size=8))
             processor.beam_trie_output_head = BeamTrieOutputHead(
                 TrieOutputHeadConfig("unused", 2, 2, 3), vocab_size=8
@@ -57,11 +63,21 @@ class TestLogitsCapture(CustomTestCase):
                 ids = torch.zeros(rows, dtype=torch.long)
                 eager = processor(ids, hidden[:rows], head, meta).next_token_logits
                 self.assertNotEqual(eager.data_ptr(), buffer.data_ptr())
-                with model_capture_mode():
+                with (
+                    model_capture_mode(),
+                    patch.object(
+                        processor, "_compute_lm_head", wraps=processor._compute_lm_head
+                    ) as projection,
+                ):
                     result = processor(ids, hidden[:rows], head, meta)
+                if fp32:
+                    # CUDA uses a different FP32 kernel when given an out tensor.
+                    self.assertIsNone(projection.call_args.kwargs.get("out"))
                 self.assertEqual(result.next_token_logits.data_ptr(), buffer.data_ptr())
                 self.assertEqual(result.next_token_logits.dtype, torch.float32)
                 self.assertTrue(torch.equal(result.next_token_logits, eager))
+                expected = 1 + 1 / 256 if fp32 else 1.0
+                self.assertEqual(result.next_token_logits[0, 0].item(), expected)
 
                 prefill = LogitsMetadata(
                     forward_mode=ForwardMode.EXTEND,
