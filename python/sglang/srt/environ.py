@@ -830,8 +830,6 @@ class Envs:
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
-    # Compact trie workers can skip the ordinary graph and its dense output.
-    SGLANG_ENABLE_BEAM_ONLY_DECODE_GRAPH = EnvBool(False)
     # Beam width of the shared-context beam graphs; a variable-width kernel needs none.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
     # Tokens per request the fixed-width beam graphs hold; needed without a trie.

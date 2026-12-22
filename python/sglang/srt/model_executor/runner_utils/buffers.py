@@ -123,7 +123,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
     mrope_positions: torch.Tensor
     num_token_non_padded: Optional[torch.Tensor]
     custom_mask: torch.Tensor
-    next_token_logits_buffer: Optional[torch.Tensor]
+    next_token_logits_buffer: torch.Tensor
     # Packed aux hidden-state output shared by every captured graph size.
     aux_hidden_states: Optional[torch.Tensor]
     mamba_track_indices: Optional[torch.Tensor]
@@ -144,7 +144,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
         max_bs: int,
         max_num_token: int,
         hidden_size: int,
-        next_token_logits_buffer: Optional[torch.Tensor],
+        next_token_logits_buffer: torch.Tensor,
         dtype: torch.dtype,
         num_dp_ranks: int,
         pp_size: int,
