@@ -92,9 +92,9 @@ def _trie(roots, device="cuda"):
     )
 
 
-def _setup(mode, trie, cache=None):
+def _setup(trie, cache=None, *, compact_frontier):
     pool = _ReqToTokenPool()
-    with envs.SGLANG_BEAM_FIRST_LEVEL_MODE.override(mode):
+    with envs.SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION.override(compact_frontier):
         coordinator = BeamCoordinator(
             model_config=_DenseModelConfig,
             spec_algorithm=None,
@@ -227,18 +227,18 @@ class TestSelectionLayout(CustomTestCase):
 class TestBeamLaunchHalf(CustomTestCase):
     def test_beam_launch_half_never_syncs_the_host(self):
         """Capture, selection, spawn, KV remap and relay issue no host sync."""
-        for mode, roots, replay in (
-            ("native", CODEBOOK, False),
-            ("compact_d2", 4, False),
-            ("compact_d2", 4, True),
-            ("compact_d2", 1, True),
+        for compact, roots, replay in (
+            (False, CODEBOOK, False),
+            (True, 4, False),
+            (True, 4, True),
+            (True, 1, True),
         ):
-            with self.subTest(mode=mode, roots=roots, replay=replay):
+            with self.subTest(compact_frontier=compact, roots=roots, replay=replay):
                 trie = _trie(roots)
                 cache = TrieSelectionGraphCache() if replay else None
-                _run_request_steps(*_setup(mode, trie, cache))
+                _run_request_steps(*_setup(trie, cache, compact_frontier=compact))
                 torch.cuda.synchronize()
-                coordinator, reqs = _setup(mode, trie, cache)
+                coordinator, reqs = _setup(trie, cache, compact_frontier=compact)
                 previous = torch.cuda.get_sync_debug_mode()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
@@ -259,7 +259,7 @@ class TestBeamLaunchHalf(CustomTestCase):
         cache = TrieSelectionGraphCache()
 
         def select(trie, reverse, replay):
-            coordinator, reqs = _setup("compact_d2" if replay else "native", trie)
+            coordinator, reqs = _setup(trie, compact_frontier=replay)
             batch = SimpleNamespace(
                 beam_tail=None, forward_mode=ForwardMode.EXTEND, reqs=reqs
             )
@@ -313,17 +313,17 @@ class TestBeamLaunchHalf(CustomTestCase):
     def test_selection_without_a_trie_never_syncs_the_host(self):
         """Selection from whole-vocabulary logits issues no host sync, on the
         default path and with the fast selection."""
-        for mode, use_fast_selection in product(
-            ("native", "compact_d2"), (False, True)
-        ):
-            with self.subTest(mode=mode, use_fast_selection=use_fast_selection):
+        for compact, use_fast_selection in product((False, True), repeat=2):
+            with self.subTest(
+                compact_frontier=compact, use_fast_selection=use_fast_selection
+            ):
                 with envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.override(
                     use_fast_selection
                 ):
                     # The first call compiles the kernel.
-                    _run_request_steps(*_setup(mode, trie=None))
+                    _run_request_steps(*_setup(trie=None, compact_frontier=compact))
                     torch.cuda.synchronize()
-                    coordinator, reqs = _setup(mode, trie=None)
+                    coordinator, reqs = _setup(trie=None, compact_frontier=compact)
                 previous = torch.cuda.get_sync_debug_mode()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
@@ -332,7 +332,7 @@ class TestBeamLaunchHalf(CustomTestCase):
                     torch.cuda.set_sync_debug_mode(previous)
                 for req in reqs:
                     self.assertEqual(req.beam_group.num_generated, 3)
-                    self.assertEqual(req.beam_group.d2_width, BEAM)
+                    self.assertEqual(req.beam_group.first_decode_width, BEAM)
 
 
 if __name__ == "__main__":

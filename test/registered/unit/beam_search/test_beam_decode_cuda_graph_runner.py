@@ -123,9 +123,11 @@ class TestBeamGraphInputs(CustomTestCase):
         for group, depth, rows in zip(groups, (1, 1, 2), members, strict=True):
             group.prompt_len = 5
             group.num_generated = depth
-            group.d2_width = compact_frontier_width(group.beam_width, valid_roots)
+            group.first_decode_width = compact_frontier_width(
+                group.beam_width, valid_roots
+            )
             if depth == 1:
-                group.active_width = group.d2_width
+                group.active_width = group.first_decode_width
             group.member_rows = group.member_rows_cpu = rows
         lens = torch.tensor([6, 6, 7])
         batch = SimpleNamespace(
@@ -149,7 +151,7 @@ class TestBeamGraphInputs(CustomTestCase):
             levels = trie_output_head.build_trie_row_levels(batch, runner)
         return batch, levels
 
-    def test_variable_width_replays_compact_d2_and_full_d3_together(self):
+    def test_variable_width_replays_mixed_d2_and_d3_widths(self):
         """Both variable-width kernels see 9 active rows in a graph of 10, with 11 reserved."""
         batch, levels = self._mixed_trie_batch(valid_roots=3)
         # Slots 5 and 6 stay reserved for the first request's D3.

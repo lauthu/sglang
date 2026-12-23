@@ -129,7 +129,7 @@ class TestCompactRows(CustomTestCase):
             beam_width=4, max_new_tokens=3, device_history=True
         )
         group.prompt_len = 5
-        group.d2_width = group.active_width = 2
+        group.first_decode_width = group.active_width = 2
         group.all_rows = torch.tensor([7, 2, 0, 5])
         group.member_rows = group.all_rows[1:]
         group.member_rows_cpu = group.member_rows.clone()
@@ -163,7 +163,7 @@ class TestCompactRows(CustomTestCase):
             (1, [7, 1, 3, 4, 6], [5, 9, 8, 8, 8]),
             (2, [7, 1, 3, 2, 4, 6], [5, 9, 8, 5, 8, 8]),
         ):
-            self.group.d2_width = self.group.active_width = width
+            self.group.first_decode_width = self.group.active_width = width
             append_beam_tail(batch)
             self.assertEqual(num_beam_member_rows(batch.reqs), len(rows) - 3)
             self.assertEqual(

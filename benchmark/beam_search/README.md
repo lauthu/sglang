@@ -1,4 +1,4 @@
-# Compact trie frontier
+# Trie frontier compaction
 
 For a three-level trie, let `W` be the reserved beam width and `R` the loaded
 trie's `level_cardinalities[0]`. The compact D2 frontier has `A = min(W, R)`
@@ -18,10 +18,11 @@ synthetic edges and logits. They require no model weights or private catalogs.
 
 ## Request and selector contract
 
-Set `SGLANG_BEAM_FIRST_LEVEL_MODE=compact_d2` to enable the optimization.
-The default `native` mode keeps all `W` rows. Each request reserves `W` rows
-at admission. The first selection (D1, prefill) stores all `W` ordered
-results. Only the first `A` provide inputs for D2. No score threshold is used.
+Set `SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION=1` to enable compaction.
+By default, the first decode (D2) uses all `W` rows. In both cases, admission
+reserves `W` rows and the first selection (D1, prefill) stores all `W` ordered
+results. With compaction enabled, only the first `A` results provide inputs
+for D2. No score threshold is used.
 
 For each launch, `BeamTailEntry.active_width` snapshots the parent count
 including the leader. The remaining inputs occupy tail slice `[start:end]`.
@@ -31,7 +32,8 @@ and winners and new KV by the output widths. Each parent index is local to
 its request and less than `A`. After writing all destinations, call
 `group.stage_kv_remap(tick, old_mapping, new_mapping)` to restore full width
 and queue orphan reclamation. The launch's tail entry still describes its
-original inputs. `group.d2_width` retains the first allocation for KV accounting.
+original inputs. `group.first_decode_width` retains the first allocation for
+KV accounting.
 
 With beam decode graphs and shared-context attention enabled, either
 `variable_width` or `variable_width_stream_k` consumes the sum of active
@@ -74,8 +76,9 @@ request scheduling.
 
 This benchmark makes no BF16 agreement or serving throughput claim. For a
 separate serving comparison, run the same requests with
-`SGLANG_BEAM_FIRST_LEVEL_MODE=native` and `compact_d2`, holding the model,
-trie, device, graph settings and concurrency constant. Report Top-1 agreement,
-full ordered SID agreement and score differences by request separately from
-throughput. Different forward shapes and batching can change floating-point
-reductions even when fixed-logit selection is bitwise identical.
+`SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION` set to `0` (native) and `1`
+(compact). Keep the model, trie, device, graph settings and concurrency
+constant. Report Top-1 agreement, full ordered SID agreement and score
+differences by request separately from throughput. Different forward shapes
+and batching can change floating-point reductions even when fixed-logit
+selection is bitwise identical.

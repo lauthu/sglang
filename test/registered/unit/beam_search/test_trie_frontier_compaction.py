@@ -104,7 +104,7 @@ class TestCompactRelay(CustomTestCase):
     def setUp(self):
         enter_scope(self, published_topology(device="cpu", page_size=1))
 
-    def _setup(self, mode, roots, width, n, stop=None):
+    def _setup(self, roots, width, n, stop=None, *, compact_frontier):
         self.freed, self.returned, self.relay = [], [], []
         rows = [7, 2, 0, 5, 3]
         available = iter(rows[1:])
@@ -117,7 +117,9 @@ class TestCompactRelay(CustomTestCase):
             release_rows=self.returned.extend,
             free_tokens=lambda ids: self.freed.extend(ids.tolist()),
         )
-        with envs.SGLANG_BEAM_FIRST_LEVEL_MODE.override(mode):
+        with envs.SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION.override(
+            compact_frontier
+        ):
             coord = BeamCoordinator(
                 model_config=_Model,
                 spec_algorithm=SimpleNamespace(is_none=lambda: True),
@@ -166,20 +168,21 @@ class TestCompactRelay(CustomTestCase):
 
     def _run(
         self,
-        mode,
         roots=(0, 1),
         width=4,
         *,
+        compact_frontier,
         compact_head=False,
         n=1,
         overlap=True,
         stop=None,
         cancel=None,
     ):
-        coord, req = self._setup(mode, roots, width, n, stop)
+        coord, req = self._setup(
+            roots, width, n, stop, compact_frontier=compact_frontier
+        )
         group = req.beam_group
-        narrow = mode == "compact_d2" and roots and len(roots) < width
-        active = len(roots) if narrow else width
+        active = min(width, len(roots)) if compact_frontier and roots else width
         allocated = []
         history = []
         for depth, count in enumerate((1, active, width)):
@@ -308,23 +311,26 @@ class TestCompactRelay(CustomTestCase):
             ((1, 3), 2),
             ((0, 2, 3), 2),
         ):
-            for compact, stop in ((False, None), (True, 31), (True, None)):
-                with self.subTest(roots=roots, width=width, compact=compact, stop=stop):
+            for compact_head, stop in ((False, None), (True, 31), (True, None)):
+                with self.subTest(
+                    roots=roots, width=width, compact_head=compact_head, stop=stop
+                ):
                     kwargs = dict(
                         roots=roots,
                         width=width,
-                        compact_head=compact,
-                        overlap=compact,
+                        compact_head=compact_head,
+                        overlap=compact_head,
                         n=1 if stop is not None else width,
                         stop=stop,
                     )
                     self.assertEqual(
-                        self._run("native", **kwargs), self._run("compact_d2", **kwargs)
+                        self._run(compact_frontier=False, **kwargs),
+                        self._run(compact_frontier=True, **kwargs),
                     )
 
     def test_mixed_width_remap_and_reclamation(self):
         # One trie, R=2 and C=4. W=3 compacts and W=2 stays full.
-        coord, first = self._setup("compact_d2", (0, 3), 3, 3)
+        coord, first = self._setup((0, 3), 3, 3, compact_frontier=True)
         reqs = [first, self._admit(coord, 6, 2, 2)]
         self.assertEqual(coord.pending_member_rows_of(reqs), 3)
         leaders = torch.tensor([7, 6])
@@ -375,7 +381,7 @@ class TestCompactRelay(CustomTestCase):
         for entry, slot in zip(entries, (42, 41), strict=True):
             group = entry.group
             self.assertEqual(group.active_width, entry.beam_width)
-            self.assertEqual(group.d2_width, entry.active_width)
+            self.assertEqual(group.first_decode_width, entry.active_width)
             self.assertEqual(
                 self.table[group.all_rows, 4].tolist(), [slot] * entry.beam_width
             )
@@ -388,23 +394,24 @@ class TestCompactRelay(CustomTestCase):
         self.assertCountEqual(self.returned, [2, 0, 5])
 
     def test_abort_reclaims_only_allocated_slots(self):
-        self._run("compact_d2", roots=(0, 3), cancel="retract")
+        self._run(compact_frontier=True, roots=(0, 3), cancel="retract")
         for when in (1, "allocated", 2, 3):
             with self.subTest(when=when):
-                self._run("compact_d2", cancel=when)
+                self._run(compact_frontier=True, cancel=when)
 
-    def test_mode_and_admission(self):
-        for mode in ("fused_prefill", "fused_prefill_pruned", "unknown"):
-            with (
-                self.subTest(mode=mode),
-                self.assertRaisesRegex(ValueError, "SGLANG_BEAM_FIRST_LEVEL_MODE"),
-            ):
-                self._setup(mode, (0, 1), 4, 1)
-        self._setup("compact_d2", (0, 1), 4, 1, stop=2)
-        self.assertTrue(self._setup(" COMPACT_D2 ", (0, 1), 4, 1)[0].compact_d2)
-        self.assertFalse(self._setup("", (0, 1), 4, 1)[0].compact_d2)
+    def test_frontier_compaction_flag_and_admission(self):
+        with self.assertRaisesRegex(
+            ValueError, "SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION"
+        ):
+            self._setup((0, 1), 4, 1, compact_frontier="invalid")
+        for value, expected in (("", False), ("0", False), ("1", True)):
+            with self.subTest(value=value):
+                coord, _ = self._setup((0, 1), 4, 1, compact_frontier=value)
+                self.assertIs(coord.enable_frontier_compaction, expected)
+        self._setup((0, 1), 4, 1, stop=2, compact_frontier=True)
         self.assertEqual(
-            self._run("native", roots=None), self._run("compact_d2", roots=None)
+            self._run(compact_frontier=False, roots=None),
+            self._run(compact_frontier=True, roots=None),
         )
 
 

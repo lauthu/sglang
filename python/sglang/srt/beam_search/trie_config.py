@@ -57,18 +57,6 @@ def compact_frontier_width(beam_width: int, valid_roots: int) -> int:
     return min(beam_width, valid_roots)
 
 
-def compact_d2_enabled() -> bool:
-    from sglang.srt.environ import envs
-
-    mode = (envs.SGLANG_BEAM_FIRST_LEVEL_MODE.get() or "native").strip().lower()
-    if mode not in ("native", "compact_d2"):
-        raise ValueError(
-            f"Unsupported SGLANG_BEAM_FIRST_LEVEL_MODE={mode!r}. "
-            "Expected native or compact_d2."
-        )
-    return mode == "compact_d2"
-
-
 class TrieOutputHeadConfig(msgspec.Struct, frozen=True):
     tensor_path: str
     token_start: int

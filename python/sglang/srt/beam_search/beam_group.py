@@ -118,8 +118,8 @@ class BeamGroup:
         self.all_rows: Optional[torch.Tensor] = None
         # active_width counts decode inputs including the leader. Compact D2
         # uses A = min(W, valid roots) until KV remapping fills all W rows.
-        # d2_width retains that first allocation for subsequent KV accounting.
-        self.d2_width = beam_width
+        # Keep the first decode width for KV accounting after the frontier expands.
+        self.first_decode_width = beam_width
         self.active_width = beam_width
         # Staged by the launch half; the deferred half frees them, gated on the
         # tick whose copy_done sync already happened.
@@ -165,7 +165,7 @@ class BeamGroup:
             return 0
         # Only the first allocation can be narrow. Counting distinct slots
         # would read staged tensors on the checker's stream before commit.
-        allocated = self.d2_width + (depth - 1) * self.beam_width
+        allocated = self.first_decode_width + (depth - 1) * self.beam_width
         return allocated - self.slots_freed - depth
 
     def decode_slot_budget(self) -> Optional[int]:

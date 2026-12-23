@@ -54,7 +54,6 @@ from sglang.srt.beam_search.fork import (
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
 from sglang.srt.beam_search.trie_config import (
-    compact_d2_enabled,
     compact_frontier_width,
     get_beam_trie_config,
 )
@@ -133,7 +132,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     future_map: FutureMap
 
     trie_constraint: Optional[BeamTrieConstraint] = None
-    compact_d2: bool = msgspec.field(default_factory=compact_d2_enabled)
+    enable_frontier_compaction: bool = msgspec.field(
+        default_factory=envs.SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION.get
+    )
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
@@ -424,7 +425,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         self._spawn_member_rows(group, req)
         req.output_ids.append(0)  # length placeholder; DAG owns history
         if (
-            self.compact_d2
+            self.enable_frontier_compaction
             and self.trie_constraint is not None
             and group.device_history
         ):
@@ -435,7 +436,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 # Native D1 ranks all live roots before the -inf padding.
                 # Keep the staged selection intact for history and reserve
                 # every member row for D3. Only the D2 inputs shrink.
-                group.d2_width = group.active_width = active_width
+                group.first_decode_width = group.active_width = active_width
                 group.frontier_cum_logprobs = group.frontier_cum_logprobs[:active_width]
                 group.trie_prefix_codes = group.trie_prefix_codes[:active_width]
                 self._stash_next_tokens(
