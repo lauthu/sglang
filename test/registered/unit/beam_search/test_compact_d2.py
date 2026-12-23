@@ -102,16 +102,18 @@ def _trie(roots):
 
 class TestCompactRelay(CustomTestCase):
     def setUp(self):
-        enter_scope(self, published_topology(page_size=1))
+        enter_scope(self, published_topology(device="cpu", page_size=1))
 
     def _setup(self, mode, roots, width, n, stop=None):
         self.freed, self.returned, self.relay = [], [], []
-        self.rows = torch.tensor([7, 2, 0, 5, 3][:width])
+        rows = [7, 2, 0, 5, 3]
+        available = iter(rows[1:])
+        self.rows = torch.tensor(rows[:width])
         self.table = torch.arange(8 * 6, dtype=torch.int32).view(8, 6) + 100
         pool = SimpleNamespace(device="cpu", req_to_token=self.table, size=8)
         storage = SimpleNamespace(
             requests=pool,
-            take_rows=lambda count: self.rows[1 : count + 1].tolist(),
+            take_rows=lambda count: [next(available) for _ in range(count)],
             release_rows=self.returned.extend,
             free_tokens=lambda ids: self.freed.extend(ids.tolist()),
         )
@@ -135,6 +137,9 @@ class TestCompactRelay(CustomTestCase):
                 ),
                 trie_constraint=_trie(roots) if roots else None,
             )
+        return coord, self._admit(coord, 7, width, n, stop)
+
+    def _admit(self, coord, row, width, n, stop=None):
         params = SamplingParams(
             beam_width=width,
             max_new_tokens=3,
@@ -142,7 +147,7 @@ class TestCompactRelay(CustomTestCase):
             ignore_eos=stop is None,
             stop_token_ids=[stop] if stop is not None else None,
         )
-        req = Req("beam", "", array("q", [15, 16, 17, 18]), params)
+        req = Req(f"beam-{row}", "", array("q", [15, 16, 17, 18]), params)
         recv = SimpleNamespace(
             session_params=None,
             return_logprob=False,
@@ -155,9 +160,9 @@ class TestCompactRelay(CustomTestCase):
             self.assertIn("stop tokens", error)
             return
         self.assertIsNone(error)
-        req.kv.req_pool_idx = 7
+        req.kv.req_pool_idx = row
         req.kv.set_row_len(4)
-        return coord, req
+        return req
 
     def _run(
         self,
@@ -316,6 +321,71 @@ class TestCompactRelay(CustomTestCase):
                     self.assertEqual(
                         self._run("native", **kwargs), self._run("compact_d2", **kwargs)
                     )
+
+    def test_mixed_width_remap_and_reclamation(self):
+        # One trie, R=2 and C=4. W=3 compacts and W=2 stays full.
+        coord, first = self._setup("compact_d2", (0, 3), 3, 3)
+        reqs = [first, self._admit(coord, 6, 2, 2)]
+        self.assertEqual(coord.pending_member_rows_of(reqs), 3)
+        leaders = torch.tensor([7, 6])
+        lens = torch.tensor([5, 5])
+        batch = SimpleNamespace(
+            reqs=reqs,
+            device="cpu",
+            forward_iter=1,
+            beam_tail=None,
+            spec_algorithm=coord.spec_algorithm,
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=leaders,
+            req_pool_indices_cpu=leaders,
+            seq_lens=lens,
+            seq_lens_cpu=lens,
+            orig_seq_lens=lens,
+        )
+
+        def launch(logits):
+            out = LogitsProcessorOutput(next_token_logits=logits)
+            fwd = SimpleNamespace(
+                forward_mode=batch.forward_mode, positions=torch.arange(len(logits))
+            )
+            capture_pre_sample_logits(batch, fwd, out)
+            coord.maybe_select_and_relay(batch, SimpleNamespace(logits_output=out))
+
+        launch(torch.zeros(2, _Model.vocab_size))
+        for req, width in zip(reqs, (3, 2), strict=True):
+            coord.commit_prefill(req, 1)
+            self.assertEqual(req.beam_group.decode_slot_budget(), 2 * width)
+            self.assertEqual(req.beam_group.all_rows.numel(), width)
+            req.kv.allocate_decode(1)
+
+        batch.forward_mode = ForwardMode.DECODE
+        batch.forward_iter = 2
+        append_beam_tail(batch)
+        self.assertEqual(batch.req_pool_indices.tolist(), [7, 6, 2, 5])
+        self.table[batch.req_pool_indices, 4] = torch.arange(40, 44, dtype=torch.int32)
+        # Penalize the first leader and the second member via the full-vocab
+        # normalizer. All winners must use slots 42 and 41, respectively.
+        logits = torch.zeros(4, _Model.vocab_size)
+        logits[[0, 3], 31] = 100
+        launch(logits)
+        entries = batch.beam_tail.entries
+        self.assertEqual(
+            [(e.active_width, e.beam_width) for e in entries], [(2, 3), (2, 2)]
+        )
+        for entry, slot in zip(entries, (42, 41), strict=True):
+            group = entry.group
+            self.assertEqual(group.active_width, entry.beam_width)
+            self.assertEqual(group.d2_width, entry.active_width)
+            self.assertEqual(
+                self.table[group.all_rows, 4].tolist(), [slot] * entry.beam_width
+            )
+        self.assertFalse(self.freed)
+        coord.commit_decode(reqs, 2)
+        self.assertCountEqual(self.freed, [40, 43])
+        for req in reqs:
+            coord._abort_group(req.beam_group)
+        self.assertCountEqual(self.freed, [40, 41, 42, 43])
+        self.assertCountEqual(self.returned, [2, 0, 5])
 
     def test_abort_reclaims_only_allocated_slots(self):
         self._run("compact_d2", roots=(0, 3), cancel="retract")

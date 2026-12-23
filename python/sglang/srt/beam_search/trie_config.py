@@ -48,6 +48,15 @@ TRIE_OUTPUT_HEAD_CONFIG_KEY = "beam_trie_output_head"
 TRIE_OUTPUT_HEAD_FORMAT_VERSION = 1
 
 
+def compact_frontier_width(beam_width: int, valid_roots: int) -> int:
+    """D2 parents for a compact trie request, given level_cardinalities[0].
+
+    Each valid root contributes at most one parent. A sparse catalog can
+    have fewer roots than beams even when the codebook is larger than both.
+    """
+    return min(beam_width, valid_roots)
+
+
 def compact_d2_enabled() -> bool:
     from sglang.srt.environ import envs
 

@@ -433,6 +433,8 @@ class BeamTrieConstraint:
                 f"({prefix_codes.shape[0]})"
             )
         values, tokens = torch.cat(vals), torch.cat(toks)
+        # D1 always selects W outputs. This pads columns only when W > C.
+        # For R < W <= C the root mask already supplies the -inf candidates.
         if depth == 0 and values.shape[1] < num_candidates:
             padding = num_candidates - values.shape[1]
             values = torch.cat(

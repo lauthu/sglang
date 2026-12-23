@@ -13,12 +13,12 @@
 # ==============================================================================
 """Scheduler wiring for beam search (columnar member-row architecture).
 
-A beam_width=k request runs as one leader Req plus k-1 bare member rows:
+A beam_width=W request reserves one leader Req plus W-1 bare member rows,
 physical req_to_token rows tracked columnarly on the group, with no Req
-object behind them. The member rows are appended to the decode batch's row
-tensors just before allocation (batch_tail.append_beam_tail) and sliced
-off the logits before sampling (tp_worker), so the reqs-aligned world never
-sees them. Hooks: admission (validate_and_init), selection at the forward's
+object behind them. batch_tail.append_beam_tail appends the first
+active_width-1 members just before decode allocation. tp_worker slices
+their logits off before sampling, so the reqs-aligned world never sees
+them. Hooks: admission (validate_and_init), selection at the forward's
 relay point, and lifecycle (member spawn at the leader's prefill relay,
 finalize at group finish).
 
@@ -46,7 +46,6 @@ import torch
 from sglang.srt.beam_search.beam_group import BeamGroup, BeamGroupState
 from sglang.srt.beam_search.fork import (
     MEMBER_LENGTH_MARGIN,
-    StagedOrphans,
     alias_members_prompt_kv,
     collect_orphan_slots,
     free_member_rows,
@@ -54,7 +53,11 @@ from sglang.srt.beam_search.fork import (
     remap_kv_mapping,
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
-from sglang.srt.beam_search.trie_config import compact_d2_enabled, get_beam_trie_config
+from sglang.srt.beam_search.trie_config import (
+    compact_d2_enabled,
+    compact_frontier_width,
+    get_beam_trie_config,
+)
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -425,15 +428,19 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             and self.trie_constraint is not None
             and group.device_history
         ):
-            roots = self.trie_constraint.level_cardinalities[0]
-            if roots < group.beam_width:
+            active_width = compact_frontier_width(
+                group.beam_width, self.trie_constraint.level_cardinalities[0]
+            )
+            if active_width < group.beam_width:
                 # Native D1 ranks all live roots before the -inf padding.
                 # Keep the staged selection intact for history and reserve
                 # every member row for D3. Only the D2 inputs shrink.
-                group.d2_width = group.active_width = roots
-                group.frontier_cum_logprobs = group.frontier_cum_logprobs[:roots]
-                group.trie_prefix_codes = group.trie_prefix_codes[:roots]
-                self._stash_next_tokens(group.all_rows[:roots], next_tokens[:roots])
+                group.d2_width = group.active_width = active_width
+                group.frontier_cum_logprobs = group.frontier_cum_logprobs[:active_width]
+                group.trie_prefix_codes = group.trie_prefix_codes[:active_width]
+                self._stash_next_tokens(
+                    group.all_rows[:active_width], next_tokens[:active_width]
+                )
                 return
         self._stash_next_tokens(group.all_rows, next_tokens)
 
@@ -545,16 +552,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             )
             group.advance_final_frontier(fsel, tick)
             return fsel.tokens, None
-        # Capture runs on a scratch group without the scheduler's row table.
-        # D1 also has a short input, so check the depth before padding D2.
-        pad_to = None
-        if (
-            self.trie_constraint is not None
-            and group.device_history
-            and group.num_generated == 1
-            and top_logprobs.shape[0] < k
-        ):
-            pad_to = k
+        # Only compact D2 has A < W. Keep W rows in the logical ranking
+        # even for sparse tries with W smaller than the codebook.
+        compact = group.active_width < k
+        if compact:
+            assert (
+                group.num_generated == 1 and top_logprobs.shape[0] == group.active_width
+            )
         sel = joint_select(
             group.frontier_cum_logprobs,
             top_logprobs,
@@ -564,7 +568,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             num_output_candidates=(
                 k if self.trie_constraint is not None else group.num_candidates
             ),
-            pad_parent_rows_to=pad_to,
+            pad_parent_rows_to=k if compact else None,
         )
         group.advance_frontier(sel, tick)
         if self.trie_constraint is not None:
@@ -635,9 +639,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 # covers the KV computed through this step.
                 seq_len=group.leader.kv.kv_committed_len,
             )
-            # Only now do all reserved rows have a valid decode suffix.
-            group.active_width = group.beam_width
-            group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            group.stage_kv_remap(tick, old_map, new_map)
             # Length placeholder only; the DAG owns history and member rows
             # have no host state.
             group.leader.output_ids.append(0)

@@ -209,7 +209,7 @@ def build_trie_row_levels(
         ]
         for entry in batch.beam_tail.entries:
             level = min(entry.group.num_generated, max_level)
-            row_levels.extend([level] * (entry.end - entry.start))
+            row_levels.extend([level] * (entry.active_width - 1))
         assert len(row_levels) == len(batch.seq_lens)
         return async_h2d(row_levels, dtype=torch.int64, device=batch.device)
     return None

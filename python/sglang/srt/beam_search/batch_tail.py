@@ -20,7 +20,7 @@ batch class carries only the beam_tail field and one-line hook calls.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, List, NamedTuple
+from typing import TYPE_CHECKING, List, NamedTuple
 
 import msgspec
 import torch
@@ -28,15 +28,30 @@ import torch
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.beam_group import BeamGroup
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
 class BeamTailEntry(NamedTuple):
-    group: Any
+    """One decode launch. Selectors read A parents (leader plus [start, end))
+    and produce W ordered winners. Parent indices and old KV refer to A.
+    Destination rows and new KV refer to W.
+    """
+
+    group: BeamGroup
     leader_idx: int  # index into batch.reqs
     start: int  # tail-relative
     end: int
+
+    @property
+    def active_width(self) -> int:
+        # This span survives the group's expansion during the same tick.
+        return 1 + self.end - self.start
+
+    @property
+    def beam_width(self) -> int:
+        return self.group.beam_width
 
 
 class BeamTail(msgspec.Struct):

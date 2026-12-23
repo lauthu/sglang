@@ -76,6 +76,7 @@ class BeamGroup:
         device: torch.device | str = "cpu",
         device_history: bool = False,
     ):
+        # W is fixed for admission, row reservation and ordered selection.
         self.beam_width = beam_width
         self.num_candidates = 2 * beam_width
         self.length_penalty = length_penalty
@@ -115,8 +116,9 @@ class BeamGroup:
         self.member_rows_cpu: Optional[torch.Tensor] = None
         # Device [k]: leader row first, then member_rows (frontier-row order).
         self.all_rows: Optional[torch.Tensor] = None
-        # All rows stay reserved. Only the first decode (D2) may run a
-        # narrower prefix. Keep its width for KV accounting after expansion.
+        # active_width counts decode inputs including the leader. Compact D2
+        # uses A = min(W, valid roots) until KV remapping fills all W rows.
+        # d2_width retains that first allocation for subsequent KV accounting.
         self.d2_width = beam_width
         self.active_width = beam_width
         # Staged by the launch half; the deferred half frees them, gated on the
@@ -139,6 +141,19 @@ class BeamGroup:
     @property
     def num_member_rows(self) -> int:
         return 0 if self.member_rows is None else self.active_width - 1
+
+    def stage_kv_remap(
+        self, tick: int, old_mapping: torch.Tensor, new_mapping: torch.Tensor
+    ) -> None:
+        """Record a completed A-to-W remap for deferred orphan reclamation.
+
+        Both separate and fused selectors must populate all W destinations
+        before publishing the expanded frontier to the next decode launch.
+        """
+        assert old_mapping.size(0) == self.active_width
+        assert new_mapping.size(0) == self.beam_width
+        self.pending_orphans.append(StagedOrphans(tick, old_mapping, new_mapping))
+        self.active_width = self.beam_width
 
     def extra_uncached_tokens(self) -> int:
         """Uncached KV the group holds beyond the leader's own window, which the

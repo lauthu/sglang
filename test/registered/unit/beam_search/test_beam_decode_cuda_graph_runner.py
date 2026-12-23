@@ -41,6 +41,7 @@ from sglang.srt.beam_search.shared_context_attention_variable_width import (
     VariableWidthSharedContextInput,
     build_variable_width_metadata,
 )
+from sglang.srt.beam_search.trie_config import compact_frontier_width
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -115,24 +116,25 @@ class TestBeamGraphInputs(CustomTestCase):
                     self.assertEqual(loaded.tolist(), value.tolist(), field.name)
                 self.assertEqual(tensors, 5)
 
-    def test_stream_k_replays_compact_d2_and_full_d3_together(self):
-        """The trie head and Stream-K must agree on live rows despite full reservations."""
-        d2, d3 = (BeamGroup(beam_width=4, max_new_tokens=3) for _ in range(2))
-        members = torch.arange(2, 8).view(2, 3)
-        for depth, group in enumerate((d2, d3), start=1):
+    def _mixed_trie_batch(self, valid_roots):
+        # Two D2 requests and a D3 request that has expanded back to full width.
+        groups = [BeamGroup(beam_width=w, max_new_tokens=3) for w in (5, 2, 4)]
+        members = torch.arange(3, 11).split((4, 1, 3))
+        for group, depth, rows in zip(groups, (1, 1, 2), members, strict=True):
             group.prompt_len = 5
             group.num_generated = depth
-            group.d2_width = 2
-            group.member_rows = group.member_rows_cpu = members[depth - 1]
-        d2.active_width = 2
-        lens = torch.tensor([6, 7])
+            group.d2_width = compact_frontier_width(group.beam_width, valid_roots)
+            if depth == 1:
+                group.active_width = group.d2_width
+            group.member_rows = group.member_rows_cpu = rows
+        lens = torch.tensor([6, 6, 7])
         batch = SimpleNamespace(
-            reqs=[SimpleNamespace(beam_group=g) for g in (d2, d3)],
+            reqs=[SimpleNamespace(beam_group=g) for g in groups],
             forward_mode=ForwardMode.DECODE,
             device=torch.device("cpu"),
             beam_tail=None,
-            req_pool_indices=torch.arange(2),
-            req_pool_indices_cpu=torch.arange(2),
+            req_pool_indices=torch.arange(3),
+            req_pool_indices_cpu=torch.arange(3),
             seq_lens=lens,
             seq_lens_cpu=lens,
             orig_seq_lens=lens,
@@ -142,31 +144,53 @@ class TestBeamGraphInputs(CustomTestCase):
         with patch.object(
             trie_output_head,
             "get_beam_trie_config",
-            return_value=SimpleNamespace(num_codebooks=3),
+            return_value=SimpleNamespace(num_codebooks=3, codebook_size=8),
         ):
             levels = trie_output_head.build_trie_row_levels(batch, runner)
-        grid = StreamKGrid(q_heads=1, num_ctas=2)
-        beam = BeamForwardInputs(
-            levels, build_variable_width_metadata(batch, stream_k_grid=grid)
-        )
-        inputs = BeamGraphInputs(
-            trie_levels_input=TrieLevelsInput(max_rows=8, device="cpu"),
-            shared_context_input=VariableWidthSharedContextInput(
-                max_rows=8, device="cpu", stream_k_grid=grid
-            ),
-            logits_in_lm_head_dtype=False,
-        )
-        captured = inputs.prepare_capture_inputs(8)
-        self.assertTrue(inputs.can_replay(beam, graph_size=8))
-        inputs.load_replay_inputs(beam)
+        return batch, levels
 
-        # Two leaders followed by one D2 member and three D3 members.
-        parts = captured.attention_metadata.parts
-        torch.testing.assert_close(parts.plan, beam.attention_metadata.parts.plan)
+    def test_variable_width_replays_compact_d2_and_full_d3_together(self):
+        """Both variable-width kernels see 9 active rows in a graph of 10, with 11 reserved."""
+        batch, levels = self._mixed_trie_batch(valid_roots=3)
+        # Slots 5 and 6 stay reserved for the first request's D3.
+        self.assertEqual(batch.req_pool_indices.tolist(), [0, 1, 2, 3, 4, 7, 8, 9, 10])
+        for grid in (None, StreamKGrid(q_heads=1, num_ctas=2)):
+            with self.subTest(grid=grid):
+                beam = BeamForwardInputs(
+                    levels, build_variable_width_metadata(batch, stream_k_grid=grid)
+                )
+                inputs = BeamGraphInputs(
+                    trie_levels_input=TrieLevelsInput(max_rows=10, device="cpu"),
+                    shared_context_input=VariableWidthSharedContextInput(
+                        max_rows=10, device="cpu", stream_k_grid=grid
+                    ),
+                    logits_in_lm_head_dtype=False,
+                )
+                captured = inputs.prepare_capture_inputs(10)
+                self.assertTrue(inputs.can_replay(beam, graph_size=10))
+                inputs.load_replay_inputs(beam)
+
+                parts = captured.attention_metadata.parts
+                torch.testing.assert_close(
+                    parts.plan, beam.attention_metadata.parts.plan
+                )
+                self.assertEqual(parts.row_count.item(), 9)
+                self.assertEqual(
+                    captured.trie_levels[:9].tolist(), [1, 1, 2, 1, 1, 1, 2, 2, 2]
+                )
+                tiles = parts.tiles.view(-1, TILE_FIELDS)[: parts.tile_count.item()]
+                self.assertEqual(
+                    tiles[:, :3].tolist(), [[0, 3, 2], [1, 5, 1], [2, 6, 3]]
+                )
+
+    def test_leader_only_frontiers_keep_their_own_tiles(self):
+        batch, levels = self._mixed_trie_batch(valid_roots=1)
+        self.assertEqual(batch.req_pool_indices.tolist(), [0, 1, 2, 8, 9, 10])
+        self.assertEqual(levels.tolist(), [1, 1, 2, 2, 2, 2])
+        parts = build_variable_width_metadata(batch, stream_k_grid=None).parts
         self.assertEqual(parts.row_count.item(), 6)
-        self.assertEqual(captured.trie_levels[:6].tolist(), [1, 2, 1, 2, 2, 2])
-        tiles = parts.tiles.view(-1, TILE_FIELDS)[: parts.tile_count.item()]
-        self.assertEqual(tiles[:, :3].tolist(), [[0, 2, 1], [1, 3, 3]])
+        tiles = parts.tiles.view(-1, TILE_FIELDS)
+        self.assertEqual(tiles[:, :3].tolist(), [[0, 3, 0], [1, 3, 0], [2, 3, 3]])
 
     def test_only_a_batch_that_fits_the_graph_replays(self):
         inputs = _inputs(8)

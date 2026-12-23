@@ -47,6 +47,7 @@ class _CapturedSelection:
             device=pieces[0].device,
             device_history=True,
         )
+        scratch.active_width = group.active_width
 
         def execute():
             scratch.num_generated = depth
@@ -130,14 +131,14 @@ def _selection_layout(constraint, group, pieces, normalizers):
     ):
         return None
 
-    # D2 can have a compact input frontier. D3 always consumes the full
-    # beam, and a single active row has no tail to replay.
-    rows = prefix.shape[0]
+    # A single-root D2 still has two pieces, with an empty member slice.
+    # D3 always consumes the full beam.
+    rows = group.active_width
     size = constraint.config.codebook_size
     if (
-        not 1 < rows <= group.beam_width
+        not 1 <= rows <= group.beam_width
         or (depth == 2 and rows != group.beam_width)
-        or prefix.shape[1] != depth
+        or prefix.shape != (rows, depth)
         or group.frontier_cum_logprobs.shape != (rows,)
         or pieces[0].shape != (1, size)
         or pieces[1].shape != (rows - 1, size)

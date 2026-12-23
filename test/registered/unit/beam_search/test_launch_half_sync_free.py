@@ -188,6 +188,7 @@ class TestSelectionLayout(CustomTestCase):
         def key(rows, depth=1, width=BEAM, constraint=trie):
             group = BeamGroup(beam_width=width, max_new_tokens=3, device_history=True)
             group.num_generated = depth
+            group.active_width = rows
             group.trie_prefix_codes = torch.empty(rows, depth, dtype=torch.int64)
             group.frontier_cum_logprobs = torch.empty(rows)
             pieces = [torch.empty(n, CODEBOOK) for n in (1, rows - 1)]
@@ -198,7 +199,7 @@ class TestSelectionLayout(CustomTestCase):
         self.assertIsNotNone(compact)
         self.assertNotEqual(compact, key(4, width=BEAM + 1))
         self.assertNotEqual(compact, key(4, constraint=_trie(4, "cpu")))
-        self.assertIsNone(key(1))
+        self.assertIsNotNone(key(1, constraint=_trie(1, "cpu")))
         self.assertIsNone(key(BEAM + 1))
         self.assertIsNone(key(4, depth=2))
         self.assertIsNotNone(key(BEAM, depth=2))
@@ -212,6 +213,10 @@ class TestSelectionLayout(CustomTestCase):
         norms = [torch.empty(n, 2) for n in (1, 3)]
         self.assertIsNone(_selection_layout(trie, group, pieces, norms))
         group.trie_prefix_codes = torch.zeros(4, 1, dtype=torch.int64)
+        # Consistent tensors with stale group metadata must not replay.
+        self.assertIsNone(_selection_layout(trie, group, pieces, norms))
+        group.active_width = 4
+        self.assertIsNotNone(_selection_layout(trie, group, pieces, norms))
         for invalid in (None, norms[:1], [norms[0], norms[1][:1]]):
             self.assertIsNone(_selection_layout(trie, group, pieces, invalid))
         group.frontier_cum_logprobs = torch.zeros(BEAM)
@@ -246,8 +251,7 @@ class TestBeamLaunchHalf(CustomTestCase):
                     self.assertEqual(len(group._pending_steps), 3)
                     self.assertEqual(group.active_width, BEAM)
                 if replay:
-                    # A single root falls back to eager D2. D3 is always full.
-                    self.assertEqual(cache.captures, 1 if roots == 1 else 2)
+                    self.assertEqual(cache.captures, 2)
                     self.assertEqual(cache.replays, 2 * NUM_GROUPS * cache.captures)
 
     def test_compact_graph_refreshes_inputs_and_preserves_prior_selection(self):
@@ -300,6 +304,9 @@ class TestBeamLaunchHalf(CustomTestCase):
         other.level1_masks[:, 1::2] = False
         saved.append((select(other, True, True), select(other, True, False)))
         self.assertEqual((cache.captures, cache.replays), (2, 3))
+        single = _trie(1)
+        saved.append((select(single, False, True), select(single, False, False)))
+        self.assertEqual((cache.captures, cache.replays), (3, 4))
         for actual, expected in saved:
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
