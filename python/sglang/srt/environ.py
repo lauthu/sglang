@@ -827,6 +827,8 @@ class Envs:
     # Beam search without a trie: select with the row logsumexp kernel, on the LM
     # head's logits instead of an fp32 copy. False restores torch.logsumexp on fp32.
     SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
+    # Limit the first decode to the valid trie roots while reserving all beam rows.
+    SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION = EnvBool(False)
     # Replay the trie beam selection step as a CUDA graph.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
@@ -3207,6 +3209,11 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
     )
 } | {
+    "SGLANG_BEAM_FIRST_LEVEL_MODE": _DeprecatedEnv(
+        note="This variable has no effect. Set "
+        "SGLANG_ENABLE_BEAM_TRIE_FRONTIER_COMPACTION=1 to compact the trie "
+        "frontier or leave it unset for full width."
+    ),
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."

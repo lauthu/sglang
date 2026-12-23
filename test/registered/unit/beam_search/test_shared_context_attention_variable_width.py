@@ -216,7 +216,7 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
             self.assertFalse(inputs.can_replay(beam, graph_size=512))
 
     def test_layout_buffer_holds_the_most_tiles_of_the_largest_graph(self):
-        """The all-two-beam batch with a stream-K plan exactly fills the graph's layout buffer."""
+        """Single-root frontiers with a stream-K plan fill the layout buffer."""
         max_rows = 64
         grid = StreamKGrid(q_heads=1, num_ctas=7)
         shared_context_input = VariableWidthSharedContextInput(
@@ -224,7 +224,7 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
         )
         graph_layout = shared_context_input.prepare_capture_inputs(max_rows).layout
         metadata = build_variable_width_metadata(
-            _decode_batch((2,) * (max_rows // 2)), stream_k_grid=grid
+            _decode_batch((1,) * max_rows), stream_k_grid=grid
         )
         self.assertEqual(len(metadata.layout), len(graph_layout))
         shared_context_input.load_replay_inputs(metadata)

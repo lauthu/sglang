@@ -20,7 +20,7 @@ batch class carries only the beam_tail field and one-line hook calls.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, List, NamedTuple
+from typing import TYPE_CHECKING, List, NamedTuple
 
 import msgspec
 import torch
@@ -28,15 +28,30 @@ import torch
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.beam_group import BeamGroup
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
 class BeamTailEntry(NamedTuple):
-    group: Any
+    """One decode launch. Selectors read A parents (leader plus [start, end))
+    and produce W ordered winners. Parent indices and old KV refer to A.
+    Destination rows and new KV refer to W.
+    """
+
+    group: BeamGroup
     leader_idx: int  # index into batch.reqs
     start: int  # tail-relative
     end: int
+
+    @property
+    def active_width(self) -> int:
+        # This span survives the group's expansion during the same tick.
+        return 1 + self.end - self.start
+
+    @property
+    def beam_width(self) -> int:
+        return self.group.beam_width
 
 
 class BeamTail(msgspec.Struct):
@@ -45,7 +60,7 @@ class BeamTail(msgspec.Struct):
 
 
 def append_beam_tail(batch: ScheduleBatch) -> None:
-    """Append every live group's member rows after the reqs-aligned rows, so the
+    """Append active member rows after the reqs-aligned rows, so the
     decode forward (allocation, relay resolve, attention) covers them."""
     # Reqs-sized host metadata (sampling_info, top_logprobs_nums, rids, ...) is
     # intentionally NOT extended; the worker slices the tail off before sampling.
@@ -61,9 +76,13 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
         if group is None or group.member_rows is None or group.retired:
             continue
         m = group.num_member_rows
+        # Keep even a leader-only entry so decode still runs its selection.
         entries.append(BeamTailEntry(group, i, t, t + m))
-        tails.append(group.member_rows)
-        tails_cpu.append(group.member_rows_cpu)
+        rows, rows_cpu = group.member_rows, group.member_rows_cpu
+        if m < rows.shape[0]:
+            rows, rows_cpu = rows[:m], rows_cpu[:m]
+        tails.append(rows)
+        tails_cpu.append(rows_cpu)
         leader_idx.append(i)
         widths.append(m)
         t += m

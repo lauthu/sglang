@@ -176,7 +176,8 @@ def build_metadata(
             batch, model_runner
         )
 
-    widths = [entry.end - entry.start + 1 for entry in entries]
+    # Bucket by the rows in this forward, including compact D2 inputs.
+    widths = [entry.active_width for entry in entries]
     if any(width <= 1 for width in widths):
         return None
     if sum(widths) != len(batch.seq_lens):

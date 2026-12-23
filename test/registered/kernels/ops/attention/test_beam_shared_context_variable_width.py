@@ -231,10 +231,12 @@ class TestVariableWidthSharedContextAttention(CustomTestCase):
                 widths=(2, 129, 300), prompt_lens=(5, 1000, 64), decode_lens=(3, 1, 2)
             ),
             dict(widths=(2,) * 40, prompt_lens=(64,) * 40, decode_lens=(1,) * 40),
+            # Single-root D2 batches can have more tiles than half the row count.
+            dict(widths=(1,) * 257, prompt_lens=(8,) * 257, decode_lens=(1,) * 257),
             dict(
-                widths=(2, 256, 3, 2),
-                prompt_lens=(900, 2048, 3000, 1),
-                decode_lens=(2, 1, 1, 6),
+                widths=(2, 256, 3, 2, 1),
+                prompt_lens=(900, 2048, 3000, 1, 7),
+                decode_lens=(2, 1, 1, 6, 1),
             ),
         )
         cases = tuple(

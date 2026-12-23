@@ -127,18 +127,18 @@ def build_variable_width_metadata(
     decode_lens = []
     rows_in_groups = 0
     for entry in batch.beam_tail.entries:
-        num_members = entry.end - entry.start
+        active_width = entry.active_width
         prompt_len = int(entry.group.prompt_len)
         decode_len = leader_seq_lens[entry.leader_idx] - prompt_len
-        # Ordinary attention takes a group without member rows or generated tokens.
-        if num_members < 1 or decode_len < 1:
+        # A single valid root has a leader tile with zero members. A
+        # finished leader has no entry and fails the row count check below.
+        if decode_len < 1:
             return None
-        beam_width = num_members + 1
-        rows_in_groups += beam_width
-        for first_beam in range(0, beam_width, BEAMS_PER_TILE):
+        rows_in_groups += active_width
+        for first_beam in range(0, active_width, BEAMS_PER_TILE):
             leader_rows.append(entry.leader_idx)
             first_member_rows.append(num_leader_rows + entry.start)
-            member_counts.append(num_members)
+            member_counts.append(active_width - 1)
             prompt_lens.append(prompt_len)
             first_beams.append(first_beam)
             decode_lens.append(decode_len)
@@ -213,8 +213,8 @@ class VariableWidthSharedContextInput:
     """Graph buffer: all graph sizes share one layout buffer, sized for the largest."""
 
     def __init__(self, *, max_rows: int, device, stream_k_grid: Optional[StreamKGrid]):
-        # Most tiles: every group has the fewest beams, two, and so one tile.
-        max_tiles = max_rows // 2
+        # A batch of single-root D2 frontiers needs one tile per active row.
+        max_tiles = max_rows
         layout_plan_len = _plan_len(stream_k_grid)
         layout = torch.zeros(
             HEADER_FIELDS + layout_plan_len + TILE_FIELDS * max_tiles,
