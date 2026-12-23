@@ -5,19 +5,46 @@ import ctypes
 import logging
 import struct
 import threading
-from functools import cache
+from functools import cache, partial
 
 import cutlass
 import torch
 from cuda.bindings import driver
 from cutlass import Float32, Int32, Int64, cute
 from cutlass.base_dsl.common import DSLBaseError
+from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from sglang.kernels.ops.gemm.beam.cute_utils import _asm as _asm
 from sglang.kernels.ops.sampling.beam.common import BLOCK, INLINE_GROUPS
 
 logger = logging.getLogger(__name__)
+
+
+class _RowKernel:
+    """Independent CTAs with fixed tensor arguments, bound before graph capture."""
+
+    def __init__(self, kernel, blocks, threads):
+        self.kernel = kernel
+        self.blocks = blocks
+        self.threads = threads
+
+    @cute.jit
+    def __call__(self, tensors: tuple, stream: driver.CUstream):
+        self.kernel(*tensors).launch(
+            grid=[self.blocks, 1, 1], block=[self.threads, 1, 1], stream=stream
+        )
+
+
+def bind_row_kernel(kernel, blocks, *tensors, threads=BLOCK):
+    """Keep the compiled executor and its borrowed buffers alive together."""
+    compiled = cute.compile(
+        _RowKernel(kernel, blocks, threads),
+        tuple(from_dlpack(t, enable_tvm_ffi=True) for t in tensors),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
+    return partial(compiled, tensors)
 
 
 @cute.jit

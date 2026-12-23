@@ -1,2 +1,2 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared beam operators and Mega selection."""
+"""Shared beam operators, D1 pruning and Mega selection."""

@@ -2,12 +2,16 @@
 """Replay checks for cooperative D0, dense D1 and dense or CSR D2."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.kernels.ops.gemm.beam.tiles import num_tiles
-from sglang.kernels.ops.gemm.beam.trie_head_projection import merge_tile_stats
+from sglang.kernels.ops.gemm.beam.trie_head_projection import (
+    fused_trie_head_project,
+    merge_tile_stats,
+)
 from sglang.kernels.ops.sampling.beam.common import supported_arch
 from sglang.kernels.ops.sampling.beam.mega import trie as mega_trie
 from sglang.kernels.ops.sampling.beam.mega.trie import (
@@ -458,6 +462,257 @@ class TestMegaBeamTrie(CustomTestCase):
     def test_dense_d1_remap(self):
         self._check(1, [2000], 8192)
         self._check(1, [1800], 256)
+
+    def _pruning_weights(self, vocab, hidden_size):
+        from sglang.kernels.ops.sampling.beam.d1_pruning import (
+            supports_conditional_graphs,
+        )
+        from sglang.srt.utils.device import get_cuda_version
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        if get_cuda_version() < (12, 8) or not supports_conditional_graphs():
+            self.skipTest("D1 pruning requires CUDA 12.8+ and conditional graphs")
+        gen = torch.Generator(device=device).manual_seed(1221)
+        weight = torch.empty((vocab, hidden_size), device=device, dtype=torch.bfloat16)
+        return weight.normal_(std=0.02, generator=gen), gen
+
+    def test_d1_projection_plans_replay(self):
+        from sglang.kernels.ops.sampling.beam.d1_pruning import D1ProjectionGraph
+        from sglang.kernels.ops.sampling.beam.d1_pruning.plans import D1ProjectionPlans
+
+        vocab, c, start = 176384, 8192, 151669
+        weight, gen = self._pruning_weights(vocab, 2048)
+        device = weight.device
+        major, _ = torch.cuda.get_device_capability(device)
+        mask = torch.zeros((c, c), device=device, dtype=torch.bool)
+        mask[:, 7::128] = True
+        meta = build_trie_metadata(child_masks=mask, codebook_size=c)
+
+        # Two single widths coexist. On SM120, W=768 needs a different
+        # retention grain. On SM90/100, W=1034 shares a bucket with two W=517.
+        single = ((512,), (1,))
+        wide = ((768 if major == 12 else 1034,), (1,))
+        cases = [(single, [0]), (wide, [2])]
+        if major in (9, 10):
+            mixed = ((517,) * 5, (1, 2, 1, 2, 1))
+            pair = ((517, 517), (1, 1))
+            cases.extend(
+                [
+                    (mixed, [0, 2, 1]),
+                    (pair, [2, 2]),
+                    (mixed, [2, 1, 0]),
+                    (pair, [1, 0]),
+                    (((1034, 512), (1, 2)), [2]),
+                    (((512, 1034), (1, 1)), [0, 1]),
+                    (mixed, [0, 0, 0]),
+                    (mixed, [2, 2, 2]),
+                ]
+            )
+        cases.extend([(wide, [1]), (single, [2])])
+        plans = D1ProjectionPlans()
+        # Register each constituent width and the total physical row buckets.
+        buckets = {w for (ws, _), _routes in cases for w in ws}
+        buckets.update(sum(ws) for (ws, _), _routes in cases)
+        if major == 12:
+            buckets.add(5 * 512)  # A valid multiple on SM90/100.
+        inputs = {n: weight.new_empty((n, 2048)) for n in buckets}
+        for hidden in inputs.values():
+            plans.record(
+                SimpleNamespace(hidden=hidden, weight=weight, token_start=start)
+            )
+        plans.prepare(meta, 7, fixed=None)
+        self.assertEqual(len({g.logits.data_ptr() for g in plans.graphs.values()}), 1)
+        for key in (single, wide):
+            self.assertIsInstance(plans.graphs[key], D1ProjectionGraph)
+        if major == 12:
+            self.assertEqual(set(plans.graphs), {single, wide})
+            self.assertEqual(plans.graphs[wide].kept, 384)
+
+        # Routes 0/1/2 force acceptance, full projection and omitted-row repair.
+        # Every replay overwrites the previous layout's input and stats.
+        for key, routes in cases:
+            graph = plans.graphs[key]
+            widths, depths = key
+            levels = torch.empty(sum(widths), device=device, dtype=torch.int64)
+            tail = len(widths)
+            groups, prefixes = [], []
+            for i, (w, d) in enumerate(zip(widths, depths, strict=True)):
+                rows = torch.tensor([i, *range(tail, tail + w - 1)], device=device)
+                tail += w - 1
+                levels[rows] = d
+                if d == 1:
+                    groups.append(rows)
+                    prefixes.append(
+                        torch.randperm(c, device=device, generator=gen)[:w, None]
+                    )
+
+            hidden = inputs[sum(widths)].normal_(std=0.25, generator=gen)
+            priors = []
+            for rows, route in zip(groups, routes, strict=True):
+                prior = torch.zeros(len(rows), device=device, dtype=torch.float32)
+                if route == 0:
+                    prior[:-128] = -80
+                elif route == 1:
+                    hidden[rows[0], -1] = 129
+                priors.append(prior)
+            ref_z, ref_stats = fused_trie_head_project(
+                hidden,
+                weight,
+                levels,
+                vocab_size=vocab,
+                token_start=start,
+                codebook_size=c,
+                defer_merge=True,
+            )
+            args = hidden, weight, start, widths, depths, prefixes, priors
+            z, stats = plans.project(*args, 7)
+            self.assertEqual(graph.routes.tolist(), routes)
+            sentinel = priors[0].new_tensor([1e10, 1.0]).view(torch.int64)
+            orders, kept = graph.ids, graph.kept
+            if len(widths) == 1:
+                orders, kept = (orders,), (kept,)
+            for rows, ids, k, route in zip(groups, orders, kept, routes, strict=True):
+                if route == 0:
+                    ref_stats[rows[ids[k:].long()]] = sentinel
+            self.assertTrue(torch.equal(z.view(torch.int32), ref_z.view(torch.int32)))
+            self.assertTrue(torch.equal(stats, ref_stats))
+
+        # A stale epoch and a cleared runner must both decline without recapture.
+        self.assertIsNone(plans.project(*args, 8))
+        plans.clear()
+        self.assertIsNone(plans.project(*args, 7))
+
+    def test_dense_d1_pruning_replay(self):
+        for w, hidden_size, c, vocab, start in (
+            (516, 2048, 8192, 176384, 151669),
+            (516, 2048, 8192, 151936, 127360),  # Dense, tile-aligned SM100 output.
+            (516, 1024, 256, 151936, 151040),  # Tile-aligned SID band, W > C.
+            (516, 4096, 4096, 196608, 151669),
+            (517, 1536, 1000, 152001, 148005),  # Partial rank CTA and vocab tile.
+            (517, 1032, 129, 387, 0),  # Odd strides and just three codebooks.
+            (517, 1024, 64, 151936, 0),  # D1 shares the first tile.
+            (517, 1024, 33, 4093, 3994),  # D1 shares the partial last tile.
+        ):
+            with self.subTest(w=w, hidden_size=hidden_size, c=c, vocab=vocab):
+                self._check_d1_pruning(w, hidden_size, c, vocab, start)
+
+    def _check_d1_pruning(self, w, hidden_size, c, vocab, start):
+        from sglang.kernels.ops.sampling.beam.d1_pruning import D1ProjectionGraph
+
+        weight, gen = self._pruning_weights(vocab, hidden_size)
+        device = weight.device
+        mask = torch.zeros((c, c), device=device, dtype=torch.bool)
+        # Even the last 64 parents alone must be able to supply W winners.
+        stride = min(128, c // 16)
+        mask[:, 7::stride] = True
+        mask[::2, 9::stride] = True
+        meta = build_trie_metadata(child_masks=mask, codebook_size=c)
+        self.assertIsNotNone(meta)
+        graph = D1ProjectionGraph(weight, w, start, meta)
+        # The omitted rows span three 128-row tiles, including a partial
+        # last tile and an incomplete two-CTA cluster on Hopper.
+        self.assertEqual(graph.kept, 256)
+        index = torch.arange(w, dtype=graph.ids.dtype, device=device)
+        depths = torch.ones(w, device=device, dtype=torch.int64)
+        rows = torch.randperm(w, device=device, generator=gen) + 1
+        table = torch.arange((w + 2) * 8, device=device, dtype=torch.int32).view(-1, 8)
+
+        def select(z, stats, kv, prefix, prior):
+            return try_select_trie(
+                metadata=meta,
+                leader_logits=z[:1],
+                tail_logits=z[1:],
+                leader_tile_stats=stats[:1],
+                tail_tile_stats=stats[1:],
+                leader_rows=[0],
+                tail_starts=[0],
+                beam_widths=[w],
+                prefix_codes=prefix,
+                cum_logprobs=prior,
+                depth=1,
+                final=False,
+                codebook_size=c,
+                token_start=start + c,
+                child_masks=mask,
+                kv_rows=rows,
+                kv_starts=[3],
+                kv_len=1,
+                req_to_token=kv,
+            )
+
+        # Change the rank permutation and branch on each replay. Compare the
+        # packed words in original row order, including both halves on repair.
+        for case, route in (
+            ("one_class", 0),
+            ("tie", 2),
+            ("invalid", 1),
+            ("flat", 2),
+            ("late", 0),
+        ):
+            hidden = weight.new_empty((w, hidden_size)).normal_(std=0.25, generator=gen)
+            prefix = torch.randperm(max(c, w), device=device, generator=gen)
+            prefix = prefix[:w, None] % c
+            prior = torch.full((w,), -80.0, dtype=torch.float32, device=device)
+            if case == "one_class":
+                # All 128 preferred rows must fit, even though the old
+                # row & 40 quota would have admitted only 64 of them.
+                prior[(index & 40) == 40] = 0
+            elif case == "tie":
+                # One parent supplies at most 128 children. The others tie
+                # the cutoff after FP32 rounding, so repair must run.
+                prior.fill_(-(2.0**29))
+                prior[-1] = 0
+            elif case == "flat":
+                # Similar priors give overlapping bounds and a nontrivial
+                # permutation in both the retained and the omitted GEMMs.
+                prior.zero_()
+            else:
+                prior[-64:] = 0
+            if case == "invalid":
+                hidden[0, -1] = 129  # Check the last vector of every hidden size.
+
+            ref_z, ref_stats = fused_trie_head_project(
+                hidden,
+                weight,
+                depths,
+                vocab_size=vocab,
+                token_start=start,
+                codebook_size=c,
+                defer_merge=True,
+            )
+            ref_kv, kv = table.clone(), table.clone()
+            ref = select(ref_z, ref_stats, ref_kv, prefix, prior)
+            self.assertIsNotNone(ref)
+            z, stats = graph.replay(hidden, (prefix,), (prior,))
+            self.assertEqual(graph.route.item(), route, case)
+            order = torch.argsort(graph._upper, descending=True, stable=True)
+            self.assertTrue(torch.equal(graph.ids.long(), order), case)
+            if route != 1:
+                # Check every parent against its best legal full-vocabulary
+                # score before replacing omitted statistics with sentinels.
+                mx, lse = merge_tile_stats(ref_stats).unbind(1)
+                best = ref_z.masked_fill(~mask[prefix[:, 0]], -torch.inf).amax(1)
+                self.assertTrue(
+                    (graph._upper >= prior + ((best - mx) - lse)).all().item(), case
+                )
+            if case == "one_class":
+                self.assertTrue(((graph.ids[:128] & 40) == 40).all().item())
+            elif case == "tie":
+                # Equal upper bounds are ordered by original row ID.
+                self.assertTrue(torch.equal(graph.ids, index.roll(1)))
+            elif case == "flat":
+                moved = (graph.ids ^ index) & 40
+                for part in (moved[: graph.kept], moved[graph.kept :]):
+                    self.assertTrue((part == 40).any().item())
+            self.assertTrue(torch.equal(z.view(torch.int32), ref_z.view(torch.int32)))
+            if route == 0:
+                omitted = graph.ids[graph.kept :]
+                self.assertFalse(torch.isin(ref.parent_idx, omitted).any().item())
+                sentinel = prior.new_tensor([1.0e10, 1.0]).view(torch.int64)
+                ref_stats[omitted] = sentinel
+            self.assertTrue(torch.equal(stats, ref_stats), case)
+            self._assert_selection(select(z, stats, kv, prefix, prior), ref)
+            self.assertTrue(torch.equal(kv, ref_kv))
 
     def test_dense_d2(self):
         self._check(2, [1800], 256)

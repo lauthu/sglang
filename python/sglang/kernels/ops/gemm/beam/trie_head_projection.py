@@ -237,12 +237,17 @@ class ActiveSidExtract(EpiOp):
         token_start: int,
         codebook_size: int,
         num_codebooks: int,
+        *,
+        physical_rows: Optional[int] = None,
     ):
         super().__init__(name)
         self.depths_op = depths_op
         self.token_start = int(token_start)
         self.codebook_size = int(codebook_size)
         self.max_sid_col = self.token_start + int(num_codebooks) * self.codebook_size
+        # Batched D1 projection fixes the active band at launch. Its companion
+        # vector maps packed GEMM rows back to the full batch output instead.
+        self.physical_rows = physical_rows
 
     def config_key(self):
         return (
@@ -250,12 +255,16 @@ class ActiveSidExtract(EpiOp):
             self.token_start,
             self.codebook_size,
             self.max_sid_col,
+            self.physical_rows is not None,
         )
 
     def host_fake_arg(self, key, fctx):
         return make_fake_tensor(
             cutlass.Float32,
-            (fctx.m, self.codebook_size),
+            (
+                cute.sym_int() if self.physical_rows is not None else fctx.m,
+                self.codebook_size,
+            ),
             leading_dim=1,
             divisibility=1,
         )
@@ -267,6 +276,10 @@ class ActiveSidExtract(EpiOp):
         return {self.name: assume_stride_divisibility(getattr(args, self.name))}
 
     def sink_alloc_shape(self, lead, n, tile_m, tile_n, num_seqs=None):
+        # QuACK validates supplied sinks against this shape. A batched D1 launch
+        # reads a subset of GEMM rows but scatters into the full batch.
+        if self.physical_rows is not None:
+            return (self.physical_rows, self.codebook_size)
         return (*lead, self.codebook_size)
 
     def get_smem_tensor(self, gemm, params, storage_epi):
@@ -285,7 +298,10 @@ class ActiveSidExtract(EpiOp):
         )
         tile_m = ctx.tile_coord_mnkl[0]
         gDepths = cute.local_tile(smem_tensor, (ctx.tile_M,), (tile_m,))
-        gOut = cute.local_tile(param, (ctx.tile_M, self.codebook_size), (tile_m, 0))
+        if const_expr(self.physical_rows is not None):
+            gOut = param
+        else:
+            gOut = cute.local_tile(param, (ctx.tile_M, self.codebook_size), (tile_m, 0))
         limit_m = min(
             ctx.varlen_manager.len_m(ctx.batch_idx) - tile_m * ctx.tile_M,
             ctx.tile_M,
@@ -331,39 +347,56 @@ class ActiveSidExtract(EpiOp):
             for si in cutlass.range_constexpr(n_slots):
                 row = coords_g[si, 0][0]
                 if row < limit_m:
-                    row_start = Int32(self.token_start) + Int32(gDepths[row]) * Int32(
-                        self.codebook_size
-                    )
+                    if const_expr(self.physical_rows is not None):
+                        dst = Int32(gDepths[row])
+                        row_start = Int32(self.token_start)
+                    else:
+                        dst = row
+                        row_start = Int32(self.token_start) + Int32(
+                            gDepths[row]
+                        ) * Int32(self.codebook_size)
                     n_base = coords_g[si, 0][1] + n_off
                     for j in cutlass.range_constexpr(n_aliased):
                         col = n_base + cute.crd2idx((si, j), lay_n)
                         code = col - row_start
                         if (col < limit_n) & (code >= 0) & (code < self.codebook_size):
-                            gOut[row, code] = frag_g[si, j]
+                            gOut[dst, code] = frag_g[si, j]
 
 
 def _projection_mod(
     codebook_size: int,
     token_start: int,
     num_codebooks: int,
-    has_scale: bool,
+    has_scale: bool = False,
     *,
     check_oob: bool,
+    physical_rows: Optional[int] = None,
+    stats=None,
+    extra_ops=(),
 ):
-    """Extract each row's active SID codebook alongside full-vocabulary statistics."""
-    rows = _RowDepths("depths")
-    outs = {
-        "tile_stats": _TileLsePair("tile_stats", check_oob=check_oob),
-        "sid_out": ActiveSidExtract(
-            "sid_out", rows, token_start, codebook_size, num_codebooks
-        ),
-    }
+    """Attach the active SID sink to full or compacted statistics when requested."""
+    if stats is None:
+        stats = _TileLsePair("tile_stats", check_oob=check_oob)
+    outs = {"tile_stats": stats}
+    if codebook_size:
+        # Full projection reads per-row depths. Batched D1 fixes the band at launch
+        # and uses the companion vector to scatter logits back to physical rows.
+        rows = _RowDepths("depths" if physical_rows is None else "rows")
+        outs["sid_out"] = ActiveSidExtract(
+            "sid_out",
+            rows,
+            token_start,
+            codebook_size,
+            num_codebooks,
+            physical_rows=physical_rows,
+        )
+        extra_ops = (rows, *extra_ops)
     ops = {}
     if has_scale:
         ops["logit_scale"] = Scalar("logit_scale", Float32)
 
     # QuACK derives scalar operands from the selected epilogue signature.
-    epilogue = gemm_epilogue(ops=ops, outs=outs, extra_ops=(rows,))
+    epilogue = gemm_epilogue(ops=ops, outs=outs, extra_ops=extra_ops)
     out_keys = tuple(outs)
 
     def _pack(z):

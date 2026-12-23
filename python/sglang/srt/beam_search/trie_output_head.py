@@ -23,6 +23,7 @@ import torch
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
 from sglang.kernels.ops.gemm.sm120_bf16 import Sm120Bf16Linear, linear_bf16_quack
+from sglang.srt.beam_search.beam_group import BeamGroupState
 from sglang.srt.beam_search.mega_selection import (
     defer_mega_merge,
     mega_selection_enabled,
@@ -31,10 +32,13 @@ from sglang.srt.beam_search.trie_config import (
     TrieOutputHeadConfig,
     get_beam_trie_config,
 )
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils import is_cpu, is_npu
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, get_cuda_version
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.sampling.beam.d1_pruning.plans import D1ProjectionPlans
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -45,10 +49,139 @@ _DEFAULT_NORMALIZER_CHUNK_SIZE = 8192
 logger = logging.getLogger(__name__)
 
 
+class DeferredTrieProjection(msgspec.Struct, frozen=True):
+    """Borrowed model output until the worker has the live group and its priors.
+
+    The same captured model graph can replay D1, D2 or several padded groups.
+    Never infer a request's depth or width from that graph's physical row count.
+    """
+
+    hidden: torch.Tensor
+    weight: torch.Tensor
+    depths: torch.Tensor
+    token_start: int
+    processor: LogitsProcessor
+    plans: D1ProjectionPlans | None = None
+
+    @classmethod
+    def maybe_defer(cls, hidden, weight, depths, processor):
+        from sglang.kernels.ops.sampling.beam.d1_pruning.graph import (
+            BATCHED_MAJORS,
+            supports_conditional_graphs,
+            supports_d1_projection,
+        )
+
+        # Model capture mode covers warmup as well as CUDA stream capture.
+        # An eager forward has no runner-owned plans. Run full K1 inline.
+        if not envs.SGLANG_ENABLE_BEAM_DECODE_GRAPH.get() or not get_is_capture_mode():
+            return None
+
+        head = processor.beam_trie_output_head
+        config = head.config
+        fixed = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
+        rows = len(hidden)
+        # A bucket that cannot be a single request needs batched projection.
+        # On SM120 keep full K1 inside the captured model graph in this case.
+        if rows > 2048 or fixed not in (None, rows):
+            if torch.cuda.get_device_capability(hidden.device)[0] not in BATCHED_MAJORS:
+                return None
+        if (
+            processor.logit_scale not in (None, 1.0)
+            or get_cuda_version() < (12, 8)
+            or not supports_conditional_graphs()
+            or not supports_d1_projection(
+                fixed or min(rows, 2048),
+                hidden.shape[1],
+                head.vocab_size,
+                config.token_start,
+                config.codebook_size,
+            )
+        ):
+            return None
+        return cls(
+            hidden,
+            weight[: head.vocab_size],
+            depths,
+            config.token_start,
+            processor,
+        )
+
+    def full(self):
+        """Keep the physical row layout, including padding, for the original K1."""
+        return _fused_projection(self.processor, self.hidden, self.weight, self.depths)
+
+    def _try_prune(self, batch: ScheduleBatch | None, weight_epoch: int):
+        """Match live groups to the exact, unpadded leader/tail projection."""
+        tail = batch.beam_tail if batch is not None else None
+        if (
+            self.plans is None
+            or not self.plans.graphs
+            or tail is None
+            or not tail.entries
+            or len(tail.entries) != tail.num_base_rows
+            or len(batch.seq_lens) != len(self.hidden)
+        ):
+            return None
+
+        widths, depths, prefixes, priors = [], [], [], []
+        start = 0
+        for i, entry in enumerate(tail.entries):
+            group = entry.group
+            width, depth = group.beam_width, group.num_generated
+            if (
+                entry.leader_idx != i
+                or entry.start != start
+                or entry.end != start + width - 1
+                or group.retired
+                or group.state != BeamGroupState.DECODING
+                or depth not in (1, 2)
+                or group.next_step_is_final() != (depth == 2)
+            ):
+                return None
+            if depth == 1:
+                if group.leader.kv.kv_committed_len - group.prompt_len != 1:
+                    return None
+                prefixes.append(group.trie_prefix_codes)
+                priors.append(group.frontier_cum_logprobs)
+            start = entry.end
+            widths.append(width)
+            depths.append(depth)
+        if not prefixes or tail.num_base_rows + start != len(self.hidden):
+            return None
+
+        return self.plans.project(
+            self.hidden,
+            self.weight,
+            self.token_start,
+            tuple(widths),
+            tuple(depths),
+            prefixes,
+            priors,
+            weight_epoch,
+        )
+
+    def resolve(self, output, batch: ScheduleBatch | None, weight_epoch: int):
+        projected = self._try_prune(batch, weight_epoch)
+        if projected is not None:
+            output.next_token_logits, output.beam_tile_stats = projected
+            return
+
+        # Decode graphs can be padded. Complete K1 before trimming the views.
+        full = self.full()
+        output.beam_projection = None
+        n = len(batch.seq_lens) if batch is not None else len(self.hidden)
+        output.next_token_logits = full.logits[:n]
+        if full.tile_stats is not None:
+            output.beam_tile_stats = full.tile_stats[:n]
+        else:
+            output.beam_normalizer = full.normalizer[:n]
+
+
 class BeamTrieHeadOutput(msgspec.Struct, frozen=True):
-    logits: torch.Tensor
+    logits: Optional[torch.Tensor]
     normalizer: Optional[torch.Tensor]
     tile_stats: Optional[torch.Tensor] = None
+    projection: Optional[DeferredTrieProjection] = None
 
 
 def configure_model_trie_output_heads(
@@ -174,6 +307,12 @@ def compute_beam_trie_logits(
         if fused_trie_head_projection_supported(
             hidden_states, lm_head.weight, depths, output_head.vocab_size
         ):
+            if envs.SGLANG_ENABLE_BEAM_D1_PRUNING.get():
+                projection = DeferredTrieProjection.maybe_defer(
+                    hidden_states, lm_head.weight, depths, processor
+                )
+                if projection is not None:
+                    return BeamTrieHeadOutput(None, None, projection=projection)
             return _fused_projection(processor, hidden_states, lm_head.weight, depths)
 
     return _chunked_projection(processor, hidden_states, lm_head.weight, depths)
@@ -185,7 +324,7 @@ def _fused_projection(
     weight: torch.Tensor,
     depths: torch.Tensor,
 ) -> BeamTrieHeadOutput:
-    """Run full K1 on all physical rows, including graph padding."""
+    """Run full K1 for immediate and deferred projections, including padded rows."""
     from sglang.kernels.ops.gemm.beam.trie_head_projection import (
         fused_trie_head_project,
     )

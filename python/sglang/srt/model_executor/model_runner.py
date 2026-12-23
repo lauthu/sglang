@@ -1998,8 +1998,17 @@ class ModelRunner:
         """Select this runner's resolved entry and restore prior values on exit, even on error."""
         return get_model().override(**entry_leaf_values(self._execution_config()))
 
+    # Inference tensors do not always have a PyTorch version counter. Bump
+    # this before even a partial in-place write can invalidate weight checks.
+    weight_update_epoch: int = 0
+    beam_d1_metadata = None
+
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""
+        self.weight_update_epoch += 1
+        plans = getattr(self.decode_cuda_graph_runner, "d1_plans", None)
+        if plans is not None:
+            plans.clear()
         return self.model_context()
 
     # Resolved here, once, only for a runner whose process installed no table

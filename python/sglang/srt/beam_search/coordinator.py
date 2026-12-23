@@ -58,6 +58,7 @@ from sglang.srt.beam_search.joint_select import (
     joint_select,
     select_final_topk,
 )
+from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.beam_search.mega_selection import (
     decode_projection,
     mega_selection_enabled,
@@ -346,6 +347,25 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         self._num_live_groups += 1
         return None
 
+    def prepare_d1_pruning(self, model_runner) -> None:
+        # Model capture precedes scheduler trie setup. Keep only the immutable
+        # index on the model runner so later captures can prepare their own plans.
+        if not envs.SGLANG_ENABLE_BEAM_DECODE_GRAPH.get():
+            logger.warning(
+                "D1 pruning requires SGLANG_ENABLE_BEAM_DECODE_GRAPH=1, using full K1."
+            )
+            return
+        if self.trie_constraint is None or self._mega_selector is None:
+            return
+        model_runner.beam_d1_metadata = self._mega_selector.d1_metadata
+        prepare = getattr(
+            model_runner.decode_cuda_graph_runner, "prepare_d1_pruning", None
+        )
+        if prepare is None:
+            logger.warning("Beam decode graphs unavailable, using full K1.")
+        else:
+            prepare()
+
     def pending_member_rows(self, batch: ScheduleBatch) -> int:
         """Rows admitted-but-not-yet-spawned groups will claim; the admission
         gate subtracts this so it never over-commits the req slot pool."""
@@ -521,6 +541,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         capture = logits_output.beam
         mega_selected = self._mega_select_decode(tail, capture, batch.forward_iter)
         declined = len(mega_selected) < len(tail.entries)
+        projection = getattr(logits_output, "beam_projection", None)
+        if projection is not None:
+            logits_output.beam_projection = None
+            # Only a declined D1 can expose omitted-row sentinels. D2 already
+            # has full statistics. Never reapply a selected group's KV writes.
+            if declined and any(
+                i not in mega_selected and entry.group.num_generated == 1
+                for i, entry in enumerate(tail.entries)
+            ):
+                full = projection.full()
+                capture = logits_output.beam = BeamLogitsCapture.decode(
+                    tail.num_base_rows, full.logits, full.normalizer, full.tile_stats
+                )
+                logits_output.next_token_logits = capture.leader_logits
         if self.trie_constraint is not None and capture.tile_stats is not None:
             if declined:
                 # Resolve all declined groups once after the last Mega launch.

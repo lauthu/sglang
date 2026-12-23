@@ -3547,6 +3547,9 @@ class Scheduler(
             future_map=self.future_map,
         )
 
+        if envs.SGLANG_ENABLE_BEAM_D1_PRUNING.get():
+            self.beam_coordinator.prepare_d1_pruning(self.tp_worker.model_runner)
+
     def init_request_retirer(self) -> None:
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,

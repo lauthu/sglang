@@ -51,7 +51,7 @@ class BeamLogitsCapture(msgspec.Struct):
 
     @classmethod
     def decode(cls, n, logits, normalizer, tile_stats, *, copy_rows=None):
-        """Split projection rows before sampling can overwrite mixed-batch logits."""
+        """Split a fresh or restored projection. Mixed batches must survive sampling."""
         capture = cls(logits[:n], logits[n:], tile_stats=tile_stats)
         if normalizer is not None:
             capture.leader_normalizer, capture.tail_normalizer = (

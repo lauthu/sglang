@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Small scheduler fixtures for CUDA beam selection tests."""
+"""Small scheduler fixtures for CPU pruning and CUDA selection tests."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,14 +21,14 @@ class _Leader(SimpleNamespace):
         return False
 
 
-def beam_leader(row, width, prompt_len, *, device, trie=False):
+def beam_leader(row, width, prompt_len, *, depth=0, device="cpu", trie=False):
     group = BeamGroup(
         beam_width=width, max_new_tokens=3, device=device, device_history=trie
     )
     group.prompt_len = prompt_len
-    kv = ReqKvInfo(
-        req_pool_idx=row, kv_committed_len=prompt_len, kv_allocated_len=prompt_len
-    )
+    group.num_generated = depth
+    length = prompt_len + depth
+    kv = ReqKvInfo(req_pool_idx=row, kv_committed_len=length, kv_allocated_len=length)
     req = _Leader(beam_group=group, kv=kv, output_ids=[])
     group.leader = req
     return req
@@ -51,7 +51,7 @@ def beam_batch(reqs, tick, *, prefill=False):
     )
 
 
-def beam_coordinator(pool, *, vocab, trie=None, future_map=None):
+def beam_coordinator(pool, *, vocab=0, trie=None, future_map=None):
     """Run real selector setup, replacing only catalog discovery and I/O."""
     config = trie.config if trie is not None else None
     with (
