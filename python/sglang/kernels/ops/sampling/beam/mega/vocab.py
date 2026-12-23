@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Sequence
-from functools import cache
 
 import torch
 
@@ -14,6 +12,7 @@ from sglang.kernels.ops.sampling.beam.common import (
     INLINE_GROUPS,
     BeamProjection,
     CuteVocabSelection,
+    KernelVariants,
     current_device,
     upload_records,
     valid,
@@ -25,10 +24,9 @@ _MAX_DECODE_WIDTH = 256
 _MAX_KV_REMAP_LEN = 256
 
 _PREFILL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_NATIVE_KERNELS = {}
 
 
-def _vocab_kernel(dtype, device, vocab_size, aligned, first_step):
+def _vocab_kernel(device, dtype, vocab_size, aligned, first_step):
     """Specialize on the logical vocabulary, including the last valid token."""
     import cutlass
 
@@ -48,7 +46,11 @@ def _vocab_kernel(dtype, device, vocab_size, aligned, first_step):
         vec=vec if aligned else 1,
         pack=2 if torch.cuda.get_device_capability(device)[0] >= 10 else 1,
         partial_vector=aligned and vocab_size % vec != 0,
-    )
+    ).mega_beam_vocab_kernel
+
+
+# Native rows keep 64 values per lane live. Budget for two resident CTAs per SM.
+_native = KernelVariants(VocabArgs, _vocab_kernel, min_blocks=(2, 2))
 
 
 def prepare_native_decode(device: torch.device, dtype: torch.dtype, vocab: int) -> bool:
@@ -64,17 +66,12 @@ def prepare_vocab_prefill(device: torch.device, dtype: torch.dtype, vocab: int) 
 def _prepare_native(device, dtype, vocab, *, first):
     device = current_device(torch.device(device))
     dtypes = _PREFILL_DTYPES if first else (torch.bfloat16, torch.float32)
-    if (
-        dtype not in dtypes
-        or not 8192 < vocab < 2**30
-        or device is None
-        or torch.cuda.is_current_stream_capturing()
-    ):
+    if dtype not in dtypes or not 8192 < vocab < 2**30:
         return False
     # Sliced heads can have a different pitch from the logical vocabulary.
-    ready = _warm_native(device, dtype, vocab, vocab % 16 == 0, first)
+    ready = _native.prepare(device, dtype, vocab, vocab % 16 == 0, first)
     if not first and vocab % 16:
-        return _warm_native(device, dtype, vocab, True, first) or ready
+        return _native.prepare(device, dtype, vocab, True, first) or ready
     return ready
 
 
@@ -89,38 +86,12 @@ def _prepared_kernel(logits, first, dynamic=False):
         first,
         dynamic,
     )
-    return _NATIVE_KERNELS.get(key)
+    return _native.modules.get(key)
 
 
 def native_layout_ready(logits: torch.Tensor, *, first: bool = False) -> bool:
     """Check a prepared row layout without reading any device values."""
     return _prepared_kernel(logits, first) is not None
-
-
-@cache
-def _warm_native(device, dtype, vocab, aligned, first):
-    from sglang.kernels.ops.sampling.beam.launch import compile_beam
-
-    try:
-        kernel = _vocab_kernel(dtype, device, vocab, aligned, first)
-    except (ImportError, OSError, RuntimeError):
-        logging.getLogger(__name__).warning(
-            "Could not prepare Mega vocab", exc_info=True
-        )
-        return False
-    # Native rows keep 64 values per lane live. Budget for two resident CTAs per SM.
-    for dynamic in (False, True):
-        count = VocabArgs.HEADER + 1 if dynamic else VocabArgs.COUNT
-        module = compile_beam(
-            kernel.mega_beam_vocab_kernel, count, device, min_blocks_per_mp=2
-        )
-        if module is None:
-            if not dynamic:
-                return False
-            # A failed table specialization still permits smaller launches.
-            continue
-        _NATIVE_KERNELS[device, dtype, vocab, aligned, first, dynamic] = module
-    return True
 
 
 def try_select_vocab(

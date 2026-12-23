@@ -15,9 +15,7 @@ from cutlass import (
     cute,
 )
 
-from sglang.kernels.ops.sampling.beam.common import (
-    BLOCK,
-)
+from sglang.kernels.ops.sampling.beam.common import BLOCK
 from sglang.kernels.ops.sampling.beam.launch import (
     BeamSmem,
     add_rn,
@@ -154,16 +152,13 @@ def _decode_views(params, group):
     kv = (table, kv_rows, pitch, kv_start, old_kv, new_kv)
     output = (tokens, token_start, parents, scores, out_prefix)
     buffers = (state, winners, keys, raw, raw_winners)
-    return request, trie, projection, kv, output, buffers
+    return (request, trie, projection, kv, output), buffers
 
 
 @cute.jit
 def _score_parent(
     row,
-    request,
-    trie,
-    projection,
-    kv,
+    views,
     buffers,
     shared,
     lower,
@@ -172,6 +167,7 @@ def _score_parent(
     sparse: cutlass.Constexpr,
 ):
     """A whole CTA owns each row. Snapshot D1 KV before any winner can overwrite it."""
+    request, trie, projection, kv, _ = views
     prefix, cum, width, leader, tail, offset = request
     c, index, ptr, children = trie
     table, kv_rows, pitch, kv_start, old_kv, _ = kv
@@ -222,21 +218,19 @@ def _score_parent(
 def _emit_winner(
     i,
     kept,
-    request,
-    trie,
-    kv,
-    output,
-    buffers,
+    views,
+    winners,
+    raw_winners,
     neg,
     final: cutlass.Constexpr,
     sparse: cutlass.Constexpr,
 ):
     """Run only after all winner pairs and source KV snapshots are visible."""
+    request, trie, _, kv, output = views
     prefix, _, width, _, _, offset = request
     c, index, ptr, children = trie
     table, kv_rows, pitch, kv_start, old_kv, new_kv = kv
     tokens, token_start, parents, scores, out_prefix = output
-    _, winners, _, _, raw_winners = buffers
     t = cute.arch.thread_idx()[0]
     winner = Uint64(winners[i])
     key = Uint32(winner >> Uint64(32))

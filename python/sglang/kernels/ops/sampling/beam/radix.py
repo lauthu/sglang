@@ -234,9 +234,7 @@ def _refine(
     kept,
     min_pass: cutlass.Constexpr,
     passes: cutlass.Constexpr,
-    raw=None,
-    lower=None,
-    upper=None,
+    boundary=None,
     team=None,
 ):
     """Consume 11/11/10 bits of each 32-bit half, most significant first."""
@@ -251,12 +249,12 @@ def _refine(
         shift = ((5 - index) * 32) // 3
         previous = ((6 - index) * 32) // 3
         slot = index
-        if const_expr(raw is not None):
+        if const_expr(boundary is not None):
             # Raw digits start after the three score passes and the parent
             # pass. The last four slots recycle earlier score histograms.
             slot = (index + 4) % 6
         offset = 2 + slot * BINS
-        if const_expr(raw is not None):
+        if const_expr(boundary is not None):
             if index >= 2:
                 i = first
                 while i < BINS:
@@ -265,7 +263,7 @@ def _refine(
                 phase = segment_sync(state, phase, team)
 
         # The producer has already populated the first score histogram.
-        if index > (0 if const_expr(raw is None) else -1):
+        if index > (0 if const_expr(boundary is None) else -1):
             reset_hist(hist)
             mask = Uint64(0)
             if index > 0:
@@ -274,7 +272,8 @@ def _refine(
             i = first
             while i < n:
                 key = Uint64(keys[i])
-                if const_expr(raw is not None):
+                if const_expr(boundary is not None):
+                    raw, lower, upper = boundary
                     if (key >= lower) & (key <= upper):
                         ordered = raw_key(raw[i], key)
                         if (ordered & mask) == prefix:
@@ -320,14 +319,9 @@ def select_topk(
     # Decode with raw values orders by score, parent, raw logit and index.
     # For all other paths the inverted flat index resolves score ties.
     workspace = (keys, state, n, w, hist, aux)
+    passes = 3 if const_expr(raw_values is not None) else 6
     cutoff, need, kept, phase = _refine(
-        workspace,
-        phase,
-        w,
-        w,
-        min_pass,
-        3 if const_expr(raw_values is not None) else 6,
-        team=team,
+        workspace, phase, w, w, min_pass, passes, team=team
     )
     row_top = Uint64(0)
     raw_cutoff = Uint64(0)
@@ -349,17 +343,9 @@ def select_topk(
             kept = w - need + equal
             row_top = cutoff | Uint64(~Uint32((BINS - 1 - digit) * row_size))
             cutoff = row_top - Uint64(row_size - 1)
+            boundary = (raw_values, cutoff, row_top)
             raw_cutoff, need, kept, phase = _refine(
-                workspace,
-                phase,
-                need,
-                kept,
-                0,
-                6,
-                raw_values,
-                cutoff,
-                row_top,
-                team,
+                workspace, phase, need, kept, 0, 6, boundary, team
             )
 
     i = first

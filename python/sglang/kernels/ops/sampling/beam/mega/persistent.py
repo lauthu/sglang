@@ -95,8 +95,9 @@ class PersistentTrie:
         first = bx * BLOCK + t
         stride = blocks * BLOCK
 
-        request, trie, projection, kv, output, buffers = _decode_views(params, group)
-        state, winners, keys, raw, raw_winners = buffers
+        views, buffers = _decode_views(params, group)
+        request, trie, _, _, _ = views
+        state, winners, _, _, raw_winners = buffers
         width, c = request[2], trie[0]
         # Descriptor-backed teams reuse histogram storage for packed winners.
         words = BINS if const_expr(team is None) else 2 * BINS
@@ -116,19 +117,10 @@ class PersistentTrie:
         else:
             reset_hist(hist)
             phase = Int32(1)
+        shared = (warp, base, hist)
         for row in cutlass.range(bx, width, blocks):
             _score_parent(
-                row,
-                request,
-                trie,
-                projection,
-                kv,
-                buffers,
-                (warp, base, hist),
-                lower,
-                neg,
-                self.final,
-                self.sparse,
+                row, views, buffers, shared, lower, neg, self.final, self.sparse
             )
         kept, phase = select_topk(
             buffers, (hist, aux), Int32(-1), width, phase, c, team
@@ -140,19 +132,10 @@ class PersistentTrie:
             for i in cutlass.range(t, kept, BLOCK):
                 cached[i] = Uint64(winners[i])
             cute.arch.sync_threads()
-            buffers = (state, cached, keys, raw, raw_winners)
+            winners = cached
         # Raw logits break score ties within each parent.
         # Preserve that order even if distinct logits round to the same score.
         for i in cutlass.range(first // 32, kept, stride // 32):
             _emit_winner(
-                i,
-                kept,
-                request,
-                trie,
-                kv,
-                output,
-                buffers,
-                neg,
-                self.final,
-                self.sparse,
+                i, kept, views, winners, raw_winners, neg, self.final, self.sparse
             )

@@ -167,7 +167,7 @@ class TestMegaBeamTrie(CustomTestCase):
 
         device = torch.device("cuda", torch.cuda.current_device())
         with (
-            patch.object(mega_trie, "_DECODE_KERNELS", {}),
+            patch.object(mega_trie._trie_module, "modules", {}),
             patch.object(launch, "compile_beam") as compile_beam,
             patch.object(torch.cuda, "is_current_stream_capturing") as capturing,
         ):

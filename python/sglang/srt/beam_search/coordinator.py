@@ -449,10 +449,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if not final and prior.is_cuda:
             prior.record_stream(torch.cuda.current_stream(prior.device))
         if selected is not None:
-            self._advance_mega(group, selected, tick)
-            next_tokens = (
-                selected.selection.tokens if final else selected.selection.next_tokens
-            )
+            next_tokens = self._advance_mega(group, selected, tick)
         else:
             top_logprobs, top_tokens = self.group_topk_logprobs(
                 group,
@@ -565,8 +562,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def _mega_select_decode(self, tail, capture, tick: int) -> set:
         selector = self._mega_selector
-        if selector is None or capture.tail_logits is None:
-            return set()
         projection = decode_projection(selector, capture)
         if projection is None:
             return set()
@@ -586,10 +581,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             for (gi, group, _), result in zip(segment, results, strict=True):
                 self._advance_mega(group, result, tick)
                 if not step.final:
-                    if result.orphans is not None:
-                        group.pending_orphans.append(
-                            StagedOrphans(tick, *result.orphans)
-                        )
                     group.leader.output_ids.append(0)
                 selected.add(gi)
                 rows.append(group.all_rows)
@@ -599,13 +590,19 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         return selected
 
     @staticmethod
-    def _advance_mega(group: BeamGroup, result: MegaGroupResult, tick: int) -> None:
-        if isinstance(result.selection, FinalSelect):
-            group.advance_final_frontier(result.selection, tick)
-            return
-        group.advance_frontier(result.selection, tick)
+    def _advance_mega(
+        group: BeamGroup, result: MegaGroupResult, tick: int
+    ) -> torch.Tensor:
+        selection = result.selection
+        if isinstance(selection, FinalSelect):
+            group.advance_final_frontier(selection, tick)
+            return selection.tokens
+        group.advance_frontier(selection, tick)
         if result.prefix_codes is not None:
             group.trie_prefix_codes = result.prefix_codes
+        if result.orphans is not None:
+            group.pending_orphans.append(StagedOrphans(tick, *result.orphans))
+        return selection.next_tokens
 
     def commit_decode(self, reqs: List[Req], forward_iter: int) -> None:
         """Deferred half: fold staged selections into the DAG and apply

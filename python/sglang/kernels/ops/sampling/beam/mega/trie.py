@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Sequence
-from functools import cache
 
 import torch
 
@@ -14,6 +12,7 @@ from sglang.kernels.ops.sampling.beam.common import (
     INLINE_GROUPS,
     BeamProjection,
     CuteTrieSelection,
+    KernelVariants,
     current_device,
     group_tensors,
     projection_pair,
@@ -28,72 +27,32 @@ from sglang.kernels.ops.sampling.beam.trie_metadata import (
     _TrieMetadata,
 )
 
-logger = logging.getLogger(__name__)
-
 # The state contains int32 bins, and each winner takes one int64.
 _GROUP_WORDS = STATE_SIZE // 2 + BINS
 
-_DECODE_KERNELS = {}
 
-
-def _trie_module(
-    device: torch.device,
-    final: bool,
-    sparse: bool,
-    *,
-    indirect: bool = False,
-    prepared_only: bool = False,
-):
-    key = device, final, sparse, indirect
-    if key in _DECODE_KERNELS:
-        return _DECODE_KERNELS[key]
-    # A cold capture must not compile or disable subsequent eager launches.
-    if prepared_only or torch.cuda.is_current_stream_capturing():
-        return None
-
-    from sglang.kernels.ops.sampling.beam.launch import compile_beam
+def _decode_kernel(device, final, sparse):
     from sglang.kernels.ops.sampling.beam.mega.persistent import PersistentTrie
 
-    op = PersistentTrie(final, sparse)
-    count = Decode.HEADER + 2 if indirect else Decode.COUNT
-    # The descriptor lookup and request loop otherwise cost a resident
-    # block per SM on H100 and B200. Use actual occupancy for the grid.
-    module = compile_beam(
-        op.decode, count, device, min_blocks_per_mp=4 if indirect else 0
-    )
-    _DECODE_KERNELS[key] = module
-    return module
+    return PersistentTrie(final, sparse).decode
 
 
-def prepare_trie_decode(
-    device: torch.device,
-    *,
-    final: bool,
-    sparse: bool,
-) -> bool:
-    """Warm inline and descriptor decode kernels independently of beam width."""
-    device = current_device(device)
-    if (
-        device is None
-        or (sparse and not final)
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return False
-    modules = [
-        _trie_module(device, final, sparse, indirect=indirect)
-        for indirect in (False, True)
-    ]
-    return any(module is not None and module.capacity >= 1 for module in modules)
-
-
-@cache
-def _trie_prefill_module(device: torch.device, dynamic: bool):
-    from sglang.kernels.ops.sampling.beam.launch import compile_beam
+def _prefill_kernel(device):
     from sglang.kernels.ops.sampling.beam.mega.trie_kernel import TriePrefill
 
-    op = TriePrefill()
-    count = Prefill.HEADER + 1 if dynamic else Prefill.COUNT
-    return compile_beam(op.mega_beam_trie_prefill_kernel, count, device)
+    return TriePrefill().mega_beam_trie_prefill_kernel
+
+
+# Limit register pressure from the descriptor lookup and request loop.
+_trie_module = KernelVariants(Decode, _decode_kernel, min_blocks=(0, 4), table_words=2)
+_trie_prefill_module = KernelVariants(Prefill, _prefill_kernel)
+
+
+def prepare_trie_decode(device: torch.device, *, final: bool, sparse: bool) -> bool:
+    """Warm inline and descriptor decode kernels independently of beam width."""
+    return (not sparse or final) and _trie_module.prepare(
+        current_device(device), final, sparse, allow_table_only=True
+    )
 
 
 def _scratch_addresses(scratch, groups, num_keys):
@@ -104,9 +63,6 @@ def _scratch_addresses(scratch, groups, num_keys):
     return state, winners, keys, keys + num_keys * 8
 
 
-_PREFILL_DEVICES: set[torch.device] = set()
-
-
 def prepare_trie_prefill(device: torch.device, vocab_size: int) -> bool:
     """Precompile both root argument layouts before capture."""
     if (
@@ -115,18 +71,7 @@ def prepare_trie_prefill(device: torch.device, vocab_size: int) -> bool:
         or not 2048 <= vocab_size <= 2**21
     ):
         return False
-    device = current_device(device)
-    if device is None or torch.cuda.is_current_stream_capturing():
-        return False
-    try:
-        if _trie_prefill_module(device, False) is None:
-            return False
-        _trie_prefill_module(device, True)
-    except (OSError, RuntimeError) as exc:
-        logger.warning("Could not prepare trie prefill on %s: %s", device, exc)
-        return False
-    _PREFILL_DEVICES.add(device)
-    return True
+    return _trie_prefill_module.prepare(current_device(device))
 
 
 def _team_offsets(widths: Sequence[int], capacity: int) -> Sequence[int]:
@@ -197,7 +142,9 @@ def _try_select_prefill(metadata, packed, token_start, final):
         or vocab_size < token_start + c
     ):
         return None
-    module = _trie_prefill_module(device, groups > INLINE_GROUPS)
+    module = _trie_prefill_module(
+        device, indirect=groups > INLINE_GROUPS, prepared_only=True
+    )
     # Rank 32 winners per block. Each block also publishes one pair of
     # vocabulary partials, so the final reduction can cover up to BLOCK CTAs.
     needed = (min(c, BINS) + 31) // 32
@@ -319,7 +266,7 @@ def _select_trie(
     )
     stats = projection.tile_stats
     if depth == 0:
-        if kv_len or device not in _PREFILL_DEVICES:
+        if kv_len:
             return None
     elif (depth, final, kv_len) not in ((1, False, 1), (2, True, 0)) or stats is None:
         return None

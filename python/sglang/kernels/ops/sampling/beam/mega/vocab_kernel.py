@@ -48,7 +48,8 @@ def _score(z, m, log_sum, prior):
 
 @cute.jit
 def _write(output, pos, key, width, vocab):
-    tokens, parents, scores, table, rows, old_kv, new_kv, kv_len, pitch = output
+    tokens, parents, scores, kv = output
+    table, rows, old_kv, new_kv, kv_len, pitch = kv
     flat = Int32(0)
     score = Float32(0)
     if key != Uint64(0):
@@ -88,8 +89,9 @@ def _is_stop(stop, nstop, token):
 
 
 @cute.jit
-def _route_stops(output, keys, aux, counts, stop, nstop, width, limit, vocab, fin_base):
+def _route_stops(output, keys, aux, stops, width, limit, vocab):
     """Partition the prefix through the W-th survivor and clear unused slots."""
+    stop, nstop, counts, fin_base = stops
     t = cute.arch.thread_idx()[0]
     lane = t % 32
     survivors = Int32(0)
@@ -176,22 +178,13 @@ class VocabKernel:
         tokens = view(params[VocabArgs.TOKENS] + offset * 8, Int64)
         parents = view(params[VocabArgs.PARENTS] + offset * 8, Int64)
         scores = view(params[VocabArgs.SCORES] + offset * 4, Float32)
-        output = (
-            tokens,
-            parents,
-            scores,
-            table,
-            kv_rows,
-            old_kv,
-            new_kv,
-            kv_len,
-            params[VocabArgs.KV_PITCH],
-        )
+        kv = (table, kv_rows, old_kv, new_kv, kv_len, params[VocabArgs.KV_PITCH])
+        output = (tokens, parents, scores, kv)
         vocab = Int32(self.vocab_size)
         tiles = Int32(self.tiles_per_row)
         # Native logits can be a [:, :vocab] view of a padded LM head.
         # Only address arithmetic uses the pitch. IDs always use logical V.
-        pitch = params[VocabArgs.LOGIT_PITCH]
+        source = (params[VocabArgs.LOGITS], leader, tail, params[VocabArgs.LOGIT_PITCH])
         target = Int32(cutlass.select_(nstop > 0, 2 * width, width))
         rows = Int32(1) if const_expr(self.first_step) else width
         tile_count = rows * tiles
@@ -238,17 +231,13 @@ class VocabKernel:
         reset_hist(hist)
         row = block
         while row < rows:
-            input_row = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
             j = t
             while j < kv_len:
                 old_kv[row * kv_len + j] = table[
                     kv_rows[row] * params[VocabArgs.KV_PITCH] + Int64(j)
                 ]
                 j += BLOCK
-            logits = view(
-                params[VocabArgs.LOGITS] + Int64(input_row) * pitch * self.nbytes,
-                self.dtype,
-            )
+            logits = self._row_logits(source, row)
             maxima = view(scratch + Int64(row * tiles) * 8, Uint64)
             m, s = native_norm(
                 logits,
@@ -280,37 +269,18 @@ class VocabKernel:
                 i += BLOCK
             row += blocks
         phase = segment_sync(state, Int32(0))
+        # Both radix rounds share candidate storage but start with fresh counters.
+        candidates = (winners, keys, values, winning_values)
+        shared = (hist, aux)
         ntiles, phase = select_topk(
-            (state, winners, keys, values, winning_values),
-            (hist, aux),
-            tile_count,
-            tile_target,
-            phase,
-            tiles,
+            (state, *candidates), shared, tile_count, tile_target, phase, tiles
         )
-
-        self._expand_tiles(
-            params[VocabArgs.LOGITS],
-            leader,
-            tail,
-            vocab,
-            pitch,
-            tiles,
-            cum,
-            norms,
-            keys,
-            winners,
-            values,
-            winning_values,
-            tile_target,
-            ntiles,
-            hist,
-        )
+        self._expand_tiles(source, cum, norms, candidates, tile_target, ntiles, hist)
 
         state = view(state_addr + 4 * STATE_SIZE, Int32)
         ntokens, phase = select_topk(
-            (state, winners, keys, values, winning_values),
-            (hist, aux),
+            (state, *candidates),
+            shared,
             tile_target * LM_HEAD_TILE_N,
             target,
             Int32(1),
@@ -339,40 +309,22 @@ class VocabKernel:
             phase = segment_sync(state, phase)
             if block == 0:
                 counts = view(params[VocabArgs.COUNTS] + Int64(g) * 8, Int64)
-                _route_stops(
-                    output,
-                    keys,
-                    aux,
-                    counts,
-                    stop,
-                    nstop,
-                    width,
-                    target,
-                    vocab,
-                    # tokens/parents/scores already include offset, so cand_2w_offsets
-                    # starts at TOTAL_WIDTH + 2 * offset for this group.
-                    Int32(params[VocabArgs.TOTAL_WIDTH] + offset),
-                )
+                # tokens/parents/scores already include offset, so cand_2w_offsets
+                # starts at TOTAL_WIDTH + 2 * offset for this group.
+                fin_base = Int32(params[VocabArgs.TOTAL_WIDTH] + offset)
+                stops = (stop, nstop, counts, fin_base)
+                _route_stops(output, keys, aux, stops, width, target, vocab)
 
     @cute.jit
-    def _expand_tiles(
-        self,
-        logits_addr,
-        leader,
-        tail,
-        vocab,
-        pitch,
-        tiles,
-        cum,
-        norms,
-        keys,
-        winners,
-        values,
-        winning_values,
-        tile_target,
-        ntiles,
-        hist,
-    ):
+    def _row_logits(self, source, row):
+        addr, leader, tail, pitch = source
+        physical = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
+        return view(addr + Int64(physical) * pitch * self.nbytes, self.dtype)
+
+    @cute.jit
+    def _expand_tiles(self, source, cum, norms, candidates, tile_target, ntiles, hist):
+        winners, keys, values, winning_values = candidates
+        vocab, tiles = Int32(self.vocab_size), Int32(self.tiles_per_row)
         first = cute.arch.block_idx()[0] * BLOCK + cute.arch.thread_idx()[0]
         lane = first % 32
         stride = cute.arch.grid_dim()[0] * BLOCK
@@ -387,11 +339,7 @@ class VocabKernel:
             if rank < tile_target:
                 tile = Int32(~Uint32(winners[i]))
                 row = tile // tiles
-                input_row = Int32(cutlass.select_(row == 0, leader, tail + row - 1))
-                logits = view(
-                    logits_addr + Int64(input_row) * pitch * self.nbytes,
-                    self.dtype,
-                )
+                logits = self._row_logits(source, row)
                 m = norms[2 * row]
                 s = norms[2 * row + 1]
                 prior = cum[row]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 import msgspec
@@ -342,3 +343,46 @@ def projection_pair(leader, tail, *, allow_padded=False) -> torch.Tensor | None:
     ):
         return None
     return leader.as_strided((rows + tail.size(0), n), (pitch, 1))
+
+
+class KernelVariants:
+    """Cache inline and table kernels independently. Never JIT on a cold capture."""
+
+    def __init__(self, layout, build, *, min_blocks=(0, 0), table_words=1):
+        self.layout, self.build = layout, build
+        self.min_blocks, self.table_words = min_blocks, table_words
+        self.modules = {}
+
+    def __call__(self, device, *spec, indirect=False, prepared_only=False):
+        key = device, *spec, indirect
+        if key not in self.modules:
+            if prepared_only or torch.cuda.is_current_stream_capturing():
+                return None
+
+            from sglang.kernels.ops.sampling.beam.launch import compile_beam
+
+            count = (
+                self.layout.HEADER + self.table_words if indirect else self.layout.COUNT
+            )
+            try:
+                self.modules[key] = compile_beam(
+                    self.build(device, *spec),
+                    count,
+                    device,
+                    min_blocks_per_mp=self.min_blocks[indirect],
+                )
+            except (ImportError, OSError, RuntimeError):
+                logging.getLogger(__name__).warning(
+                    "Cannot prepare %s", self.layout.__name__, exc_info=True
+                )
+                self.modules[key] = None
+        return self.modules[key]
+
+    def prepare(self, device, *spec, allow_table_only=False):
+        if device is None or torch.cuda.is_current_stream_capturing():
+            return False
+        inline = self(device, *spec)
+        table = self(device, *spec, indirect=True)
+        return (inline is not None and inline.capacity > 0) or (
+            allow_table_only and table is not None and table.capacity > 0
+        )

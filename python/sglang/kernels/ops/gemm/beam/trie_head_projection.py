@@ -101,60 +101,6 @@ class _TileLsePair(OnlineLSEReduce):
         return f32x2_to_i64(vals[0], vals[1])
 
 
-def build_lm_head_epilogue_mod(
-    *,
-    outs: dict,
-    out_keys: Tuple[str, ...],
-    has_scale: bool,
-    has_softcap: bool,
-    check_oob: bool,
-    extra_ops: Tuple[object, ...] = (),
-):
-    """Builds a `@gemm_epilogue` module applying BF16 rounding + optional scale/softcap."""
-    outs = {"tile_stats": _TileLsePair("tile_stats", check_oob=check_oob), **outs}
-    out_keys = (*out_keys, "tile_stats")
-    ops = {}
-    if has_scale:
-        ops["logit_scale"] = Scalar("logit_scale", Float32)
-    if has_softcap:
-        ops["inv_softcap"] = Scalar("inv_softcap", Float32)
-        ops["softcap"] = Scalar("softcap", Float32)
-
-    def _pack(z):
-        return {k: z for k in out_keys}
-
-    if not has_scale and not has_softcap:
-
-        @gemm_epilogue(outs=outs, extra_ops=extra_ops)
-        def _epi_plain(acc):
-            return _pack(round_bf16_f32(acc))
-
-        return _epi_plain
-
-    if has_scale and not has_softcap:
-
-        @gemm_epilogue(ops=ops, outs=outs, extra_ops=extra_ops)
-        def _epi_scale(acc, logit_scale):
-            return _pack(round_bf16_f32(round_bf16_f32(acc) * logit_scale))
-
-        return _epi_scale
-
-    if not has_scale and has_softcap:
-
-        @gemm_epilogue(ops=ops, outs=outs, extra_ops=extra_ops)
-        def _epi_softcap(acc, inv_softcap, softcap):
-            return _pack(softcap_f32(round_bf16_f32(acc), inv_softcap, softcap))
-
-        return _epi_softcap
-
-    @gemm_epilogue(ops=ops, outs=outs, extra_ops=extra_ops)
-    def _epi_scale_softcap(acc, logit_scale, inv_softcap, softcap):
-        z = round_bf16_f32(round_bf16_f32(acc) * logit_scale)
-        return _pack(softcap_f32(z, inv_softcap, softcap))
-
-    return _epi_scale_softcap
-
-
 class _MergeLseKernel:
     """Merge (tile_max, shifted exp sum) pairs into (row_max, row_log_sum)."""
 
@@ -163,11 +109,7 @@ class _MergeLseKernel:
         self.pack_tile_max = bool(pack_tile_max)
 
     @cute.kernel
-    def kernel(
-        self,
-        mTileStats: cute.Tensor,
-        mNormOut: cute.Tensor,
-    ):
+    def kernel(self, stats: cute.Tensor, norm: cute.Tensor):
         from sglang.kernels.ops.sampling.beam.online_lse import reduce_row
 
         tid, _, _ = cute.arch.thread_idx()
@@ -175,24 +117,18 @@ class _MergeLseKernel:
         warp = cutlass.memory.SmemAllocator().allocate_tensor(
             Float32, cute.make_layout(16), byte_alignment=16
         )
-        packed = mNormOut[row, None] if const_expr(self.pack_tile_max) else None
+        packed = norm[row, None] if const_expr(self.pack_tile_max) else None
         mx, lse = reduce_row(
-            mTileStats[row, None], Int32(0), warp, Int32(self.n_tiles), packed
+            stats[row, None], Int32(0), warp, Int32(self.n_tiles), packed
         )
         if tid == 0:
-            mNormOut[row, 0] = mx
-            mNormOut[row, 1] = lse
+            norm[row, 0] = mx
+            norm[row, 1] = lse
 
     @cute.jit
-    def __call__(
-        self,
-        mTileStats: cute.Tensor,
-        mNormOut: cute.Tensor,
-        stream: cuda.CUstream,
-    ):
-        M = mNormOut.shape[0]
-        self.kernel(mTileStats, mNormOut).launch(
-            grid=[M, 1, 1],
+    def __call__(self, stats: cute.Tensor, norm: cute.Tensor, stream: cuda.CUstream):
+        self.kernel(stats, norm).launch(
+            grid=[norm.shape[0], 1, 1],
             block=[256, 1, 1],
             smem=128,
             stream=stream,
@@ -230,34 +166,6 @@ def merge_tile_stats(tile_stats: torch.Tensor, *, pack_tile_max: bool) -> torch.
     if rows:
         compiled_merge_lse(n_tiles, pack_tile_max)(tile_stats, norm)
     return norm
-
-
-def lm_head_gemm_supported_base(
-    hidden_states: torch.Tensor,
-    weight: torch.Tensor,
-    vocab_size: int,
-) -> bool:
-    if (
-        not hidden_states.is_cuda
-        or torch.version.hip is not None
-        or hidden_states.ndim != 2
-        or weight.ndim != 2
-        or weight.device != hidden_states.device
-        or hidden_states.dtype != torch.bfloat16
-        or weight.dtype != torch.bfloat16
-        or not hidden_states.is_contiguous()
-        or not weight.is_contiguous()
-        or hidden_states.shape[0] == 0
-        or hidden_states.shape[1] != weight.shape[1]
-        or hidden_states.shape[1] % 8 != 0
-        or vocab_size <= 0
-        or vocab_size > weight.shape[0]
-        or hidden_states.data_ptr() % 16 != 0
-        or weight.data_ptr() % 16 != 0
-    ):
-        return False
-    major, _ = torch.cuda.get_device_capability(hidden_states.device)
-    return major in (9, 10, 12)
 
 
 def launch_lm_head_gemm(
@@ -342,27 +250,21 @@ class ActiveSidExtract(EpiOp):
         depths_op: _RowDepths,
         token_start: int,
         codebook_size: int,
-        min_sid_col: int,
-        max_sid_col: int,
+        num_codebooks: int,
     ):
         super().__init__(name)
         self.depths_op = depths_op
         self.token_start = int(token_start)
         self.codebook_size = int(codebook_size)
-        self.min_sid_col = int(min_sid_col)
-        self.max_sid_col = int(max_sid_col)
+        self.max_sid_col = self.token_start + int(num_codebooks) * self.codebook_size
 
     def config_key(self):
         return (
             self.depths_op.cache_key(),
             self.token_start,
             self.codebook_size,
-            self.min_sid_col,
             self.max_sid_col,
         )
-
-    def host_arg_key(self, value):
-        return None if value is None else (cutlass.Float32, value.ndim)
 
     def host_fake_arg(self, key, fctx):
         return make_fake_tensor(
@@ -381,9 +283,6 @@ class ActiveSidExtract(EpiOp):
     def sink_alloc_shape(self, lead, n, tile_m, tile_n, num_seqs=None):
         return (*lead, self.codebook_size)
 
-    def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
-        pass
-
     def get_smem_tensor(self, gemm, params, storage_epi):
         # QuACK passes the companion tensor to begin() through this hook.
         # Return the global view directly. No shared storage or copy is needed.
@@ -398,24 +297,16 @@ class ActiveSidExtract(EpiOp):
         tDcD = ctx.partition_for_epilogue_fn(
             cute.make_identity_tensor((ctx.tile_M, ctx.tile_N))
         )
-        mDepths = smem_tensor
-        mOut = param
-        if const_expr(ctx.varlen_manager.varlen_m):
-            start = ctx.varlen_manager.params.cu_seqlens_m[ctx.batch_idx]
-            mDepths = cute.domain_offset((start,), mDepths)
-            mOut = cute.domain_offset((start, 0), mOut)
-        gDepths = cute.local_tile(mDepths, (ctx.tile_M,), (ctx.tile_coord_mnkl[0],))
-        gOut = cute.local_tile(
-            mOut, (ctx.tile_M, self.codebook_size), (ctx.tile_coord_mnkl[0], 0)
-        )
+        tile_m = ctx.tile_coord_mnkl[0]
+        gDepths = cute.local_tile(smem_tensor, (ctx.tile_M,), (tile_m,))
+        gOut = cute.local_tile(param, (ctx.tile_M, self.codebook_size), (tile_m, 0))
         limit_m = min(
-            ctx.varlen_manager.len_m(ctx.batch_idx)
-            - ctx.tile_coord_mnkl[0] * ctx.tile_M,
+            ctx.varlen_manager.len_m(ctx.batch_idx) - tile_m * ctx.tile_M,
             ctx.tile_M,
         )
         limit_n = ctx.varlen_manager.len_n()
         n_off = ctx.tile_coord_mnkl[1] * ctx.tile_N
-        tile_overlaps = (n_off + ctx.tile_N > self.min_sid_col) & (
+        tile_overlaps = (n_off + ctx.tile_N > self.token_start) & (
             n_off < self.max_sid_col
         )
         return (
@@ -476,22 +367,56 @@ def _projection_mod(
 ):
     """Extract each row's active SID codebook alongside full-vocabulary statistics."""
     rows = _RowDepths("depths")
-    sink = ActiveSidExtract(
-        "sid_out",
-        rows,
-        token_start,
-        codebook_size,
-        token_start,
-        token_start + num_codebooks * codebook_size,
-    )
-    return build_lm_head_epilogue_mod(
-        outs={"sid_out": sink},
-        out_keys=("sid_out",),
-        has_scale=has_scale,
-        has_softcap=has_softcap,
-        check_oob=check_oob,
-        extra_ops=(rows,),
-    )
+    outs = {
+        "tile_stats": _TileLsePair("tile_stats", check_oob=check_oob),
+        "sid_out": ActiveSidExtract(
+            "sid_out", rows, token_start, codebook_size, num_codebooks
+        ),
+    }
+    ops = {}
+    if has_scale:
+        ops["logit_scale"] = Scalar("logit_scale", Float32)
+    if has_softcap:
+        ops["inv_softcap"] = Scalar("inv_softcap", Float32)
+        ops["softcap"] = Scalar("softcap", Float32)
+
+    # QuACK derives scalar operands from the selected epilogue signature.
+    epilogue = gemm_epilogue(ops=ops, outs=outs, extra_ops=(rows,))
+    out_keys = tuple(outs)
+
+    def _pack(z):
+        return {k: z for k in out_keys}
+
+    if not has_scale and not has_softcap:
+
+        @epilogue
+        def _epi_plain(acc):
+            return _pack(round_bf16_f32(acc))
+
+        return _epi_plain
+
+    if has_scale and not has_softcap:
+
+        @epilogue
+        def _epi_scale(acc, logit_scale):
+            return _pack(round_bf16_f32(round_bf16_f32(acc) * logit_scale))
+
+        return _epi_scale
+
+    if not has_scale and has_softcap:
+
+        @epilogue
+        def _epi_softcap(acc, inv_softcap, softcap):
+            return _pack(softcap_f32(round_bf16_f32(acc), inv_softcap, softcap))
+
+        return _epi_softcap
+
+    @epilogue
+    def _epi_scale_softcap(acc, logit_scale, inv_softcap, softcap):
+        z = round_bf16_f32(round_bf16_f32(acc) * logit_scale)
+        return _pack(softcap_f32(z, inv_softcap, softcap))
+
+    return _epi_scale_softcap
 
 
 # Cache before constructing QuACK operations, which belong to one module.
@@ -505,14 +430,32 @@ def fused_trie_head_projection_supported(
     vocab_size: int,
 ) -> bool:
     """Whether CuTe-DSL fused trie projection covers this call on SM90/SM100/SM120."""
-    return (
-        depths.ndim == 1
-        and depths.device == hidden_states.device
-        and depths.dtype == torch.int64
-        and depths.is_contiguous()
-        and depths.shape[0] == hidden_states.shape[0]
-        and lm_head_gemm_supported_base(hidden_states, weight, vocab_size)
-    )
+    if (
+        not hidden_states.is_cuda
+        or torch.version.hip is not None
+        or hidden_states.ndim != 2
+        or weight.ndim != 2
+        or depths.ndim != 1
+        or depths.device != hidden_states.device
+        or depths.dtype != torch.int64
+        or not depths.is_contiguous()
+        or depths.shape[0] != hidden_states.shape[0]
+        or weight.device != hidden_states.device
+        or hidden_states.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not hidden_states.is_contiguous()
+        or not weight.is_contiguous()
+        or hidden_states.shape[0] == 0
+        or hidden_states.shape[1] != weight.shape[1]
+        or hidden_states.shape[1] % 8 != 0
+        or vocab_size <= 0
+        or vocab_size > weight.shape[0]
+        or hidden_states.data_ptr() % 16 != 0
+        or weight.data_ptr() % 16 != 0
+    ):
+        return False
+    major, _ = torch.cuda.get_device_capability(hidden_states.device)
+    return major in (9, 10, 12)
 
 
 def fused_trie_head_project(
