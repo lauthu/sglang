@@ -22,6 +22,11 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
+from sglang.kernels.ops.gemm.sm120_bf16 import Sm120Bf16Linear, linear_bf16_quack
+from sglang.srt.beam_search.mega_selection import (
+    defer_mega_merge,
+    mega_selection_enabled,
+)
 from sglang.srt.beam_search.trie_config import (
     TrieOutputHeadConfig,
     get_beam_trie_config,
@@ -42,7 +47,8 @@ logger = logging.getLogger(__name__)
 
 class BeamTrieHeadOutput(msgspec.Struct, frozen=True):
     logits: torch.Tensor
-    normalizer: torch.Tensor
+    normalizer: Optional[torch.Tensor]
+    tile_stats: Optional[torch.Tensor] = None
 
 
 def configure_model_trie_output_heads(
@@ -100,8 +106,8 @@ def beam_trie_logits(
     hidden_states: torch.Tensor,
     lm_head: VocabParallelEmbedding,
     logits_metadata: LogitsMetadata,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Logits and full-vocabulary normalizer of a processor with a trie head.
+) -> BeamTrieHeadOutput:
+    """Logits and full-vocabulary normalizer or deferred online LSE statistics.
     Dense rows keep LM-head rounding like the compact head, so they bypass the
     logits buffer."""
     head_output = compute_beam_trie_logits(
@@ -111,8 +117,8 @@ def beam_trie_logits(
         logits = processor._get_logits(
             hidden_states, lm_head, logits_metadata, use_logits_buffer=False
         )
-        return logits, None
-    return head_output.logits, head_output.normalizer
+        return BeamTrieHeadOutput(logits, None)
+    return head_output
 
 
 def compute_beam_trie_logits(
@@ -122,7 +128,10 @@ def compute_beam_trie_logits(
     logits_metadata: LogitsMetadata,
 ) -> Optional[BeamTrieHeadOutput]:
     """Compact SID logits for trie decode rows; None runs the dense path."""
-    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+    from sglang.srt.layers.logits_processor import (
+        LogitsProcessor,
+        should_apply_lm_head_quant_method,
+    )
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     output_head = processor.beam_trie_output_head
@@ -138,15 +147,86 @@ def compute_beam_trie_logits(
         raise RuntimeError("Per-row beam trie depths must match the LM-head input rows")
     assert not processor.do_tensor_parallel_all_gather
 
+    use_mega = mega_selection_enabled() and hidden_states.is_cuda
+    if use_mega and (
+        type(processor) is not LogitsProcessor
+        or processor.use_fp32_lm_head_output
+        or (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+    ):
+        # Only the model's dense path can apply custom transforms and output dtypes.
+        return None
+    if (
+        use_mega
+        and not processor.use_fp32_lm_head
+        and processor.final_logit_softcapping is None
+        and output_head.chunk_size == _DEFAULT_NORMALIZER_CHUNK_SIZE
+        and defer_mega_merge(
+            hidden_states,
+            logits_metadata,
+            vocab_size=output_head.vocab_size,
+            trie_codebook_size=output_head.config.codebook_size,
+        )
+    ):
+        from sglang.kernels.ops.gemm.beam.trie_head_projection import (
+            fused_trie_head_projection_supported,
+        )
+
+        if fused_trie_head_projection_supported(
+            hidden_states, lm_head.weight, depths, output_head.vocab_size
+        ):
+            return _fused_projection(processor, hidden_states, lm_head.weight, depths)
+
+    return _chunked_projection(processor, hidden_states, lm_head.weight, depths)
+
+
+def _fused_projection(
+    processor: LogitsProcessor,
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    depths: torch.Tensor,
+) -> BeamTrieHeadOutput:
+    """Run full K1 on all physical rows, including graph padding."""
+    from sglang.kernels.ops.gemm.beam.trie_head_projection import (
+        fused_trie_head_project,
+    )
+
+    head = processor.beam_trie_output_head
+    config = head.config
+    try:
+        logits, stats = fused_trie_head_project(
+            hidden_states,
+            weight,
+            depths,
+            vocab_size=head.vocab_size,
+            token_start=config.token_start,
+            codebook_size=config.codebook_size,
+            num_codebooks=config.num_codebooks,
+            logit_scale=processor.logit_scale,
+            defer_merge=True,
+        )
+    except torch.cuda.OutOfMemoryError:
+        # Leave the exception scope before allocating the smaller chunks.
+        pass
+    else:
+        return BeamTrieHeadOutput(logits, None, tile_stats=stats)
+    return _chunked_projection(processor, hidden_states, weight, depths)
+
+
+def _chunked_projection(
+    processor: LogitsProcessor,
+    hidden_states: torch.Tensor,
+    matrix: torch.Tensor,
+    depths: torch.Tensor,
+) -> BeamTrieHeadOutput:
     def project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return _project_lm_head(processor, hidden, weight)
 
     def transform(logits: torch.Tensor) -> torch.Tensor:
         return _transform_logits(processor, logits)
 
-    head_output = output_head.project_mixed(
+    head_output = processor.beam_trie_output_head.project_mixed(
         hidden_states,
-        lm_head.weight,
+        matrix,
         depths,
         project,
         transform,
@@ -172,6 +252,11 @@ def _project_lm_head(
         if use_mm_out_dtype:
             return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
         return torch.matmul(hidden_states.to(torch.float32), weight.to(torch.float32).T)
+    # cuBLAS can round partial sums to BF16 for a vocabulary chunk but not
+    # the active codebook. Use a single FP32 reduction for both, so changing
+    # the projection width cannot change the parent scores through split-K.
+    if hidden_states.ndim == 2 and Sm120Bf16Linear.supports(hidden_states, weight):
+        return linear_bf16_quack(hidden_states, weight, tuned=False)
     return torch.matmul(hidden_states.to(weight.dtype), weight.T)
 
 

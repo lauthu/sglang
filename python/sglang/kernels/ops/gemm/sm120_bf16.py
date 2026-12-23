@@ -12,12 +12,15 @@ from functools import cache
 import torch
 
 
-def linear_bf16_quack(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def linear_bf16_quack(
+    x: torch.Tensor, weight: torch.Tensor, *, tuned: bool = True
+) -> torch.Tensor:
     # ``gemm(..., out=)`` exists in every supported quack; newer quack removed ``gemm_out``.
     from quack.gemm_interface import gemm
 
     out = x.new_empty((x.shape[0], weight.shape[0]))
-    gemm(x, weight.T, out=out, tuned=True, split_k=None)
+    # The untuned path keeps one FP32 accumulator across the entire K dimension.
+    gemm(x, weight.T, out=out, tuned=tuned, split_k=None if tuned else 1)
     return out
 
 
@@ -73,17 +76,13 @@ class Sm120Bf16Linear:
     def __init__(self) -> None:
         self._warmed = set()
 
-    def __call__(
-        self,
+    @staticmethod
+    def supports(
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
-        *,
-        backend: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-    ) -> torch.Tensor | None:
-        if backend not in (linear_bf16_quack, linear_bf16_cublaslt):
-            raise ValueError("Expected the QuACK or cuBLASLt BF16 Linear backend")
-        if (
+    ) -> bool:
+        return not (
             torch.compiler.is_compiling()
             or torch.version.hip
             or bias is not None
@@ -104,7 +103,19 @@ class Sm120Bf16Linear:
             or x.data_ptr() % 16
             or weight.data_ptr() % 16
             or not _is_sm120(x.device.index)
-        ):
+        )
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        backend: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor | None:
+        if backend not in (linear_bf16_quack, linear_bf16_cublaslt):
+            raise ValueError("Expected the QuACK or cuBLASLt BF16 Linear backend")
+        if not self.supports(x, weight, bias):
             return None
         key = (backend, x.device.index, x.numel() // x.shape[-1], *weight.shape)
         cold = key not in self._warmed

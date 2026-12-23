@@ -46,6 +46,38 @@ class BeamLogitsCapture(msgspec.Struct):
     leader_rows: Optional[List[int]] = None  # leaders' batch indices (extend)
     leader_normalizer: Optional[torch.Tensor] = None
     tail_normalizer: Optional[torch.Tensor] = None
+    # Unsampled beam-only K1 output in leader-first, member-tail order.
+    tile_stats: Optional[torch.Tensor] = None
+
+    @classmethod
+    def decode(cls, n, logits, normalizer, tile_stats, *, copy_rows=None):
+        """Split projection rows before sampling can overwrite mixed-batch logits."""
+        capture = cls(logits[:n], logits[n:], tile_stats=tile_stats)
+        if normalizer is not None:
+            capture.leader_normalizer, capture.tail_normalizer = (
+                normalizer[:n],
+                normalizer[n:],
+            )
+        if copy_rows is not None:
+            capture.ensure_normalizers()
+            capture.leader_logits = _copy_leader_rows(capture.leader_logits, copy_rows)
+            if capture.leader_normalizer is not None:
+                capture.leader_normalizer = _copy_leader_rows(
+                    capture.leader_normalizer, copy_rows
+                )
+                capture.tail_normalizer = capture.tail_normalizer.clone()
+        return capture
+
+    def ensure_normalizers(self) -> None:
+        """Finish a deferred LM-head reduction once if fused selection declines."""
+        if self.tile_stats is None:
+            return
+        from sglang.kernels.ops.gemm.beam.trie_head_projection import merge_tile_stats
+
+        norm = merge_tile_stats(self.tile_stats, pack_tile_max=False)
+        n = self.leader_logits.shape[0]
+        self.leader_normalizer, self.tail_normalizer = norm[:n], norm[n:]
+        self.tile_stats = None
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:
@@ -85,32 +117,22 @@ def capture_pre_sample_logits(
         # Split off the reqs-aligned view: outside it the tail survives the
         # in-place sampling writes, but the leader rows do not, hence the clone.
         n = batch.beam_tail.num_base_rows
+        beam_only = is_beam_only_batch(batch)
         logits = logits_output.next_token_logits
-        logits_output.next_token_logits = logits[:n]
-        normalizer = logits_output.beam_normalizer
-        if is_beam_only_batch(batch):
-            # Unsampled, so views stay valid.
-            logits_output.beam = BeamLogitsCapture(
-                leader_logits=logits[:n],
-                tail_logits=logits[n:],
-                leader_normalizer=normalizer[:n] if normalizer is not None else None,
-                tail_normalizer=normalizer[n:] if normalizer is not None else None,
-            )
-        else:
-            leader_rows = [e.leader_idx for e in batch.beam_tail.entries]
-            logits_output.beam = BeamLogitsCapture(
-                leader_logits=_copy_leader_rows(logits, leader_rows),
-                tail_logits=logits[n:],
-                leader_normalizer=(
-                    _copy_leader_rows(normalizer, leader_rows)
-                    if normalizer is not None
-                    else None
-                ),
-                tail_normalizer=(
-                    normalizer[n:].clone() if normalizer is not None else None
-                ),
-            )
+        logits_output.beam = BeamLogitsCapture.decode(
+            n,
+            logits,
+            logits_output.beam_normalizer,
+            logits_output.beam_tile_stats,
+            copy_rows=None
+            if beam_only
+            else [e.leader_idx for e in batch.beam_tail.entries],
+        )
+        logits_output.next_token_logits = (
+            logits_output.beam.leader_logits if beam_only else logits[:n]
+        )
         logits_output.beam_normalizer = None
+        logits_output.beam_tile_stats = None
         if logits_output.hidden_states is not None:
             logits_output.hidden_states = logits_output.hidden_states[:n]
         forward_batch.positions = forward_batch.positions[:n]
