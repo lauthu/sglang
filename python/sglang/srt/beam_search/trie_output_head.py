@@ -117,8 +117,10 @@ def beam_trie_logits(
             and logits_metadata.forward_mode.is_decode()
             and get_is_capture_mode()
         )
-        # With explicit FP32 logits, out= selects mm.dtype_out and bypasses
-        # the batch-invariant mm.dtype kernel. Share the result after projection.
+        # With explicit FP32 output, out= selects mm.dtype_out and bypasses
+        # the batch-invariant mm.dtype kernel. Project without out= to preserve
+        # bitwise results, then copy into the shared buffer so buckets don't
+        # retain separate full-vocabulary tensors.
         copy_after_projection = share_output and (
             processor.use_fp32_lm_head or processor.use_fp32_lm_head_output
         )
