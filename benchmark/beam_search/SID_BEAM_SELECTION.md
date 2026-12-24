@@ -63,7 +63,7 @@ Incompatible layouts or insufficient workspace can trigger fallback before launc
 | Dense trie D1, full projection | [Fused K1](../../python/sglang/kernels/ops/gemm/beam/trie_head_projection.py), persistent K2 and one remapped KV slot per parent. `33 <= W <= 2048`, `33 <= C <= 8192`. | Compact SID logits with merged normalizers or full logits. Select and remap KV per request. |
 | Final trie D2 | Same decode limits as full D1. [Dense children or CSR index](../../python/sglang/kernels/ops/sampling/beam/trie_metadata.py), full K1 and final K2 without KV remap. | Ordinary dense or CSR constrained selection and final Top-W. |
 | No trie, prefill | Fast vocabulary selection enabled, [contiguous FP32 logits](../../python/sglang/kernels/ops/sampling/beam/mega/vocab.py), `8192 < V < 2^30`, `33 <= W <= 2048`, `2W <= V`, `W * V < 2^31`. Nonfinal stops require `W <= 1024`. | Full logits, row normalization, Top-K and [joint selection](../../python/sglang/srt/beam_search/joint_select.py). |
-| No trie, decode | Same fast vocabulary setting and index bounds, `33 <= W <= 256`, up to 256 remapped KV slots. [Native K2](../../python/sglang/kernels/ops/sampling/beam/mega/vocab_kernel.py) accepts FP32 or supported shared-context BF16 logits, including padded row strides. | Ordinary selection on the model's output dtype. |
+| No trie, decode | Same fast vocabulary setting and index bounds, `33 <= W <= 256`, up to 256 remapped KV slots. [Native K2](../../python/sglang/kernels/jit/csrc/sampling/beam/vocab.cuh) accepts FP32 or supported shared-context BF16 logits, including padded row strides. | Ordinary selection on the model's output dtype. |
 
 On [nonfinal vocabulary steps with stops](../../test/registered/kernels/ops/sampling/test_mega_beam_vocab.py),
 K2 selects up to `2W` candidates and separates finished beams from survivors.
@@ -88,7 +88,7 @@ no RL on-policy target and no two-batch overlap. Fused K1 also checks the standa
 logits processor, contiguous BF16 hidden states and weights, 16-byte alignment,
 `H % 8 == 0`, no FP32 head or softcap, and `R * max(C,T) < 2^31`.
 
-**Ranking and KV.** Trie decode scores all legal children. [Radix selection](../../python/sglang/kernels/ops/sampling/beam/radix.py)
+**Ranking and KV.** Trie decode scores all legal children. [Radix selection](../../python/sglang/kernels/jit/csrc/sampling/beam/radix.cuh)
 orders by cumulative score descending, parent ascending, raw logit descending within
 a parent, then code ascending. For ordinary finite inputs, normalization is monotone
 within a parent. A child outside the parent's raw Top-W always has `W` siblings
@@ -98,8 +98,10 @@ can share a parent, so K2 snapshots KV mappings before writing destinations.
 HA (`W=2000, C=8192`) can have 2,000 live parents. QRP (`W=1800, C=256`) has at
 most 256 after D0. The other rows start at `-inf`. K2 still returns 1,800 beams.
 
-**Numerics.** Standalone K1 and K2 share the [FP32 tile merge](../../python/sglang/kernels/ops/sampling/beam/online_lse.py).
-Trie D0 and [native vocabulary selection](../../python/sglang/kernels/ops/sampling/beam/mega/native_row_norm.py)
+**Numerics.** The standalone CUDA reduction and K2 share the [FP32 tile merge](../../python/sglang/kernels/jit/csrc/sampling/beam/lse.cuh).
+If the standalone kernel is unavailable or has not been prepared for graph capture,
+PyTorch merges the tile statistics with FP64 accumulation. Low score bits can differ.
+Trie D0 and [native vocabulary selection](../../python/sglang/kernels/jit/csrc/sampling/beam/native_row_norm.cuh)
 use full-vocabulary FP32 reductions without startup calibration. Reduction order
 can vary with batch size in D0 and differ from the reference in both paths.
 Low score bits and close ties can change. Exact NaN ordering is unspecified.
@@ -109,7 +111,7 @@ and [trie replay and KV tests](../../test/registered/kernels/ops/sampling/test_m
 ## Schedule K2
 
 D0 and vocabulary selection use a fixed CTA team per request. Trie D1 and D2 share
-one [persistent kernel](../../python/sglang/kernels/ops/sampling/beam/mega/persistent.py).
+one [persistent kernel](../../python/sglang/kernels/jit/csrc/sampling/beam/trie.cuh).
 The [launcher](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) passes up to
 eight equal-width decode records inline. Mixed or larger batches use a device table.
 Each resident team gets one CTA, with remaining CTAs divided in proportion to `W`.

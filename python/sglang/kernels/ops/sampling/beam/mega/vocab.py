@@ -7,21 +7,16 @@ from collections.abc import Sequence
 
 import torch
 
-from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_N, num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
     BINS,
     INLINE_GROUPS,
-    STATE_SIZE,
     BeamProjection,
     CuteVocabSelection,
     KernelVariants,
     current_device,
-    native_steps,
     upload_records,
-    valid,
 )
 
-_RECORD_WORDS = 10
 _MAX_DECODE_WIDTH = 256
 _MAX_KV_REMAP_LEN = 256
 
@@ -126,67 +121,30 @@ def _select_vocab(
         or (not final and not 0 <= kv_len <= _MAX_KV_REMAP_LEN)
     ):
         return None
-    packed = projection.segment_args(
-        beam_widths,
-        first=first_step,
-        dynamic=dynamic,
-        native=True,
-        kv_len=0 if final else kv_len,
-        limits=(2, BINS) if first_step else (33, _MAX_DECODE_WIDTH),
-        **inputs,
-    )
-    if packed is None:
-        return None
-    records = packed.records
-    blocks = min(module.capacity // groups, max(32, max(beam_widths)))
-    device = logits.device
     if final:
         stop_token_ids = None
     if stop_token_ids is not None:
         if len(stop_token_ids) != groups:
             return None
         stop_token_ids = tuple(stop_token_ids)
-    vocab = logits.shape[1]
-    tiles = num_tiles(vocab)
-    steps = native_steps(vocab) if first_step else 0
-    workspace = 0
-    stops = False
-    for i, width in enumerate(beam_widths):
-        base = i * _RECORD_WORDS
-        target = width
-        if stop_token_ids is not None:
-            ids = stop_token_ids[i]
-            if not isinstance(ids, torch.Tensor) or ids.numel() >= 2**31:
-                return None
-            if ids.numel():
-                if not valid(ids, device, torch.int64, (ids.numel(),)):
-                    return None
-                records[base + 3] = ids.numel()
-                records[base + 4] = ids.data_ptr()
-                stops = True
-                target *= 2
-        parents = 1 if first_step else width
-        if not target <= parents * vocab < 2**31 or target > BINS:
-            return None
-        # Record byte offsets until the full workspace size is known.
-        records[base + 8] = 8 * workspace
-        count = parents * tiles
-        capacity = max(count, LM_HEAD_TILE_N * min(count, target))
-        workspace += capacity + (steps if first_step else parents) + BINS + STATE_SIZE
-        if not first_step:
-            # Keep raw tie breakers for the tile and token cutoffs.
-            workspace += (capacity + BINS + 1) // 2
-
-    # Keys are reused between tile and token rounds. Two independent int32
-    # histogram sets occupy STATE_SIZE words in the int64 scratch buffer.
+    packed = projection.segment_args(
+        beam_widths,
+        first=first_step,
+        dynamic=dynamic,
+        native=True,
+        stop_token_ids=stop_token_ids,
+        kv_len=0 if final else kv_len,
+        limits=(2, BINS) if first_step else (33, _MAX_DECODE_WIDTH),
+        **inputs,
+    )
+    if packed is None:
+        return None
+    blocks = min(module.capacity // groups, max(32, max(beam_widths)))
     try:
-        scratch = logits.new_empty((workspace,), dtype=torch.int64)
-        out = packed.outputs(stops=stops)
+        scratch = logits.new_empty((packed.vocab_words,), dtype=torch.int64)
+        out = packed.outputs(stops=packed.has_stops)
     except torch.cuda.OutOfMemoryError:
         return None
-    scratch_addr = scratch.data_ptr()
-    for i in range(groups):
-        records[i * _RECORD_WORDS + 8] += scratch_addr
     pitch = inputs["req_to_token"].shape[1] if packed.kv_len else 0
     launched = packed.launch(
         module,
@@ -198,6 +156,7 @@ def _select_vocab(
         out.num_survivors,
         out.old_kv,
         out.new_kv,
+        scratch,
         pitch,
     )
     return out if launched else None

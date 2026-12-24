@@ -585,6 +585,9 @@ class TestMegaSelection(CustomTestCase):
         with (
             envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(256),
             patch.object(common, "supported_arch", return_value=True),
+            patch(
+                "sglang.kernels.ops.sampling.beam.mega.jit.prepare_tile_merge"
+            ) as merge,
             patch.object(mega_trie, "prepare_trie_prefill", return_value=True),
             patch.object(
                 mega_trie, "prepare_trie_decode", return_value=False
@@ -593,7 +596,9 @@ class TestMegaSelection(CustomTestCase):
                 trie_metadata, "build_trie_metadata", return_value=meta
             ) as build,
         ):
-            selector = MegaBeamSelector(_make_trie(), vocab_size=151936)
+            trie = _make_trie()
+            selector = MegaBeamSelector(trie, vocab_size=151936)
+            merge.assert_called_once_with(trie.root_mask.device)
             self.assertEqual(decode.call_count, 2)
             self.assertEqual(list(selector._metadata_by_depth), [0])
 

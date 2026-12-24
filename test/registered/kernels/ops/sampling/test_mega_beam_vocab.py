@@ -5,16 +5,22 @@ import unittest
 import weakref
 from collections.abc import Sequence
 from itertools import accumulate
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
     BINS,
+    BLOCK,
     INLINE_GROUPS,
     STATE_SIZE,
     BeamProjection,
+    native_steps,
     supported_arch,
+    trie_workspace_words,
+    vocab_workspace_words,
 )
 from sglang.kernels.ops.sampling.beam.mega import vocab as mega_vocab
 from sglang.kernels.ops.sampling.beam.mega.vocab import (
@@ -70,7 +76,7 @@ class TestVocabLaunchArguments(CustomTestCase):
             self.skipTest("CUDA graph capture requires CUDA")
         # Capture only integer payloads. A stale host copy must be observable
         # without ever treating a corrupt descriptor as a device pointer.
-        count = (INLINE_GROUPS + 1) * mega_vocab._RECORD_WORDS
+        count = 97
         payload = torch.arange(count, dtype=torch.int64)
         params = payload.tolist()
         with torch.cuda.stream(torch.cuda.Stream()):
@@ -155,17 +161,9 @@ class TestVocabLaunchArguments(CustomTestCase):
                 capacity = 128 * width * (2 if stop.numel() else 1)
                 keys = capacity + BINS
                 sizes.append(keys + width + STATE_SIZE + (keys + 1) // 2)
-            scratch = torch.empty(sum(sizes), dtype=torch.int64)
-            new_empty = torch.Tensor.new_empty
-
-            def allocate(tensor, shape, **kwargs):
-                if tensor is logits and shape == scratch.shape:
-                    return scratch
-                return new_empty(tensor, shape, **kwargs)
 
             with (
                 patch.object(mega_vocab, "_prepared_kernel") as lookup,
-                patch.object(torch.Tensor, "new_empty", allocate),
                 patch.object(mega_vocab, "upload_records") as upload,
             ):
                 module = lookup.return_value
@@ -183,6 +181,9 @@ class TestVocabLaunchArguments(CustomTestCase):
                     kv_len=5,
                 )
             self.assertIsNotNone(out)
+            scratch = module.launch.call_args.args[7]
+            self.assertEqual(scratch.shape, (sum(sizes),))
+            self.assertEqual(scratch.dtype, torch.int64)
             expected = []
             for i in range(groups):
                 expected.extend(
@@ -195,7 +196,7 @@ class TestVocabLaunchArguments(CustomTestCase):
                         cum[i].data_ptr(),
                         rows[i].data_ptr(),
                         table[0, i + 2 :].data_ptr(),
-                        scratch[sum(sizes[:i]) :].data_ptr(),
+                        sum(sizes[:i]),
                         i * width,
                     )
                 )
@@ -213,6 +214,7 @@ class TestVocabLaunchArguments(CustomTestCase):
                 out.num_survivors,
                 out.old_kv,
                 out.new_kv,
+                scratch,
                 table.shape[1],
                 groups,
                 width,
@@ -225,6 +227,44 @@ class TestMegaBeamVocab(CustomTestCase):
     def setUp(self):
         if not torch.cuda.is_available() or not supported_arch():
             self.skipTest("Cooperative selection requires SM90, SM100 or SM120")
+
+    def test_jit_workspace_layout(self):
+        # Expose the actual host/device offsets without compiling GPU kernels
+        # or adding any probes to the serving modules.
+        from sglang.kernels.jit.utils import load_jit
+
+        layout = load_jit(
+            "test_beam_workspace",
+            cuda_files=[
+                "sampling/beam/vocab.cuh",
+                str(Path(__file__).resolve().with_name("beam_layout.cuh")),
+            ],
+            cuda_wrappers=[
+                ("records", "beam::check_constants"),
+                ("trie", "beam::trie_words"),
+                ("vocab", "beam::vocab_words"),
+            ],
+        )
+        self.assertTrue(layout.records(INLINE_GROUPS, BLOCK, BINS, STATE_SIZE))
+        for args in (
+            (9, 171, 8192, 31, True),
+            (1, 37, 256, 37, False),
+            (8, 2000, 256, 256, False),
+        ):
+            self.assertEqual(layout.trie(*args), trie_workspace_words(*args))
+        for vocab, width, target, first in (
+            (151936, 256, 512, True),
+            (16385, 512, 512, True),
+            (32001, 37, 74, False),
+            (151936, 256, 256, False),
+        ):
+            words = vocab_workspace_words(
+                num_tiles(vocab),
+                native_steps(vocab) if first else 0,
+                1 if first else width,
+                target,
+            )
+            self.assertEqual(layout.vocab(vocab, width, target, first), words)
 
     def _assert_equal(self, actual, expected):
         self.assertIsNotNone(actual)

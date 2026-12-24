@@ -18,6 +18,7 @@ from sglang.kernels.ops.sampling.beam.common import (
     current_device,
     group_tensors,
     projection_pair,
+    trie_workspace_words,
     upload_records,
     valid,
 )
@@ -25,9 +26,6 @@ from sglang.kernels.ops.sampling.beam.trie_metadata import (
     _Csr,
     _TrieMetadata,
 )
-
-# The state contains int32 bins, and each winner takes one int64.
-_GROUP_WORDS = STATE_SIZE // 2 + BINS
 
 
 def _decode_kernel(device, final, sparse, indirect):
@@ -108,20 +106,10 @@ def _launch_trie(
     """Allocate the output views and private scratch for one cooperative launch."""
     w, groups = packed.offsets[-1], len(packed.offsets) - 1
     depth, c = metadata.depth, metadata.codebook_size
-    if depth:
-        # The first ceil(width / lower) rows may add up to "lower" padding
-        # keys each, strictly fewer than 2 * width in total. Compact candidates
-        # and winners each need a separate 32-bit raw logit to break score ties.
-        key_stride = min(c, metadata.max_degree + 2)
-        num_keys = w * key_stride
-        extra_words = (num_keys + groups * BINS + 1) // 2
-    else:
-        num_keys, extra_words = groups * c, groups * BLOCK
+    words = trie_workspace_words(groups, w, c, metadata.max_degree, depth == 0)
     try:
         out = packed.outputs(prefix_width=0 if final else depth + 1)
-        scratch = out.tokens.new_empty(
-            (groups * _GROUP_WORDS + num_keys + extra_words,)
-        )
+        scratch = out.tokens.new_empty((words,))
     except torch.cuda.OutOfMemoryError:
         return None
 
@@ -291,11 +279,19 @@ def _select_trie(
             return None
     elif (depth, final, kv_len) not in ((1, False, 1), (2, True, 0)) or stats is None:
         return None
+    prefixes = None
+    if depth:
+        prefixes = group_tensors(
+            prefix_codes, beam_widths, device, torch.int64, tail=(depth,)
+        )
+        if prefixes is None:
+            return None
     packed = projection.segment_args(
         beam_widths,
         first=depth == 0,
         limits=(2, BINS),
         dynamic=indirect,
+        prefixes=prefixes,
         kv_len=kv_len,
         **inputs,
     )
@@ -310,11 +306,6 @@ def _select_trie(
         or logits.size(0) * max(c, tiles_per_row) >= 2**31
     ):
         return None
-    prefixes = group_tensors(
-        prefix_codes, beam_widths, device, torch.int64, tail=(depth,)
-    )
-    if prefixes is None:
-        return None
     spec = device, final, metadata.csr is not None
     module = _trie_module(*spec, prepared_only=prepared_only, indirect=indirect)
     if not indirect and (module is None or module.capacity < groups):
@@ -323,7 +314,6 @@ def _select_trie(
     if module is None or module.capacity < 1:
         return None
 
-    packed.records[::8] = prefixes.addresses
     teams = None
     if indirect:
         teams = _team_offsets(beam_widths, module.capacity)

@@ -256,6 +256,11 @@ class MegaBeamSelector(_SegmentedSelector):
         device = trie.root_mask.device
         masks = [trie.root_mask.view(1, size)]
         if _trie_decode_supported(vocab_size, trie_codebook_size=size):
+            from sglang.kernels.ops.sampling.beam.mega.jit import prepare_tile_merge
+
+            # Declined requests still consume K1 statistics, even if no K2
+            # decode specialization is available.
+            prepare_tile_merge(device)
             masks.extend((trie.level1_masks, trie.level2_masks))
         sparse = trie.level2_sparse
         for depth, mask in enumerate(masks):

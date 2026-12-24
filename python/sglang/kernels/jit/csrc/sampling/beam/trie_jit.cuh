@@ -61,14 +61,17 @@ struct Trie {
     p.out_prefix = optional_ptr<int64_t>(prefix);
     p.token_start = token_start;
     p.codebook_size = codes;
-    p.state = static_cast<int32_t*>(scratch.data_ptr());
-    p.winners = reinterpret_cast<uint64_t*>(p.state + groups * STATE_SIZE);
-    p.keys = p.winners + groups * BINS;
+    const TrieWorkspace layout(groups, tokens.size(0), codes, max_degree, Depth == 0);
+    CHECK_HOST(scratch.size(0) == layout.words);
+    auto* base = static_cast<uint64_t*>(scratch.data_ptr());
+    p.state = reinterpret_cast<int32_t*>(base);
+    p.winners = base + layout.winners;
+    p.keys = base + layout.keys;
     if constexpr (Depth == 0) {
       p.vocab_size = static_cast<int32_t>(logits.size(1));
       p.max_degree = max_degree;
       p.mask = optional_ptr<uint8_t>(index);
-      p.partial = reinterpret_cast<float*>(p.keys + int64_t{groups} * codes);
+      p.partial = reinterpret_cast<float*>(base + layout.extra);
     } else {
       p.stats = optional_ptr<float2>(stats);
       p.tiles_per_row = static_cast<int32_t>(stats.value().size(1));
@@ -78,10 +81,9 @@ struct Trie {
       p.old_kv = optional_ptr<int32_t>(old_kv);
       p.new_kv = optional_ptr<int32_t>(new_kv);
       p.kv_pitch = kv.has_value() ? kv.value().size(1) : 0;
-      p.key_stride = std::min(codes, max_degree + 2);
-      const auto keys = tokens.size(0) * p.key_stride;
-      p.raw = reinterpret_cast<uint32_t*>(p.keys + keys);
-      p.raw_winners = p.raw + keys;
+      p.key_stride = layout.key_stride;
+      p.raw = reinterpret_cast<uint32_t*>(base + layout.extra);
+      p.raw_winners = p.raw + (layout.extra - layout.keys);
     }
     Launcher::launch(p, logits.device(), blocks, Table && Depth > 0 ? 1 : groups);
   }

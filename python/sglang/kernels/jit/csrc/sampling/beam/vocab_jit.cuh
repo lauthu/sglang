@@ -15,22 +15,26 @@ struct Vocab : Cooperative<vocab_kernel<T, First, Vec, Partial, Table>> {
       OptionalTensor counts,
       OptionalTensor old_kv,
       OptionalTensor new_kv,
+      Tensor scratch,
       int64_t kv_pitch,
       int32_t groups,
       int32_t blocks,
       Words words,
       OptionalTensor table) {
     using namespace host;
+    auto dev = SymbolicDevice{};
     TensorMatcher({-1, -1})
         .with_strides({-1, 1})
-        .with_device<kDLCUDA>()
+        .with_device<kDLCUDA>(dev)
         .with_dtype<T>()
         .ensure_alignment(Vec * sizeof(T))
         .verify(logits);
+    TensorMatcher({-1}).with_device<kDLCUDA>(dev).with_dtype<int64_t>().verify(scratch);
     CHECK_HOST((Partial || logits.size(1) % Vec == 0) && logits.size(1) < (1 << 30));
     VocabParams<Table> p{};
     requests(p, groups, words, table);
     p.logits = logits.data_ptr();
+    p.scratch = static_cast<uint64_t*>(scratch.data_ptr());
     p.logit_pitch = logits.stride(0);
     p.vocab_size = static_cast<int32_t>(logits.size(1));
     p.tokens = static_cast<int64_t*>(tokens.data_ptr());

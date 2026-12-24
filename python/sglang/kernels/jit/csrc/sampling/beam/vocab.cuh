@@ -5,6 +5,24 @@
 
 namespace sglang::beam {
 
+// Each request owns an int64 slice. Only decode needs the 32-bit raw
+// tie breakers. Both radix rounds fit their int32 states in STATE_SIZE words.
+struct VocabWorkspace {
+  int32_t tiles, tasks, tile_count, tile_target, capacity;
+  int32_t norms, state, raw, words;
+
+  SGL_DEVICE_HOST constexpr VocabWorkspace(int32_t vocab, int32_t width, int32_t target, bool first)
+      : tiles((vocab + VOCAB_TILE - 1) / VOCAB_TILE),
+        tasks(first ? (vocab + NATIVE_STEP - 1) / NATIVE_STEP : width),
+        tile_count(first ? tiles : width * tiles),
+        tile_target(target < tile_count ? target : tile_count),
+        capacity(tile_count > tile_target * VOCAB_TILE ? tile_count : tile_target * VOCAB_TILE),
+        norms(capacity + BINS),
+        state(norms + tasks),
+        raw(state + STATE_SIZE),
+        words(raw + (first ? 0 : (norms + 1) / 2)) {}
+};
+
 SGL_DEVICE uint32_t vocab_score(float z, float2 norm, float prior) {
   return sortable(__fadd_rn(prior, __fsub_rn(__fsub_rn(z, norm.x), norm.y)));
 }
@@ -114,21 +132,15 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
   const auto& g = p.group(blockIdx.y);
   const int32_t width = static_cast<int32_t>(g.width);
   const int32_t vocab = p.vocab_size;
-  const int32_t tiles = (vocab + VOCAB_TILE - 1) / VOCAB_TILE;
   const int32_t target = g.stop_count ? 2 * width : width;
-  const int32_t rows = First ? 1 : width;
-  const int32_t tasks = First ? (vocab + NATIVE_STEP - 1) / NATIVE_STEP : rows;
-  const int32_t tile_count = rows * tiles;
-  const int32_t tile_target = min(target, tile_count);
-  const int32_t capacity = max(tile_count, tile_target * VOCAB_TILE);
-
-  auto* keys = g.scratch;
-  auto* winners = keys + capacity;
-  auto* norms = reinterpret_cast<float2*>(winners + BINS);
-  auto* state = reinterpret_cast<int32_t*>(norms + tasks);
-  // Rounded scores within a parent use the raw logit as their tie-breaker.
-  auto* raw = First ? nullptr : reinterpret_cast<uint32_t*>(state + 2 * STATE_SIZE);
-  auto* raw_winners = First ? nullptr : raw + capacity;
+  const VocabWorkspace layout(vocab, width, target, First);
+  const int32_t tiles = layout.tiles, tasks = layout.tasks, tile_target = layout.tile_target;
+  auto* keys = p.scratch + g.scratch_offset;
+  auto* winners = keys + layout.capacity;
+  auto* norms = reinterpret_cast<float2*>(keys + layout.norms);
+  auto* state = reinterpret_cast<int32_t*>(keys + layout.state);
+  auto* raw = First ? nullptr : reinterpret_cast<uint32_t*>(keys + layout.raw);
+  auto* raw_winners = First ? nullptr : raw + layout.capacity;
   for (int32_t i = first; i < 2 * STATE_SIZE; i += stride)
     state[i] = 0;
   reset_hist(hist);
@@ -163,7 +175,7 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
     if (first == 0) finish_prefill_norm(norms, tasks);
   }
   const int32_t ntiles = select_topk<!First, First ? 1 : 2>(
-      state, winners, keys, raw, raw_winners, hist, aux, tile_count, tile_target, phase, tiles);
+      state, winners, keys, raw, raw_winners, hist, aux, layout.tile_count, tile_target, phase, tiles);
 
   // One warp expands each winning tile. Padding sorts below real tokens, even -inf.
   reset_hist(hist);

@@ -10,6 +10,7 @@ import msgspec
 import torch
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_N, num_tiles
 
 # Maximum records passed by value. Device tables can hold more requests.
 INLINE_GROUPS = 8
@@ -22,6 +23,28 @@ STATE_SIZE = 6 * BINS + 4
 def native_steps(vocab: int) -> int:
     step = 64 * BLOCK
     return (vocab + step - 1) // step
+
+
+# Allocation sizes count int64 words. The JIT layout test compares these
+# host calculations to the last offset of each C++ workspace.
+def trie_workspace_words(groups, width, codes, max_degree, first):
+    state_and_winners = groups * (STATE_SIZE // 2 + BINS)
+    if first:
+        # One partial (max, sum) pair per CTA.
+        return state_and_winners + groups * (codes + BLOCK)
+    # Compact parent lists may need fewer than 2 * width padding keys.
+    # Each candidate and winner also retains one 32-bit raw logit.
+    keys = width * min(codes, max_degree + 2)
+    return state_and_winners + keys + (keys + groups * BINS + 1) // 2
+
+
+def vocab_workspace_words(tiles, steps, parents, target):
+    # Tile and token rounds share keys and winners, with two int32 states.
+    count = parents * tiles
+    keys = max(count, LM_HEAD_TILE_N * min(count, target)) + BINS
+    if steps:
+        return keys + steps + STATE_SIZE
+    return keys + parents + STATE_SIZE + (keys + 1) // 2
 
 
 class CuteTrieSelection(msgspec.Struct):
@@ -157,6 +180,8 @@ class BeamSegment(msgspec.Struct, frozen=True):
     priors: GroupTensors
     kv_rows: GroupTensors | None
     kv_len: int
+    vocab_words: int
+    has_stops: bool
 
     def outputs(self, *, prefix_width=None, stops=False):
         """Reserve output and KV spans before launch. Only vocabulary EOS needs 2W extra slots."""
@@ -233,6 +258,8 @@ class BeamProjection(msgspec.Struct, frozen=True):
         limits: tuple[int, int],
         dynamic: bool = False,
         native: bool = False,
+        prefixes: GroupTensors | None = None,
+        stop_token_ids: tuple[torch.Tensor, ...] | None = None,
     ) -> BeamSegment | None:
         """Preserve physical inputs and pack group-local output offsets."""
         groups, device = len(widths), self.logits.device
@@ -266,11 +293,18 @@ class BeamProjection(msgspec.Struct, frozen=True):
             if indices is None:
                 return None
             table = req_to_token.data_ptr()
+            slot_bytes = req_to_token.element_size()
         elif not native and any(
             t is not None for t in (req_to_token, kv_rows, kv_starts)
         ):
             return None
 
+        workspace = 0
+        has_stops = False
+        if native:
+            vocab = self.logits.shape[1]
+            tiles = num_tiles(vocab)
+            steps = native_steps(vocab) if first else 0
         offsets = [0]
         for i, width in enumerate(widths):
             if not 0 <= leader_rows[i] < self.leaders:
@@ -283,23 +317,59 @@ class BeamProjection(msgspec.Struct, frozen=True):
             rows_ptr = indices.addresses[i] if indices else 0
             prior = priors.addresses[i]
             leader = leader_rows[i]
-            # Group fields follow the named request structs in beam/params.cuh.
+            # Emit each request once, in the field order of beam/params.cuh.
             if native:
-                kv = table + 4 * kv_starts[i] if indices else 0
+                stop_count = stops = 0
+                if stop_token_ids is not None:
+                    ids = stop_token_ids[i]
+                    if not isinstance(ids, torch.Tensor) or ids.numel() >= 2**31:
+                        return None
+                    stop_count = ids.numel()
+                    if stop_count:
+                        if not valid(ids, device, torch.int64, (stop_count,)):
+                            return None
+                        stops = ids.data_ptr()
+                        has_stops = True
+                parents = 1 if first else width
+                target = width * 2 if stop_count else width
+                if not target <= parents * vocab < 2**31 or target > BINS:
+                    return None
+                kv = table + slot_bytes * kv_starts[i] if indices else 0
                 records.extend(
-                    (width, leader, tail, 0, 0, prior, rows_ptr, kv, 0, offsets[-1])
+                    (
+                        width,
+                        leader,
+                        tail,
+                        stop_count,
+                        stops,
+                        prior,
+                        rows_ptr,
+                        kv,
+                        workspace,
+                        offsets[-1],
+                    )
                 )
+                workspace += vocab_workspace_words(tiles, steps, parents, target)
             elif first:
                 records.extend((prior, leader, width, offsets[-1]))
             else:
                 start = kv_starts[i] if indices else 0
+                prefix = prefixes.addresses[i]
                 records.extend(
-                    (0, prior, rows_ptr, width, leader, tail, start, offsets[-1])
+                    (prefix, prior, rows_ptr, width, leader, tail, start, offsets[-1])
                 )
             offsets.append(offsets[-1] + width)
         row_offsets = list(range(groups + 1)) if first else offsets
         return BeamSegment(
-            self.logits, records, offsets, row_offsets, priors, indices, kv_len
+            self.logits,
+            records,
+            offsets,
+            row_offsets,
+            priors,
+            indices,
+            kv_len,
+            workspace,
+            has_stops,
         )
 
     @classmethod

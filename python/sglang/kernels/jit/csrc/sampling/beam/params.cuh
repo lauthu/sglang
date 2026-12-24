@@ -34,12 +34,27 @@ struct VocabGroup {
   const float* prior;
   const int64_t* kv_rows;
   int32_t* table;
-  uint64_t* scratch;
+  int64_t scratch_offset;
   int64_t offset;
 };
 static_assert(sizeof(TrieDecodeGroup) == 8 * sizeof(int64_t));
 static_assert(sizeof(TriePrefillGroup) == 4 * sizeof(int64_t));
 static_assert(sizeof(VocabGroup) == 10 * sizeof(int64_t));
+
+// All scratch offsets and allocation sizes count 64-bit words. The two
+// 32-bit regions for raw candidate and winner keys are adjacent.
+static_assert(STATE_SIZE % 2 == 0);
+struct TrieWorkspace {
+  int32_t key_stride;
+  int64_t winners, keys, extra, words;
+
+  constexpr TrieWorkspace(int64_t groups, int64_t width, int32_t codes, int32_t degree, bool first)
+      : key_stride(first || codes < degree + 2 ? codes : degree + 2),
+        winners(groups * (STATE_SIZE / 2)),
+        keys(winners + groups * BINS),
+        extra(keys + (first ? groups : width) * key_stride),
+        words(extra + (first ? groups * BLOCK : (extra - keys + groups * BINS + 1) / 2)) {}
+};
 
 template <typename Group, bool Table>
 struct Requests {
@@ -93,6 +108,7 @@ struct TriePrefillParams : Requests<TriePrefillGroup, Table>, TrieOutput {
 template <bool Table>
 struct VocabParams : Requests<VocabGroup, Table>, Output {
   const void* logits;
+  uint64_t* scratch;
   int32_t* old_kv;
   int32_t* new_kv;
   int64_t* counts;

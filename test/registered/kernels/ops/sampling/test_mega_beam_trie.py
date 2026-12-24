@@ -2,7 +2,7 @@
 """Replay checks for cooperative D0, dense D1 and dense or CSR D2."""
 
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -134,6 +134,37 @@ class TestMegaBeamTrie(CustomTestCase):
         graph.replay()
         compare(out)
 
+    def test_module_cache_across_layouts_and_devices(self):
+        from sglang.kernels.jit.utils import cache_once
+        from sglang.kernels.ops.sampling.beam.mega import jit
+
+        # These devices only exercise host dispatch. Avoid poisoning the live cache.
+        for available in (False, True):
+            module = Mock()
+            capacity = module.capacity_1_false_false
+            capacity.side_effect = (512, 0)
+            with (
+                patch.object(
+                    jit, "_jit_selector", cache_once(jit._jit_selector.__wrapped__)
+                ),
+                patch.object(jit, "load_jit", return_value=module) as load,
+            ):
+                if not available:
+                    load.side_effect = RuntimeError("no cached binary")
+                for index in (0, 1):
+                    dev = torch.device("cuda", index)
+                    for depth, csr in ((0, False), (1, False), (2, False), (2, True)):
+                        for table in (False, True):
+                            kernel = jit.trie_kernel(dev, depth, csr, table)
+                            if not available or (index and depth == 1 and not table):
+                                self.assertIsNone(kernel)
+                            else:
+                                self.assertIsNotNone(kernel)
+                load.assert_called_once()
+                self.assertEqual(
+                    capacity.call_args_list, [call(0), call(1)] if available else []
+                )
+
     def test_unavailable_jit_declines_before_launch(self):
         device = torch.device("cuda", torch.cuda.current_device())
         with (
@@ -186,6 +217,51 @@ class TestMegaBeamTrie(CustomTestCase):
             table.capacity,
             5 * torch.cuda.get_device_properties(device).multi_processor_count,
         )
+
+    def test_prefill_inline_and_table_bits(self):
+        # At V=65536 both grids use 32 CTAs per row. Crossing the eight-request
+        # boundary must keep the same FP32 reduction order, even on graph replay.
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.assertTrue(prepare_trie_prefill(device, 65536))
+        mask = (torch.arange(256, device=device) % 3 != 0)[None, :]
+        metadata = build_trie_metadata(codebook_size=256, child_masks=mask)
+        gen = torch.Generator(device=device).manual_seed(9022)
+        z = torch.randn((9, 65536), device=device, generator=gen)
+        prior = torch.randn(9, device=device, generator=gen)
+        widths = [2, 31, 32, 33, 63, 64, 65, 1800, 41]
+
+        def select(n):
+            return try_select_trie(
+                metadata=metadata,
+                leader_logits=z,
+                leader_rows=range(n),
+                cum_logprobs=prior[:n],
+                beam_widths=widths[:n],
+                depth=0,
+                final=False,
+                codebook_size=256,
+                token_start=17,
+                child_masks=mask,
+            )
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            table = select(9)
+        self.assertIsNotNone(table)
+        for tied in (False, True):
+            if tied:
+                z.zero_()
+                z[:, 18] = 1.0
+                z[:, 19] = 1.0 + 2**-23
+            graph.replay()
+            inline = select(8)
+            self.assertIsNotNone(inline)
+            for name in ("tokens", "parent_idx", "prefix_codes", "cum_logprobs"):
+                x = getattr(inline, name)
+                y = getattr(table, name)[: len(x)]
+                self.assertTrue(
+                    torch.equal(x.view(torch.uint8), y.view(torch.uint8)), name
+                )
 
     def test_prefill_table(self):
         self._check_root(
