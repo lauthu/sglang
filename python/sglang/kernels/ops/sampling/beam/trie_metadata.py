@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Immutable trie indices for Mega beam selection."""
+"""Immutable trie indices shared by D1 projection and beam selection."""
 
 from __future__ import annotations
 

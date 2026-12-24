@@ -103,7 +103,10 @@ from sglang.srt.utils.device import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
+    from sglang.srt.beam_search.trie_output_head import (
+        BeamTrieOutputHead,
+        DeferredTrieProjection,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -329,6 +332,8 @@ class LogitsProcessorOutput:
     beam_normalizer: Optional[torch.Tensor] = None
     # Trie decode packs each tile's FP32 maximum and shifted exp sum into one int64.
     beam_tile_stats: Optional[torch.Tensor] = None
+    # Optional K1 inputs borrowed from the current model forward.
+    beam_projection: Optional["DeferredTrieProjection"] = None
 
     ## Part 5: Customized Info
     customized_info: Optional[Dict[str, List[Any]]] = None
@@ -980,7 +985,7 @@ class LogitsProcessor(nn.Module):
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
             # Compute logits for both input and sampled tokens.
-            beam_normalizer = beam_tile_stats = None
+            beam_normalizer = beam_tile_stats = beam_projection = None
             if self.beam_trie_output_head is None:
                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             else:
@@ -990,6 +995,7 @@ class LogitsProcessor(nn.Module):
                 logits = head.logits
                 beam_normalizer = head.normalizer
                 beam_tile_stats = head.tile_stats
+                beam_projection = head.projection
             sampled_logits = (
                 logits[sample_indices] if sample_indices is not None else logits
             )
@@ -1010,6 +1016,7 @@ class LogitsProcessor(nn.Module):
                 mm_input_embeds=logits_metadata.mm_input_embeds,
                 beam_normalizer=beam_normalizer,
                 beam_tile_stats=beam_tile_stats,
+                beam_projection=beam_projection,
             )
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(

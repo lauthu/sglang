@@ -831,6 +831,8 @@ class Envs:
     # Enable MegaBeamSelection for trie and full-vocabulary beams, including
     # segmented cooperative selection on SM90, SM100 and SM120.
     SGLANG_ENABLE_BEAM_MEGA_SELECTION = EnvBool(False)
+    # Dense D1 only. Requires Mega selection and beam decode graphs.
+    SGLANG_ENABLE_BEAM_D1_PRUNING = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
     # Beam width of the shared-context beam graphs; a variable-width kernel needs none.

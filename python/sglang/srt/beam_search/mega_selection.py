@@ -292,6 +292,10 @@ class MegaBeamSelector(_SegmentedSelector):
     def can_fuse_prefill(self, group: BeamGroup) -> bool:
         return self.can_select(group)
 
+    @property
+    def d1_metadata(self):
+        return self._metadata_by_depth.get(1)
+
     def try_select(self, step, groups, **inputs) -> CuteTrieSelection | None:
         metadata = self._metadata_by_depth.get(step.depth)
         if metadata is None:

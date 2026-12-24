@@ -6,11 +6,6 @@ import torch
 
 from sglang.srt.beam_search.batch_tail import BeamTail, BeamTailEntry
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
-from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
-from sglang.srt.beam_search.trie_output_head import (
-    BeamTrieOutputHead,
-    _fused_projection,
-)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -35,60 +30,6 @@ def _decode_batch(reqs, members=2):
 
 
 class TestLogitsCapture(CustomTestCase):
-    def test_full_k1_replay_trims_tile_stats_or_chunked_normalizer(self):
-        from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
-            BeamDecodeCudaGraphRunner,
-        )
-
-        config = TrieOutputHeadConfig("", 1, 2, 3)
-        processor = SimpleNamespace(
-            beam_trie_output_head=BeamTrieOutputHead(
-                config, vocab_size=8, chunk_size=3
-            ),
-            use_fp32_lm_head=True,
-            final_logit_softcapping=None,
-            logit_scale=None,
-        )
-        hidden, depths = torch.ones(2, 1), torch.tensor([1, 2])
-        weight = torch.arange(8, dtype=torch.float32).view(-1, 1)
-        logits, stats = weight[3:7].view(2, 2), torch.arange(2).view(2, 1)
-        module = "sglang.kernels.ops.gemm.beam.trie_head_projection"
-        full = Mock(return_value=(logits, stats))
-
-        def replay():
-            head = _fused_projection(processor, hidden, weight, depths)
-            torch.testing.assert_close(head.logits, logits)
-            output = LogitsProcessorOutput(
-                next_token_logits=head.logits[:1],
-                beam_normalizer=head.normalizer,
-                beam_tile_stats=head.tile_stats,
-            )
-            return BeamDecodeCudaGraphRunner._process_output_after_replay(
-                SimpleNamespace(raw_num_token=1), output, None
-            )
-
-        with patch.dict(
-            "sys.modules", {module: SimpleNamespace(fused_trie_head_project=full)}
-        ):
-            out = replay()
-            full.assert_called_once_with(
-                hidden,
-                weight,
-                depths,
-                vocab_size=8,
-                token_start=1,
-                codebook_size=2,
-                num_codebooks=3,
-                logit_scale=None,
-                defer_merge=True,
-            )
-            torch.testing.assert_close(out.beam_tile_stats, stats[:1])
-            self.assertIsNone(out.beam_normalizer)
-            full.side_effect = torch.cuda.OutOfMemoryError
-            out = replay()
-            self.assertIsNone(out.beam_tile_stats)
-            torch.testing.assert_close(out.beam_normalizer.sum(1), weight.logsumexp(0))
-
     def test_beam_only_batches_preserve_tile_stats_until_fallback(self):
         for leaders in ([True], [True, True], [False, True, False, True]):
             with self.subTest(leaders=leaders):

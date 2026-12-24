@@ -787,6 +787,14 @@ class TpModelWorker(BaseTpWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
             )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
+            # Graph replay has now supplied the real beam frontier. Resolve K1
+            # before observers or sampling can access the output.
+            if (
+                projection := getattr(logits_output, "beam_projection", None)
+            ) is not None:
+                projection.resolve(
+                    logits_output, batch, self.model_runner.weight_update_epoch
+                )
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
                     drop_folded_rows,

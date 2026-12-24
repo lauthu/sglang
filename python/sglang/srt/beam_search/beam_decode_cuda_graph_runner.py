@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import weakref
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -376,10 +377,50 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(self, model_runner: ModelRunner, **kwargs):
         # Set before the parent's __init__, which captures the graphs.
+        self._d1_plans = None
         self._beam_graph_inputs = BeamGraphInputs.create(model_runner)
         self._capturing_beam_graph = False
         super().__init__(model_runner, **kwargs)
         self._log_captured_beam_graphs()
+        # On recapture the scheduler has already built the trie.
+        self.prepare_d1_pruning()
+
+    @property
+    def d1_plans(self):
+        # Backend cleanup drops its captured outputs. Holding a strong reference
+        # here would strand their arena in the runner/backend reference cycle.
+        return None if self._d1_plans is None else self._d1_plans()
+
+    def _run_capture_tail_hooks(self, out, forward_batch, num_tokens):
+        super()._run_capture_tail_hooks(out, forward_batch, num_tokens)
+        if not self._capturing_beam_graph:
+            return
+        projection = getattr(out, "beam_projection", None)
+        if projection is None:
+            return
+        plans = self.d1_plans
+        if plans is None:
+            from sglang.kernels.ops.sampling.beam.d1_pruning.plans import (
+                D1ProjectionPlans,
+            )
+
+            plans = D1ProjectionPlans()
+            self._d1_plans = weakref.ref(plans)
+        plans.record(projection)
+        out.beam_projection = msgspec.structs.replace(projection, plans=plans)
+
+    def prepare_d1_pruning(self):
+        plans = self.d1_plans
+        if plans is None or self.model_runner.beam_d1_metadata is None:
+            return
+        stream = self.model_runner.forward_stream
+        stream.wait_stream(torch.cuda.current_stream(plans.weight.device))
+        with torch.no_grad(), torch.cuda.stream(stream):
+            plans.prepare(
+                self.model_runner.beam_d1_metadata,
+                self.model_runner.weight_update_epoch,
+                fixed=envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get(),
+            )
 
     def _log_captured_beam_graphs(self) -> None:
         graph_inputs = self._beam_graph_inputs
