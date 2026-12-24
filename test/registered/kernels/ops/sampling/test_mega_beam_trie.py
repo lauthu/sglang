@@ -134,52 +134,37 @@ class TestMegaBeamTrie(CustomTestCase):
         graph.replay()
         compare(out)
 
-    def test_incompatible_launch_abi(self):
-        from sglang.kernels.ops.sampling.beam import launch
-
-        device = torch.device("cuda", torch.cuda.current_device())
-        with (
-            patch.object(launch, "_check_grid_workspace") as workspace,
-            patch.object(launch.cute, "compile") as compile_kernel,
-            patch.object(launch, "driver") as driver,
-        ):
-            workspace.return_value = False
-            self.assertIsNone(launch.compile_beam(object(), 2, device))
-            compile_kernel.assert_not_called()
-            workspace.return_value = True
-            ok = driver.CUresult.CUDA_SUCCESS
-            driver.cuDeviceGetAttribute.return_value = (ok, 1)
-            module = compile_kernel.return_value.to.return_value.jit_module
-            module.cuda_library = []
-            self.assertIsNone(launch.compile_beam(object(), 2, device))
-            module.cuda_library = [1]
-            driver.cuLibraryGetKernelCount.return_value = (ok, 1)
-            driver.cuLibraryEnumerateKernels.return_value = (ok, [1])
-            driver.cuKernelGetFunction.return_value = (ok, 1)
-            driver.cuOccupancyMaxActiveBlocksPerMultiprocessor.return_value = (ok, 1)
-            driver.cuFuncGetParamInfo.return_value = (ok, 4, 8)  # Misaligned address.
-            self.assertIsNone(launch.compile_beam(object(), 2, device))
-            driver.cuFuncGetParamInfo.assert_called_once()
-            driver.cuLaunchCooperativeKernel.assert_not_called()
-
-    def test_cold_capture_does_not_cache_a_decline(self):
-        from sglang.kernels.ops.sampling.beam import launch
-
+    def test_unavailable_jit_declines_before_launch(self):
         device = torch.device("cuda", torch.cuda.current_device())
         with (
             patch.object(mega_trie._trie_module, "modules", {}),
-            patch.object(launch, "compile_beam") as compile_beam,
+            patch.object(
+                mega_trie._trie_module,
+                "build",
+                autospec=True,
+                side_effect=RuntimeError("JIT failed"),
+            ) as build,
+        ):
+            self.assertIsNone(mega_trie._trie_module(device, True, False))
+            self.assertIsNone(mega_trie._trie_module(device, True, False))
+            build.assert_called_once_with(device, True, False, False)
+
+    def test_cold_capture_does_not_cache_a_decline(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        with (
+            patch.object(mega_trie._trie_module, "modules", {}),
+            patch.object(mega_trie._trie_module, "build") as build,
             patch.object(torch.cuda, "is_current_stream_capturing") as capturing,
         ):
             capturing.return_value = True
             self.assertIsNone(mega_trie._trie_module(device, True, False))
-            compile_beam.assert_not_called()
+            build.assert_not_called()
             capturing.return_value = False
             actual = mega_trie._trie_module(device, True, False)
-            self.assertIs(actual, compile_beam.return_value)
+            self.assertIs(actual, build.return_value)
             capturing.return_value = True
             self.assertIs(mega_trie._trie_module(device, True, False), actual)
-            compile_beam.assert_called_once()
+            build.assert_called_once_with(device, True, False, False)
 
     def test_prepare_prefill(self):
         device = torch.device("cuda", torch.cuda.current_device())
@@ -188,6 +173,19 @@ class TestMegaBeamTrie(CustomTestCase):
         state = torch.cuda.get_rng_state(device)
         self.assertTrue(prepare_trie_prefill(device, _FIXTURE_VOCAB))
         self.assertTrue(torch.equal(state, torch.cuda.get_rng_state(device)))
+
+    def test_prefill_table_residency(self):
+        # D0 reduces one FP32 partial per CTA. A smaller table grid can change
+        # the addition order, or reject a batch of wide requests outright.
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.assertTrue(mega_trie.prepare_trie_selector(device, _FIXTURE_VOCAB))
+        table = mega_trie._trie_prefill_module(
+            device, indirect=True, prepared_only=True
+        )
+        self.assertEqual(
+            table.capacity,
+            5 * torch.cuda.get_device_properties(device).multi_processor_count,
+        )
 
     def test_prefill_table(self):
         self._check_root(

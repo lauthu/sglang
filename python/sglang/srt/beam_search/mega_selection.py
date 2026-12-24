@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 
 def mega_selection_enabled() -> bool:
-    """Check the backend before importing CuTe DSL. HIP tensors also report is_cuda."""
+    """Check the backend before loading the CUDA kernels. HIP tensors also report is_cuda."""
     return (
         envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.get()
         and torch.version.hip is None

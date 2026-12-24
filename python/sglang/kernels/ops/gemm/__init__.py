@@ -672,7 +672,7 @@ del _fn
 for _fn in ("fused_trie_head_project", "merge_tile_stats"):
     register_op(
         f"gemm.{_fn}",
-        KernelBackend.CUTE_DSL,
+        KernelBackend.JIT if _fn == "merge_tile_stats" else KernelBackend.CUTE_DSL,
         spec.CUDA_SM90_ONLY | spec.CUDA_SM10X | _SM120,
         module="beam.trie_head_projection",
     )

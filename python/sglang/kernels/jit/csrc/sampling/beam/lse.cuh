@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "params.cuh"
+#include <math_constants.h>
+
+namespace sglang::device::beam::ptx {
+
+// The native normalizer preserves subnormals. K1 tile pairs use FTZ.
+SGL_DEVICE float ex2(float x) {
+  float y;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+SGL_DEVICE float ex2_ftz(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+SGL_DEVICE float lg2_ftz(float x) {
+  float y;
+  asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+SGL_DEVICE float max_nan(float a, float b) {
+  float y;
+  asm("max.NaN.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
+}
+}  // namespace sglang::device::beam::ptx
+
+namespace sglang::beam {
+
+using device::beam::ptx::max_nan;
+SGL_DEVICE float exp2_approx(float x) {
+  return device::beam::ptx::ex2(x);
+}
+SGL_DEVICE float exp_fast(float x) {
+  return device::beam::ptx::ex2_ftz(__fmul_rn(x, 1.4426950408889634f));
+}
+SGL_DEVICE float log_fast(float x) {
+  return __fmul_rn(device::beam::ptx::lg2_ftz(x), 0.6931471805599453f);
+}
+
+template <bool Add>
+SGL_DEVICE float block_reduce(float x, float* warp) {
+  const int t = threadIdx.x;
+#pragma unroll
+  for (int step = 16; step; step >>= 1) {
+    const float y = __shfl_xor_sync(0xffffffff, x, step);
+    x = Add ? __fadd_rn(x, y) : max_nan(x, y);
+  }
+  if (t % 32 == 0) warp[t / 32] = x;
+  __syncthreads();
+  x = warp[t % WARPS_PER_CTA];
+#pragma unroll
+  for (int step = WARPS_PER_CTA / 2; step; step >>= 1) {
+    const float y = __shfl_xor_sync(0xffffffff, x, step);
+    x = Add ? __fadd_rn(x, y) : max_nan(x, y);
+  }
+  __syncthreads();
+  return x;
+}
+
+SGL_DEVICE float2 merge_pair(float2 a, float2 b) {
+  const float m = fmaxf(a.x, b.x);
+  const float scale = m == -CUDART_INF_F ? 0.f : m;
+  // Round the incoming mass before fusing the accumulated product.
+  const float x = exp_fast(__fsub_rn(a.x, scale));
+  const float y = exp_fast(__fsub_rn(b.x, scale));
+  return {m, __fmaf_rn(a.y, x, __fmul_rn(b.y, y))};
+}
+
+template <int Width>
+SGL_DEVICE float2 butterfly(float2 v) {
+#pragma unroll
+  for (int step = 1; step < Width; step *= 2)
+    v = merge_pair(v, {__shfl_xor_sync(0xffffffff, v.x, step), __shfl_xor_sync(0xffffffff, v.y, step)});
+  return v;
+}
+
+// Both the standalone merge and D1/D2 consume the same packed K1 partials.
+SGL_DEVICE float2 reduce_row(const float2* __restrict__ stats, int tiles, float* warp) {
+  const int t = threadIdx.x;
+  float2 v{-CUDART_INF_F, 0.f};
+  for (int i = t; i < tiles; i += BLOCK)
+    v = merge_pair(v, stats[i]);
+  v = butterfly<32>(v);
+  if (t % 32 == 0) {
+    warp[2 * (t / 32)] = v.x;
+    warp[2 * (t / 32) + 1] = v.y;
+  }
+  __syncthreads();
+  if (t < 32) {
+    v = t < WARPS_PER_CTA ? float2{warp[2 * t], warp[2 * t + 1]} : float2{-CUDART_INF_F, 0.f};
+    v = butterfly<WARPS_PER_CTA>(v);
+    if (t == 0) {
+      warp[0] = v.x;
+      warp[1] = v.x == -CUDART_INF_F ? 0.f : log_fast(v.y);
+    }
+  }
+  __syncthreads();
+  v = {warp[0], warp[1]};
+  __syncthreads();
+  return v;
+}
+}  // namespace sglang::beam

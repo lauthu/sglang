@@ -25,12 +25,11 @@ from __future__ import annotations
 import functools
 from typing import Optional, Tuple
 
-import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import quack.layout_utils as layout_utils
 import torch
-from cutlass import Boolean, Float32, Int32, Int64, const_expr
+from cutlass import Boolean, Float32, Int32, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 from quack.epilogue.frontend import gemm_epilogue
@@ -92,53 +91,6 @@ class _TileLsePair(OnlineLSEReduce):
         return f32x2_to_i64(vals[0], vals[1])
 
 
-class _MergeLseKernel:
-    """Merge (tile_max, shifted exp sum) pairs into (row_max, row_log_sum)."""
-
-    def __init__(self, n_tiles: int):
-        self.n_tiles = int(n_tiles)
-
-    @cute.kernel
-    def kernel(self, stats: cute.Tensor, norm: cute.Tensor):
-        from sglang.kernels.ops.sampling.beam.online_lse import reduce_row
-
-        tid, _, _ = cute.arch.thread_idx()
-        row, _, _ = cute.arch.block_idx()
-        warp = cutlass.memory.SmemAllocator().allocate_tensor(
-            Float32, cute.make_layout(16), byte_alignment=16
-        )
-        mx, lse = reduce_row(stats[row, None], Int32(0), warp, Int32(self.n_tiles))
-        if tid == 0:
-            norm[row, 0] = mx
-            norm[row, 1] = lse
-
-    @cute.jit
-    def __call__(self, stats: cute.Tensor, norm: cute.Tensor, stream: cuda.CUstream):
-        self.kernel(stats, norm).launch(
-            grid=[norm.shape[0], 1, 1],
-            block=[256, 1, 1],
-            smem=128,
-            stream=stream,
-        )
-
-
-@functools.cache
-def compiled_merge_lse(n_tiles: int, device: torch.device):
-    with torch.cuda.device(device):
-        m_sym = cute.sym_int()
-        f_stats = make_fake_tensor(
-            Int64, (m_sym, n_tiles), leading_dim=1, divisibility=1
-        )
-        f_norm = make_fake_tensor(Float32, (m_sym, 2), leading_dim=1, divisibility=1)
-        return cute.compile(
-            _MergeLseKernel(n_tiles),
-            f_stats,
-            f_norm,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
-        )
-
-
 def merge_tile_stats(tile_stats: torch.Tensor) -> torch.Tensor:
     """Merge packed tile partials into FP32 [rows, 2] row maxima and shifted log sums."""
     if (
@@ -149,10 +101,12 @@ def merge_tile_stats(tile_stats: torch.Tensor) -> torch.Tensor:
         or tile_stats.shape[1] == 0
     ):
         raise ValueError("Expected contiguous CUDA int64 [rows, tiles] LM-head stats")
-    rows, n_tiles = tile_stats.shape
+    rows = tile_stats.shape[0]
     norm = torch.empty((rows, 2), dtype=torch.float32, device=tile_stats.device)
     if rows:
-        compiled_merge_lse(n_tiles, tile_stats.device)(tile_stats, norm)
+        from sglang.kernels.ops.sampling.beam.mega.jit import merge_tile_pairs
+
+        merge_tile_pairs(tile_stats, norm)
     return norm
 
 

@@ -9,61 +9,49 @@ import torch
 
 from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_N, num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
+    BINS,
     INLINE_GROUPS,
+    STATE_SIZE,
     BeamProjection,
     CuteVocabSelection,
     KernelVariants,
     current_device,
+    native_steps,
     upload_records,
     valid,
 )
-from sglang.kernels.ops.sampling.beam.mega.layout import VocabArgs, native_steps
-from sglang.kernels.ops.sampling.beam.radix import BINS, STATE_SIZE
 
+_RECORD_WORDS = 10
 _MAX_DECODE_WIDTH = 256
 _MAX_KV_REMAP_LEN = 256
 
 _PREFILL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
-def _vocab_kernel(device, dtype, vocab_size, aligned, first_step):
-    """Specialize on the logical vocabulary, including the last valid token."""
-    import cutlass
+def _vocab_kernel(device, dtype, vocab_size, aligned, first_step, indirect):
+    from sglang.kernels.ops.sampling.beam.mega.jit import vocab_kernel
 
-    from sglang.kernels.ops.sampling.beam.mega.vocab_kernel import VocabKernel
-
-    element = {
-        torch.bfloat16: cutlass.BFloat16,
-        torch.float16: cutlass.Float16,
-        torch.float32: cutlass.Float32,
-    }[dtype]
-    # Match the Triton vector loads even when the logical tail is partial.
-    vec = 4 if dtype == torch.float32 else 8
-    return VocabKernel(
-        element,
-        vocab_size=vocab_size,
-        first_step=first_step,
-        vec=vec if aligned else 1,
-        pack=2 if torch.cuda.get_device_capability(device)[0] >= 10 else 1,
-        partial_vector=aligned and vocab_size % vec != 0,
-    ).mega_beam_vocab_kernel
+    return vocab_kernel(device, dtype, vocab_size, aligned, first_step, indirect)
 
 
-# Native rows keep 64 values per lane live. Budget for two resident CTAs per SM.
-_native = KernelVariants(VocabArgs, _vocab_kernel, min_blocks=(2, 2))
+_native = KernelVariants(_vocab_kernel)
 
 
 def prepare_native_decode(device: torch.device, dtype: torch.dtype, vocab: int) -> bool:
     """Warm vocabulary decode kernels for contiguous and padded rows."""
-    return _prepare_native(device, dtype, vocab, first=False)
+    return prepare_vocab_selector(device, dtype, vocab, first_step=False)
 
 
 def prepare_vocab_prefill(device: torch.device, dtype: torch.dtype, vocab: int) -> bool:
     """Warm the contiguous D0 layout before graph capture."""
-    return _prepare_native(device, dtype, vocab, first=True)
+    return prepare_vocab_selector(device, dtype, vocab, first_step=True)
 
 
-def _prepare_native(device, dtype, vocab, *, first):
+def prepare_vocab_selector(
+    device: torch.device, dtype: torch.dtype, vocab: int, *, first_step: bool = False
+) -> bool:
+    """Warm the layouts for a native prefill or decode before capture."""
+    first = first_step
     device = current_device(torch.device(device))
     dtypes = _PREFILL_DTYPES if first else (torch.bfloat16, torch.float32)
     if dtype not in dtypes or not 8192 < vocab < 2**30:
@@ -139,7 +127,6 @@ def _select_vocab(
     ):
         return None
     packed = projection.segment_args(
-        VocabArgs,
         beam_widths,
         first=first_step,
         dynamic=dynamic,
@@ -150,7 +137,7 @@ def _select_vocab(
     )
     if packed is None:
         return None
-    params = packed.params
+    records = packed.records
     blocks = min(module.capacity // groups, max(32, max(beam_widths)))
     device = logits.device
     if final:
@@ -165,9 +152,7 @@ def _select_vocab(
     workspace = 0
     stops = False
     for i, width in enumerate(beam_widths):
-        base = i * VocabArgs.STRIDE
-        if first_step:
-            params[base + VocabArgs.TAIL] = projection.leaders
+        base = i * _RECORD_WORDS
         target = width
         if stop_token_ids is not None:
             ids = stop_token_ids[i]
@@ -176,15 +161,15 @@ def _select_vocab(
             if ids.numel():
                 if not valid(ids, device, torch.int64, (ids.numel(),)):
                     return None
-                params[base + VocabArgs.STOP_COUNT] = ids.numel()
-                params[base + VocabArgs.STOPS] = ids.data_ptr()
+                records[base + 3] = ids.numel()
+                records[base + 4] = ids.data_ptr()
                 stops = True
                 target *= 2
         parents = 1 if first_step else width
         if not target <= parents * vocab < 2**31 or target > BINS:
             return None
         # Record byte offsets until the full workspace size is known.
-        params[base + VocabArgs.SCRATCH] = 8 * workspace
+        records[base + 8] = 8 * workspace
         count = parents * tiles
         capacity = max(count, LM_HEAD_TILE_N * min(count, target))
         workspace += capacity + (steps if first_step else parents) + BINS + STATE_SIZE
@@ -194,8 +179,6 @@ def _select_vocab(
 
     # Keys are reused between tile and token rounds. Two independent int32
     # histogram sets occupy STATE_SIZE words in the int64 scratch buffer.
-    params[VocabArgs.TOTAL_WIDTH] = packed.offsets[-1]
-    params[VocabArgs.LOGIT_PITCH] = logits.stride(0)
     try:
         scratch = logits.new_empty((workspace,), dtype=torch.int64)
         out = packed.outputs(stops=stops)
@@ -203,5 +186,18 @@ def _select_vocab(
         return None
     scratch_addr = scratch.data_ptr()
     for i in range(groups):
-        params[i * VocabArgs.STRIDE + VocabArgs.SCRATCH] += scratch_addr
-    return out if packed.launch(module, (blocks, groups), upload_records) else None
+        records[i * _RECORD_WORDS + 8] += scratch_addr
+    pitch = inputs["req_to_token"].shape[1] if packed.kv_len else 0
+    launched = packed.launch(
+        module,
+        (blocks, groups),
+        upload_records,
+        out.tokens,
+        out.parent_idx,
+        out.cum_logprobs,
+        out.num_survivors,
+        out.old_kv,
+        out.new_kv,
+        pitch,
+    )
+    return out if launched else None

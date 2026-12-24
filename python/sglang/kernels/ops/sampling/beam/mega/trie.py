@@ -8,8 +8,10 @@ from collections.abc import Sequence
 import torch
 
 from sglang.kernels.ops.sampling.beam.common import (
+    BINS,
     BLOCK,
     INLINE_GROUPS,
+    STATE_SIZE,
     BeamProjection,
     CuteTrieSelection,
     KernelVariants,
@@ -19,9 +21,6 @@ from sglang.kernels.ops.sampling.beam.common import (
     upload_records,
     valid,
 )
-from sglang.kernels.ops.sampling.beam.mega.layout import TrieDecodeArgs as Decode
-from sglang.kernels.ops.sampling.beam.mega.layout import TriePrefillArgs as Prefill
-from sglang.kernels.ops.sampling.beam.radix import BINS, STATE_SIZE
 from sglang.kernels.ops.sampling.beam.trie_metadata import (
     _Csr,
     _TrieMetadata,
@@ -31,40 +30,46 @@ from sglang.kernels.ops.sampling.beam.trie_metadata import (
 _GROUP_WORDS = STATE_SIZE // 2 + BINS
 
 
-def _decode_kernel(device, final, sparse):
-    from sglang.kernels.ops.sampling.beam.mega.persistent import PersistentTrie
+def _decode_kernel(device, final, sparse, indirect):
+    from sglang.kernels.ops.sampling.beam.mega.jit import trie_kernel
 
-    return PersistentTrie(final, sparse).decode
-
-
-def _prefill_kernel(device):
-    from sglang.kernels.ops.sampling.beam.mega.trie_kernel import TriePrefill
-
-    return TriePrefill().mega_beam_trie_prefill_kernel
+    return trie_kernel(device, 2 if final else 1, sparse, indirect)
 
 
-# Limit register pressure from the descriptor lookup and request loop.
-_trie_module = KernelVariants(Decode, _decode_kernel, min_blocks=(0, 4), table_words=2)
-_trie_prefill_module = KernelVariants(Prefill, _prefill_kernel)
+def _prefill_kernel(device, indirect):
+    from sglang.kernels.ops.sampling.beam.mega.jit import trie_kernel
+
+    return trie_kernel(device, 0, False, indirect)
+
+
+_trie_module = KernelVariants(_decode_kernel)
+_trie_prefill_module = KernelVariants(_prefill_kernel)
 
 
 def prepare_trie_decode(device: torch.device, *, final: bool, sparse: bool) -> bool:
     """Warm inline and descriptor decode kernels independently of beam width."""
-    return (not sparse or final) and _trie_module.prepare(
-        current_device(device), final, sparse, allow_table_only=True
-    )
-
-
-def _scratch_addresses(scratch, groups, num_keys):
-    # Private per launch. State is in int32 words, winners and keys in uint64.
-    state = scratch.data_ptr()
-    winners = state + groups * STATE_SIZE * 4
-    keys = winners + groups * BINS * 8
-    return state, winners, keys, keys + num_keys * 8
+    return prepare_trie_selector(device, depth=2 if final else 1, sparse=sparse)
 
 
 def prepare_trie_prefill(device: torch.device, vocab_size: int) -> bool:
     """Precompile both root argument layouts before capture."""
+    return prepare_trie_selector(device, vocab_size)
+
+
+def prepare_trie_selector(
+    device: torch.device,
+    vocab_size: int | None = None,
+    *,
+    depth: int = 0,
+    sparse: bool = False,
+) -> bool:
+    """Warm both argument layouts of a single supported trie depth."""
+    if depth not in (0, 1, 2) or (sparse and depth != 2):
+        return False
+    if depth:
+        return _trie_module.prepare(
+            current_device(device), depth == 2, sparse, allow_table_only=True
+        )
     if (
         not isinstance(device, torch.device)
         or not isinstance(vocab_size, int)
@@ -88,9 +93,19 @@ def _team_offsets(widths: Sequence[int], capacity: int) -> Sequence[int]:
     return starts
 
 
-def _launch_trie(module, grid, packed, metadata, token_start, final, team_offsets=None):
+def _launch_trie(
+    module,
+    grid,
+    packed,
+    metadata,
+    token_start,
+    final,
+    team_offsets=None,
+    *,
+    stats=None,
+    kv=None,
+):
     """Allocate the output views and private scratch for one cooperative launch."""
-    params, layout = packed.params, packed.layout
     w, groups = packed.offsets[-1], len(packed.offsets) - 1
     depth, c = metadata.depth, metadata.codebook_size
     if depth:
@@ -98,7 +113,6 @@ def _launch_trie(module, grid, packed, metadata, token_start, final, team_offset
         # keys each, strictly fewer than 2 * width in total. Compact candidates
         # and winners each need a separate 32-bit raw logit to break score ties.
         key_stride = min(c, metadata.max_degree + 2)
-        params[Decode.KEY_STRIDE] = key_stride
         num_keys = w * key_stride
         extra_words = (num_keys + groups * BINS + 1) // 2
     else:
@@ -111,23 +125,33 @@ def _launch_trie(module, grid, packed, metadata, token_start, final, team_offset
     except torch.cuda.OutOfMemoryError:
         return None
 
-    params[layout.CHILDREN] = metadata.children.data_ptr()
-    state, winners, keys, extra = _scratch_addresses(scratch, groups, num_keys)
-    params[layout.STATE] = state
-    params[layout.WINNERS] = winners
-    params[layout.KEYS] = keys
-    if depth:
-        params[Decode.RAW] = extra
-        params[Decode.RAW_WINNERS] = extra + num_keys * 4
-    else:
-        params[Prefill.PARTIAL] = extra
-    params[layout.CODEBOOK_SIZE] = metadata.codebook_size
-    params[layout.TOKEN_START] = token_start
-    return out if packed.launch(module, grid, upload_records, team_offsets) else None
+    index = metadata.rank if depth else metadata.source
+    launched = packed.launch(
+        module,
+        grid,
+        upload_records,
+        stats,
+        metadata.ptr,
+        metadata.children,
+        index,
+        kv,
+        out.tokens,
+        out.parent_idx,
+        out.cum_logprobs,
+        out.prefix_codes,
+        out.old_kv,
+        out.new_kv,
+        scratch,
+        c,
+        metadata.max_degree,
+        token_start,
+        teams=team_offsets,
+    )
+    return out if launched else None
 
 
 def _try_select_prefill(metadata, packed, token_start, final):
-    logits, params = packed.logits, packed.params
+    logits = packed.logits
     device = logits.device
     c = metadata.codebook_size
     groups = len(packed.offsets) - 1
@@ -153,9 +177,6 @@ def _try_select_prefill(metadata, packed, token_start, final):
     target = min(BINS // 32, (vocab_size + 8 * BLOCK - 1) // (8 * BLOCK))
     blocks = max(needed, min(target, module.capacity // groups))
 
-    params[Prefill.MASK] = metadata.source.data_ptr()
-    params[Prefill.VOCAB_SIZE] = vocab_size
-    params[Prefill.MAX_DEGREE] = metadata.max_degree
     grid = blocks, groups
     return _launch_trie(module, grid, packed, metadata, token_start, final)
 
@@ -271,7 +292,6 @@ def _select_trie(
     elif (depth, final, kv_len) not in ((1, False, 1), (2, True, 0)) or stats is None:
         return None
     packed = projection.segment_args(
-        Decode if depth else Prefill,
         beam_widths,
         first=depth == 0,
         limits=(2, BINS),
@@ -300,19 +320,10 @@ def _select_trie(
     if not indirect and (module is None or module.capacity < groups):
         indirect = True
         module = _trie_module(*spec, prepared_only=prepared_only, indirect=True)
-        # The table's CTA boundaries immediately follow the active records.
-        del packed.params[Decode.HEADER + groups * Decode.STRIDE :]
     if module is None or module.capacity < 1:
         return None
 
-    params = packed.params
-    params[Decode.STATS] = stats.data_ptr()
-    params[Decode.PTR] = metadata.ptr.data_ptr()
-    if metadata.rank is not None:
-        params[Decode.RANK] = metadata.rank.data_ptr()
-    params[Decode.TILES_PER_ROW] = tiles_per_row
-    for i, prefix in enumerate(prefixes):
-        params[i * Decode.STRIDE + Decode.PREFIX] = prefix.data_ptr()
+    packed.records[::8] = prefixes.addresses
     teams = None
     if indirect:
         teams = _team_offsets(beam_widths, module.capacity)
@@ -323,4 +334,14 @@ def _select_trie(
         if metadata.max_degree <= BINS:
             blocks = min(blocks, max(BINS // 32, beam_widths[0]))
         grid = blocks, groups
-    return _launch_trie(module, grid, packed, metadata, token_start, final, teams)
+    return _launch_trie(
+        module,
+        grid,
+        packed,
+        metadata,
+        token_start,
+        final,
+        teams,
+        stats=stats,
+        kv=inputs.get("req_to_token"),
+    )

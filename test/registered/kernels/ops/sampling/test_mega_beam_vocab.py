@@ -10,18 +10,18 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.sampling.beam.common import (
+    BINS,
     INLINE_GROUPS,
+    STATE_SIZE,
     BeamProjection,
     supported_arch,
 )
 from sglang.kernels.ops.sampling.beam.mega import vocab as mega_vocab
-from sglang.kernels.ops.sampling.beam.mega.layout import VocabArgs
 from sglang.kernels.ops.sampling.beam.mega.vocab import (
     prepare_native_decode,
     prepare_vocab_prefill,
     try_select_vocab,
 )
-from sglang.kernels.ops.sampling.beam.radix import BINS, STATE_SIZE
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.beam_selection import reference_vocab
 from sglang.test.test_utils import CustomTestCase
@@ -59,10 +59,10 @@ class TestVocabLaunchArguments(CustomTestCase):
         with patch.object(torch, "tensor", side_effect=error):
             error.error_code = 2  # cudaErrorMemoryAllocation
             with self.assertRaises(torch.cuda.OutOfMemoryError):
-                mega_vocab.upload_records([], VocabArgs, "cuda")
+                mega_vocab.upload_records([], "cuda")
             error.error_code = 700  # cudaErrorIllegalAddress
             with self.assertRaises(torch.AcceleratorError) as caught:
-                mega_vocab.upload_records([], VocabArgs, "cuda")
+                mega_vocab.upload_records([], "cuda")
             self.assertIs(caught.exception, error)
 
     def test_record_upload_survives_pinned_buffer_reuse(self):
@@ -70,15 +70,15 @@ class TestVocabLaunchArguments(CustomTestCase):
             self.skipTest("CUDA graph capture requires CUDA")
         # Capture only integer payloads. A stale host copy must be observable
         # without ever treating a corrupt descriptor as a device pointer.
-        count = (INLINE_GROUPS + 1) * VocabArgs.STRIDE
+        count = (INLINE_GROUPS + 1) * mega_vocab._RECORD_WORDS
         payload = torch.arange(count, dtype=torch.int64)
-        params = [0] * VocabArgs.HEADER + payload.tolist()
+        params = payload.tolist()
         with torch.cuda.stream(torch.cuda.Stream()):
-            warm = mega_vocab.upload_records(params, VocabArgs, "cuda")
+            warm = mega_vocab.upload_records(params, "cuda")
             self.assertTrue(torch.equal(warm.cpu(), payload))
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                records = mega_vocab.upload_records(params, VocabArgs, "cuda")
+                records = mega_vocab.upload_records(params, "cuda")
             for poison in (-2, -3):
                 buffers = [
                     torch.empty(count, dtype=torch.int64, pin_memory=True).fill_(poison)
@@ -117,7 +117,7 @@ class TestVocabLaunchArguments(CustomTestCase):
                 owners.append(weakref.ref(row))
                 return row
 
-        def launch(params, grid):
+        def launch(*args):
             self.assertEqual(len(owners), 4)
             self.assertTrue(all(owner() is not None for owner in owners))
 
@@ -134,10 +134,10 @@ class TestVocabLaunchArguments(CustomTestCase):
             )
             lookup.return_value.launch.assert_called_once()
 
-    def test_packed_addresses_and_padding(self):
-        # Decode the packed ABI independently. Tensor slices give the expected
-        # byte addresses even though request offsets are specified in elements.
-        for groups in (1, INLINE_GROUPS):
+    def test_inline_and_table_addresses(self):
+        # Tensor slices give the expected byte addresses even though request
+        # offsets are specified in elements. Both modes use the same records.
+        for groups in (1, INLINE_GROUPS, INLINE_GROUPS + 1):
             width, vocab, pitch = 37, 137, 144
             total = groups * width
             logits = torch.empty(total, pitch)[:, :vocab]
@@ -166,6 +166,7 @@ class TestVocabLaunchArguments(CustomTestCase):
             with (
                 patch.object(mega_vocab, "_prepared_kernel") as lookup,
                 patch.object(torch.Tensor, "new_empty", allocate),
+                patch.object(mega_vocab, "upload_records") as upload,
             ):
                 module = lookup.return_value
                 module.capacity = 1024
@@ -182,20 +183,7 @@ class TestVocabLaunchArguments(CustomTestCase):
                     kv_len=5,
                 )
             self.assertIsNotNone(out)
-            params = module.launch.call_args.args[0]
-            expected = [
-                logits.data_ptr(),
-                out.old_kv.data_ptr(),
-                out.new_kv.data_ptr(),
-                5,
-                19,
-                out.tokens.data_ptr(),
-                out.parent_idx.data_ptr(),
-                out.cum_logprobs.data_ptr(),
-                out.num_survivors.data_ptr(),
-                total,
-                pitch,
-            ]
+            expected = []
             for i in range(groups):
                 expected.extend(
                     (
@@ -211,8 +199,26 @@ class TestVocabLaunchArguments(CustomTestCase):
                         i * width,
                     )
                 )
-            expected.extend([0] * ((INLINE_GROUPS - groups) * VocabArgs.STRIDE))
-            self.assertEqual(params, expected)
+            if groups > INLINE_GROUPS:
+                upload.assert_called_once_with(expected, logits.device)
+                words, records = [], upload.return_value
+            else:
+                upload.assert_not_called()
+                words, records = expected, None
+            module.launch.assert_called_once_with(
+                logits,
+                out.tokens,
+                out.parent_idx,
+                out.cum_logprobs,
+                out.num_survivors,
+                out.old_kv,
+                out.new_kv,
+                table.shape[1],
+                groups,
+                width,
+                words,
+                records,
+            )
 
 
 class TestMegaBeamVocab(CustomTestCase):

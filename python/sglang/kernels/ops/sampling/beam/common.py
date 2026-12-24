@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared beam output types, launch eligibility and argument packing."""
+"""Shared beam output types, launch eligibility and per-request descriptors."""
 
 from __future__ import annotations
 
@@ -14,7 +14,14 @@ from sglang.kernels.arch import current_arch
 # Maximum records passed by value. Device tables can hold more requests.
 INLINE_GROUPS = 8
 BLOCK = 256
-WARPS_PER_CTA = BLOCK // 32
+BINS = 2048
+# Two counters, six digit histograms, a request queue and a team barrier.
+STATE_SIZE = 6 * BINS + 4
+
+
+def native_steps(vocab: int) -> int:
+    step = 64 * BLOCK
+    return (vocab + step - 1) // step
 
 
 class CuteTrieSelection(msgspec.Struct):
@@ -73,19 +80,33 @@ def valid(tensor, device, dtype, shape) -> bool:
     )
 
 
+class GroupTensors(msgspec.Struct, frozen=True):
+    """Addresses for the device records and owners that keep their storage alive."""
+
+    owners: tuple[torch.Tensor, ...]
+    addresses: list[int]
+
+
 def group_tensors(value, widths, device, dtype, tail=()):
-    """Validate one view per group without packing disjoint CUDA allocations."""
+    """Keep a packed tensor intact instead of creating one view per request."""
     if isinstance(value, torch.Tensor):
         if not valid(value, device, dtype, (sum(widths), *tail)):
             return None
-        return value.split(widths) if len(widths) > 1 else (value,)
+        ptr = value.data_ptr()
+        addresses = [ptr]
+        if len(widths) > 1:
+            stride = value.stride(0) * value.element_size()
+            for width in widths[:-1]:
+                ptr += width * stride
+                addresses.append(ptr)
+        return GroupTensors((value,), addresses)
     if value is None or len(value) != len(widths):
         return None
     value = tuple(value)
     for t, w in zip(value, widths, strict=True):
         if not valid(t, device, dtype, (w, *tail)):
             return None
-    return value
+    return GroupTensors(value, [t.data_ptr() for t in value])
 
 
 def kv_remap_rows(table, rows, starts, length, widths, device):
@@ -105,16 +126,14 @@ def kv_remap_rows(table, rows, starts, length, widths, device):
     return group_tensors(rows, widths, device, torch.int64)
 
 
-def upload_records(params, layout, device):
+def upload_records(params, device):
     """Copy records on the launch stream.
 
     Allocate inside capture so PyTorch's graph-private pinned pool owns the
     memcpy source. An eager staging tensor could be overwritten before replay.
     """
     try:
-        host = torch.tensor(
-            params[layout.HEADER :], dtype=torch.int64, device="cpu", pin_memory=True
-        )
+        host = torch.tensor(params, dtype=torch.int64, device="cpu", pin_memory=True)
     except torch.AcceleratorError as exc:
         # cudaHostAlloc reports cudaErrorMemoryAllocation through the runtime.
         # Smaller inline launches need no pinned buffer.
@@ -132,17 +151,15 @@ class BeamSegment(msgspec.Struct, frozen=True):
     """
 
     logits: torch.Tensor
-    layout: type
-    params: list[int]
+    records: list[int]
     offsets: list[int]
     row_offsets: list[int]
-    priors: tuple[torch.Tensor, ...]
-    kv_rows: tuple[torch.Tensor, ...] | None
+    priors: GroupTensors
+    kv_rows: GroupTensors | None
     kv_len: int
 
     def outputs(self, *, prefix_width=None, stops=False):
         """Reserve output and KV spans before launch. Only vocabulary EOS needs 2W extra slots."""
-        params, layout = self.params, self.layout
         offsets, rows = self.offsets, self.row_offsets
         w, groups = offsets[-1], len(offsets) - 1
         n = 3 * w if stops else w
@@ -150,25 +167,17 @@ class BeamSegment(msgspec.Struct, frozen=True):
         if self.kv_len:
             old = self.logits.new_empty((w, self.kv_len), dtype=torch.int32)
             new = torch.empty_like(old)
-            params[layout.OLD_KV] = old.data_ptr()
-            params[layout.NEW_KV] = new.data_ptr()
         # Only EOS needs views into larger output buffers.
         tokens = self.logits.new_empty((n,), dtype=torch.int64)
         parents = torch.empty_like(tokens)
         scores = self.logits.new_empty((n,), dtype=torch.float32)
-        params[layout.TOKENS] = tokens.data_ptr()
-        params[layout.PARENTS] = parents.data_ptr()
-        params[layout.SCORES] = scores.data_ptr()
         if prefix_width is not None:
             prefix = tokens.new_empty((w, prefix_width)) if prefix_width else None
-            if prefix is not None:
-                params[layout.OUT_PREFIX] = prefix.data_ptr()
             return CuteTrieSelection(
                 tokens, parents, scores, prefix, old, new, offsets, rows
             )
 
         counts = tokens.new_empty((2 * groups,)) if stops else None
-        params[layout.COUNTS] = counts.data_ptr() if stops else 0
         return CuteVocabSelection(
             tokens=tokens[:w] if stops else tokens,
             parent_idx=parents[:w] if stops else parents,
@@ -185,21 +194,20 @@ class BeamSegment(msgspec.Struct, frozen=True):
             row_offsets=rows,
         )
 
-    def launch(self, module, grid, upload, teams=None):
-        """Upload indirect descriptors before launch. Never retry after KV writes."""
-        params, layout = self.params, self.layout
+    def launch(self, module, grid, upload, *args, teams=None):
+        """Only allocation and upload failures can decline a launch."""
         groups = len(self.offsets) - 1
+        records, table = self.records, None
         if teams is not None or groups > INLINE_GROUPS:
             if teams is not None:
-                params.extend(teams)
+                records.extend(teams)
             try:
-                records = upload(params, layout, self.logits.device)
+                table = upload(records, self.logits.device)
             except torch.cuda.OutOfMemoryError:
                 return False
-            params = params[: layout.HEADER] + [records.data_ptr()]
-            if teams is not None:
-                params.append(groups)
-        module.launch(params, grid)
+            records = []
+        # A failed launch may already have modified KV. Propagate every error.
+        module.launch(self.logits, *args, groups, grid[0], records, table)
         return True
 
 
@@ -212,7 +220,6 @@ class BeamProjection(msgspec.Struct, frozen=True):
 
     def segment_args(
         self,
-        layout,
         widths: Sequence[int],
         *,
         leader_rows: Sequence[int],
@@ -250,10 +257,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
         if priors is None:
             return None
 
-        params = [0] * (
-            layout.HEADER + groups * layout.STRIDE if dynamic else layout.COUNT
-        )
-        params[layout.LOGITS] = self.logits.data_ptr()
+        records = []
         indices = None
         if kv_len:
             indices = kv_remap_rows(
@@ -261,12 +265,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
             )
             if indices is None:
                 return None
-            params[layout.KV_PITCH] = req_to_token.shape[1]
             table = req_to_token.data_ptr()
-            if native:
-                params[layout.KV_LEN] = kv_len
-            else:
-                params[layout.REQ_TO_TOKEN] = table
         elif not native and any(
             t is not None for t in (req_to_token, kv_rows, kv_starts)
         ):
@@ -276,25 +275,31 @@ class BeamProjection(msgspec.Struct, frozen=True):
         for i, width in enumerate(widths):
             if not 0 <= leader_rows[i] < self.leaders:
                 return None
-            base = i * layout.STRIDE
+            tail = self.leaders
             if not first:
                 if not 0 <= tail_starts[i] <= rows - self.leaders - (width - 1):
                     return None
-                params[base + layout.TAIL] = self.leaders + tail_starts[i]
-            if indices is not None:
-                params[base + layout.KV_ROWS] = indices[i].data_ptr()
-                if native:
-                    params[base + layout.TABLE] = table + 4 * kv_starts[i]
-                else:
-                    params[base + layout.KV_START] = kv_starts[i]
-            params[base + layout.WIDTH] = width
-            params[base + layout.LEADER] = leader_rows[i]
-            params[base + layout.PRIOR] = priors[i].data_ptr()
-            params[base + layout.OFFSET] = offsets[-1]
+                tail += tail_starts[i]
+            rows_ptr = indices.addresses[i] if indices else 0
+            prior = priors.addresses[i]
+            leader = leader_rows[i]
+            # Group fields follow the named request structs in beam/params.cuh.
+            if native:
+                kv = table + 4 * kv_starts[i] if indices else 0
+                records.extend(
+                    (width, leader, tail, 0, 0, prior, rows_ptr, kv, 0, offsets[-1])
+                )
+            elif first:
+                records.extend((prior, leader, width, offsets[-1]))
+            else:
+                start = kv_starts[i] if indices else 0
+                records.extend(
+                    (0, prior, rows_ptr, width, leader, tail, start, offsets[-1])
+                )
             offsets.append(offsets[-1] + width)
         row_offsets = list(range(groups + 1)) if first else offsets
         return BeamSegment(
-            self.logits, layout, params, offsets, row_offsets, priors, indices, kv_len
+            self.logits, records, offsets, row_offsets, priors, indices, kv_len
         )
 
     @classmethod
@@ -348,9 +353,8 @@ def projection_pair(leader, tail, *, allow_padded=False) -> torch.Tensor | None:
 class KernelVariants:
     """Cache inline and table kernels independently. Never JIT on a cold capture."""
 
-    def __init__(self, layout, build, *, min_blocks=(0, 0), table_words=1):
-        self.layout, self.build = layout, build
-        self.min_blocks, self.table_words = min_blocks, table_words
+    def __init__(self, build):
+        self.build = build
         self.modules = {}
 
     def __call__(self, device, *spec, indirect=False, prepared_only=False):
@@ -359,21 +363,11 @@ class KernelVariants:
             if prepared_only or torch.cuda.is_current_stream_capturing():
                 return None
 
-            from sglang.kernels.ops.sampling.beam.launch import compile_beam
-
-            count = (
-                self.layout.HEADER + self.table_words if indirect else self.layout.COUNT
-            )
             try:
-                self.modules[key] = compile_beam(
-                    self.build(device, *spec),
-                    count,
-                    device,
-                    min_blocks_per_mp=self.min_blocks[indirect],
-                )
+                self.modules[key] = self.build(device, *spec, indirect)
             except (ImportError, OSError, RuntimeError):
                 logging.getLogger(__name__).warning(
-                    "Cannot prepare %s", self.layout.__name__, exc_info=True
+                    "Cannot prepare %s for %s", self.build.__name__, key, exc_info=True
                 )
                 self.modules[key] = None
         return self.modules[key]

@@ -212,7 +212,7 @@ del _op
 for _kind in ("trie", "vocab"):
     register_op(
         f"sampling.try_select_single_{_kind}",
-        KernelBackend.CUTE_DSL,
+        KernelBackend.JIT,
         frozenset(
             CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
             for sm in ((9, 0), (10, 0), (12, 0))
