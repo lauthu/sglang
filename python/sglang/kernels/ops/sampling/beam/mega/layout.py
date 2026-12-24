@@ -12,7 +12,7 @@ subtract HEADER for table access. Unused inline records are zero.
 Addresses are in bytes. Pitches, strides and offsets count elements.
 """
 
-from sglang.kernels.ops.sampling.beam.common import INLINE_GROUPS
+from sglang.kernels.ops.sampling.beam.common import BLOCK, INLINE_GROUPS
 
 
 class TrieDecodeArgs:
@@ -74,6 +74,15 @@ class TriePrefillArgs:
     PRIOR, LEADER, WIDTH, OFFSET = range(TOKEN_START + 1, TOKEN_START + 1 + STRIDE)
     HEADER = PRIOR
     COUNT = HEADER + INLINE_GROUPS * STRIDE
+
+
+NATIVE_ITEMS_PER_THREAD = 64
+NATIVE_STEP = NATIVE_ITEMS_PER_THREAD * BLOCK
+
+
+def native_steps(vocab: int) -> int:
+    """D0 stores one FP32 (max, shifted sum) pair per row reduction step."""
+    return (vocab + NATIVE_STEP - 1) // NATIVE_STEP
 
 
 class VocabArgs:

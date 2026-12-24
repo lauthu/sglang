@@ -318,5 +318,9 @@ def _select_trie(
         teams = _team_offsets(beam_widths, module.capacity)
         grid = module.capacity, 1
     else:
-        grid = module.capacity // groups, groups
+        # Surplus CTAs mostly wait at barriers unless a parent has many children.
+        blocks = module.capacity // groups
+        if metadata.max_degree <= BINS:
+            blocks = min(blocks, max(BINS // 32, beam_widths[0]))
+        grid = blocks, groups
     return _launch_trie(module, grid, packed, metadata, token_start, final, teams)

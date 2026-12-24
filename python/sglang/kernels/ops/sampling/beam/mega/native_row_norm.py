@@ -16,12 +16,15 @@ from sglang.kernels.ops.sampling.beam.launch import (
     fma_rn,
     mul_rn,
 )
+from sglang.kernels.ops.sampling.beam.mega.layout import (
+    NATIVE_ITEMS_PER_THREAD,
+    NATIVE_STEP,
+)
 from sglang.kernels.ops.sampling.beam.online_lse import block_reduce
 from sglang.kernels.ops.sampling.beam.radix import sortable
 
-NATIVE_ITEMS_PER_THREAD = 64
 _SCALAR_WARPS_PER_TILE = LM_HEAD_TILE_N // 32
-_TILES_PER_STEP = NATIVE_ITEMS_PER_THREAD * BLOCK // LM_HEAD_TILE_N
+TILES_PER_STEP = NATIVE_STEP // LM_HEAD_TILE_N
 
 
 @cute.jit
@@ -40,6 +43,38 @@ def _legacy_exp(x: Float32):
 
 
 @cute.jit
+def _merge_step(m, total, mb, s):
+    top = cute.arch.fmax(m, mb, nan=True)
+    a = _legacy_exp(Float32(cutlass.select_(m == top, Float32(0), m - top)))
+    b = _legacy_exp(Float32(cutlass.select_(mb == top, Float32(0), mb - top)))
+    block = Float32(
+        cutlass.select_(
+            (mb == Float32(-math.inf)) | (mb == Float32(math.inf)), Float32(1), s
+        )
+    )
+    return top, fma_rn(total, a, mul_rn(block, b))
+
+
+@cute.jit
+def _finish_norm(m, total):
+    # Triton emits a literal NaN for the maximum, with a different payload
+    # from the hardware maximum instruction.
+    m = Float32(cutlass.select_(cute.math.isnan(total), Float32(math.nan), m))
+    return m, cute.math.log(total, fastmath=False)
+
+
+@cute.jit
+def finish_prefill_norm(norms, steps):
+    """Preserve the reference's left-to-right FP32 rescaling order."""
+    m, total = Float32(-math.inf), Float32(0)
+    for i in cutlass.range(0, steps, 1):
+        m, total = _merge_step(m, total, norms[2 * i], norms[2 * i + 1])
+    m, s = _finish_norm(m, total)
+    norms[0] = m
+    norms[1] = s
+
+
+@cute.jit
 def native_norm(
     row,
     vocab,
@@ -49,13 +84,14 @@ def native_norm(
     vec: cutlass.Constexpr,
     pack: cutlass.Constexpr,
     partial_vector: cutlass.Constexpr,
+    step=None,
 ):
-    """Reduce 16K columns per step. Optionally emit tile maxima."""
+    """Return row (max, log sum), or a single step's (max, sum) for prefill."""
     items = NATIVE_ITEMS_PER_THREAD
     t = cute.arch.thread_idx()[0]
     m = Float32(-math.inf)
     total = Float32(0)
-    base = Int32(0)
+    base = Int32(0) if const_expr(step is None) else step * NATIVE_STEP
     while base < vocab:
         x = cute.make_rmem_tensor(items, row.element_type)
         mine = Float32(-math.inf)
@@ -113,7 +149,7 @@ def native_norm(
         mb = block_reduce(mine, warp, False)
         if const_expr(vec == 1 and maxima is not None):  # noqa: SIM102
             # In the scalar layout a tile spans four adjacent warps.
-            if (t < _TILES_PER_STEP) & (base + t * LM_HEAD_TILE_N < vocab):
+            if (t < TILES_PER_STEP) & (base + t * LM_HEAD_TILE_N < vocab):
                 key = Uint32(partial[t * _SCALAR_WARPS_PER_TILE])
                 for k in cutlass.range_constexpr(1, _SCALAR_WARPS_PER_TILE):
                     key = max(key, Uint32(partial[t * _SCALAR_WARPS_PER_TILE + k]))
@@ -132,18 +168,12 @@ def native_norm(
         if const_expr(pack == 2):
             subtotal = subtotal + values[1]
         s = block_reduce(subtotal, warp, True)
-        top = cute.arch.fmax(m, mb, nan=True)
-        a = _legacy_exp(Float32(cutlass.select_(m == top, Float32(0), m - top)))
-        b = _legacy_exp(Float32(cutlass.select_(mb == top, Float32(0), mb - top)))
-        block = Float32(
-            cutlass.select_(
-                (mb == Float32(-math.inf)) | (mb == Float32(math.inf)), Float32(1), s
-            )
-        )
-        total = fma_rn(total, a, mul_rn(block, b))
-        m = top
-        base += items * BLOCK
-    # Triton emits a literal NaN for the maximum, with a different payload
-    # from the hardware maximum instruction.
-    m = Float32(cutlass.select_(cute.math.isnan(total), Float32(math.nan), m))
-    return m, cute.math.log(total, fastmath=False)
+        if const_expr(step is None):
+            m, total = _merge_step(m, total, mb, s)
+            base += items * BLOCK
+        else:
+            m, total = mb, s
+            base = vocab
+    if const_expr(step is None):
+        m, total = _finish_norm(m, total)
+    return m, total

@@ -17,7 +17,7 @@ from sglang.kernels.ops.sampling.beam.common import (
     upload_records,
     valid,
 )
-from sglang.kernels.ops.sampling.beam.mega.layout import VocabArgs
+from sglang.kernels.ops.sampling.beam.mega.layout import VocabArgs, native_steps
 from sglang.kernels.ops.sampling.beam.radix import BINS, STATE_SIZE
 
 _MAX_DECODE_WIDTH = 256
@@ -161,6 +161,7 @@ def _select_vocab(
         stop_token_ids = tuple(stop_token_ids)
     vocab = logits.shape[1]
     tiles = num_tiles(vocab)
+    steps = native_steps(vocab) if first_step else 0
     workspace = 0
     stops = False
     for i, width in enumerate(beam_widths):
@@ -186,7 +187,7 @@ def _select_vocab(
         params[base + VocabArgs.SCRATCH] = 8 * workspace
         count = parents * tiles
         capacity = max(count, LM_HEAD_TILE_N * min(count, target))
-        workspace += capacity + parents + BINS + STATE_SIZE
+        workspace += capacity + (steps if first_step else parents) + BINS + STATE_SIZE
         if not first_step:
             # Keep raw tie breakers for the tile and token cutoffs.
             workspace += (capacity + BINS + 1) // 2

@@ -20,9 +20,14 @@ from sglang.kernels.ops.sampling.beam.launch import (
     sub_rn,
     view,
 )
-from sglang.kernels.ops.sampling.beam.mega.layout import VocabArgs
-from sglang.kernels.ops.sampling.beam.mega.native_row_norm import (
+from sglang.kernels.ops.sampling.beam.mega.layout import (
     NATIVE_ITEMS_PER_THREAD,
+    VocabArgs,
+    native_steps,
+)
+from sglang.kernels.ops.sampling.beam.mega.native_row_norm import (
+    TILES_PER_STEP,
+    finish_prefill_norm,
     native_norm,
     raw_logit_key,
 )
@@ -146,6 +151,7 @@ class VocabKernel:
         self.dtype = dtype
         self.vocab_size = vocab_size
         self.tiles_per_row = num_tiles(vocab_size)
+        self.steps = native_steps(vocab_size)
         self.nbytes = dtype.width // 8
         self.first_step = first_step
         self.vec = vec
@@ -195,7 +201,8 @@ class VocabKernel:
         winners = view(scratch + Int64(capacity) * 8, Uint64)
         norm_addr = scratch + Int64(capacity + BINS) * 8
         norms = view(norm_addr, Float32)
-        state_addr = norm_addr + Int64(rows) * 8
+        tasks = Int32(self.steps) if const_expr(self.first_step) else rows
+        state_addr = norm_addr + Int64(tasks) * 8
         state = view(state_addr, Int32)
         if const_expr(not self.first_step):
             # Original decode takes a raw top-2W per parent before applying
@@ -229,8 +236,9 @@ class VocabKernel:
             state[i] = Int32(0)
             i += stride
         reset_hist(hist)
-        row = block
-        while row < rows:
+        task = block
+        while task < tasks:
+            row = Int32(0) if const_expr(self.first_step) else task
             j = t
             while j < kv_len:
                 old_kv[row * kv_len + j] = table[
@@ -248,13 +256,17 @@ class VocabKernel:
                 self.vec,
                 self.pack,
                 self.partial_vector,
+                task if const_expr(self.first_step) else None,
             )
             if t == 0:
-                norms[row * 2] = m
-                norms[row * 2 + 1] = s
+                norms[task * 2] = m
+                norms[task * 2 + 1] = s
             prior = cum[row]
-            i = t
-            while i < tiles:
+            i, end = t, tiles
+            if const_expr(self.first_step):
+                i = task * TILES_PER_STEP + t
+                end = min(tiles, (task + 1) * TILES_PER_STEP)
+            while i < end:
                 idx = row * tiles + i
                 z = decode(Uint32(Uint64(keys[idx]) >> Uint64(32)))
                 if const_expr(self.first_step):
@@ -267,8 +279,13 @@ class VocabKernel:
                 keys[idx] = (Uint64(uk) << Uint64(32)) | Uint64(~Uint32(idx))
                 add_hist(hist, uk >> Uint32(21))
                 i += BLOCK
-            row += blocks
+            task += blocks
         phase = segment_sync(state, Int32(0))
+        if const_expr(self.first_step):
+            # D0 ranks raw logits. Fold the step pairs between existing barriers.
+            if first == 0:
+                finish_prefill_norm(norms, tasks)
+
         # Both radix rounds share candidate storage but start with fresh counters.
         candidates = (winners, keys, values, winning_values)
         shared = (hist, aux)
