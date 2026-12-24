@@ -82,6 +82,7 @@ class TestCollectOrphanSlots(CustomTestCase):
 class _FakeReqToTokenPool:
     def __init__(self, req_to_token):
         self.req_to_token = req_to_token
+        self.device = req_to_token.device
         self.freed = []
 
     def free_rows(self, indices):
@@ -172,7 +173,7 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
     launch half, which no surviving row names."""
 
     @staticmethod
-    def _make_coordinator(allocator):
+    def _make_coordinator(pool, allocator):
         from sglang.srt.beam_search.coordinator import BeamCoordinator
 
         return BeamCoordinator(
@@ -180,7 +181,7 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
             spec_algorithm=None,
             dllm_enabled=False,
             max_req_len=0,
-            req_to_token_pool=None,
+            req_to_token_pool=pool,
             token_to_kv_pool_allocator=allocator,
             tree_cache=None,
             future_map=None,
@@ -226,7 +227,7 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
         # exactly why free_member_rows alone leaks them.
         self.assertFalse(set(orphans) & set(by_rows))
 
-        coordinator = self._make_coordinator(allocator)
+        coordinator = self._make_coordinator(pool, allocator)
         coordinator._num_live_groups = 1
         coordinator._retire_group(group)
 
