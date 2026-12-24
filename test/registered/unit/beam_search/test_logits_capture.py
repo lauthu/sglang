@@ -127,7 +127,7 @@ class TestLogitsCapture(CustomTestCase):
                         capture.tail_normalizer, norm[n:], atol=0, rtol=0
                     )
                     capture.ensure_normalizers()
-                    merge.assert_called_once_with(stats, pack_tile_max=False)
+                    merge.assert_called_once_with(stats)
 
     def test_mixed_decode_capture_survives_in_place_sampling(self):
         batch, num_tail = _decode_batch([_req(False), _req(True)])

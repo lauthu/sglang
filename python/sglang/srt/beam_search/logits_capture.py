@@ -74,7 +74,7 @@ class BeamLogitsCapture(msgspec.Struct):
             return
         from sglang.kernels.ops.gemm.beam.trie_head_projection import merge_tile_stats
 
-        norm = merge_tile_stats(self.tile_stats, pack_tile_max=False)
+        norm = merge_tile_stats(self.tile_stats)
         n = self.leader_logits.shape[0]
         self.leader_normalizer, self.tail_normalizer = norm[:n], norm[n:]
         self.tile_stats = None

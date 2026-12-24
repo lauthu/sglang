@@ -329,22 +329,28 @@ class TestMegaSelection(CustomTestCase):
         self.enterContext(published_topology())
         self.enterContext(envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(256))
         processor = _processor(_make_trie())
-        normalizers = []
-        for mega in (False, True):
-            with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(mega):
-                out = compute_beam_trie_logits(processor, hidden, lm_head, metadata)
-            self.assertEqual(out.normalizer is None, mega)
-            self.assertEqual(out.tile_stats is not None, mega)
-            norm = (
-                merge_tile_stats(out.tile_stats, pack_tile_max=False)
-                if mega
-                else out.normalizer
-            )
-            normalizers.append(norm)
+        with (
+            envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(False),
+            patch("sglang.srt.beam_search.trie_output_head.Sm120Bf16Linear") as linear,
+        ):
+            compute_beam_trie_logits(processor, hidden, lm_head, metadata)
+            linear.supports.assert_not_called()
+
+        # Compare Mega's chunked fallback and fused projection on the same rows.
+        with patch(
+            "sglang.srt.beam_search.trie_output_head.defer_mega_merge",
+            return_value=False,
+        ):
+            chunked = compute_beam_trie_logits(processor, hidden, lm_head, metadata)
+        fused = compute_beam_trie_logits(processor, hidden, lm_head, metadata)
+        self.assertIsNone(chunked.tile_stats)
+        self.assertIsNone(fused.normalizer)
+        fused_norm = merge_tile_stats(fused.tile_stats)
+        torch.testing.assert_close(chunked.normalizer, fused_norm, atol=5e-6, rtol=0)
+        for out, norm in ((chunked, chunked.normalizer), (fused, fused_norm)):
             scores = out.logits[:2, 0] - norm[:2].sum(dim=1)
             self.assertEqual(scores.argmax().item(), 1)
             torch.testing.assert_close(scores, expected, atol=5e-6, rtol=0)
-        torch.testing.assert_close(*normalizers, atol=5e-6, rtol=0)
 
     def test_custom_logits_processor_keeps_model_transforms(self):
         class MaskedProcessor(LogitsProcessor):
@@ -632,9 +638,7 @@ class TestMegaSelection(CustomTestCase):
             coord._trie_selection_graph_cache = cache if mega else None
             out = LogitsProcessorOutput(
                 next_token_logits=logits,
-                beam_normalizer=(
-                    None if mega else merge_tile_stats(stats, pack_tile_max=False)
-                ),
+                beam_normalizer=None if mega else merge_tile_stats(stats),
                 beam_tile_stats=stats if mega else None,
             )
             fb = SimpleNamespace(positions=torch.zeros(rows, device="cuda"))

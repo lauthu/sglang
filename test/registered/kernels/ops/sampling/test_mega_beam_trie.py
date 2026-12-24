@@ -303,7 +303,7 @@ class TestMegaBeamTrie(CustomTestCase):
 
         def compare(out):
             self.assertIsNotNone(out)
-            norm = merge_tile_stats(stats, pack_tile_max=False)
+            norm = merge_tile_stats(stats)
             ref = reference_trie(
                 **args,
                 leader_normalizer=norm[:leaders],
@@ -512,6 +512,16 @@ class TestMegaBeamTrie(CustomTestCase):
             widths = [33, 257, 67, 65, 128, 513, 32]
             self._check(1, widths, 256, subset=True)
             self._check(2, widths, 8192, sparse=True, subset=True)
+
+    def test_uniform_decode_falls_back_to_table(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        inline_key = (device, False, False, False)  # Dense D1, inline.
+        for inline in (None, Mock(capacity=1)):
+            with (
+                self.subTest(inline=inline),
+                patch.dict(mega_trie._trie_module.modules, {inline_key: inline}),
+            ):
+                self._check(1, [64, 64], 256)
 
     def test_uniform_decode_with_device_table(self):
         self._check(1, [256] * 16, 256)

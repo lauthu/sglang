@@ -298,8 +298,8 @@ class TestMegaBeamVocab(CustomTestCase):
             dict(tail_starts=[-1] * len(widths)),
             dict(leader_rows=[*leader_rows[:-1], leaders]),
             dict(tail_logits=logits[leaders:].clone()),
-            dict(leader_tile_stats=logits[:leaders]),
-            dict(native_decode=False),
+            dict(tail_logits=None),
+            dict(tail_starts=None),
         ]
         if not final:
             bad_inputs.append(dict(kv_starts=[9] * len(widths)))

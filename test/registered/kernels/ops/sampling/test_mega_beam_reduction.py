@@ -30,14 +30,14 @@ class TestMegaBeamReduction(CustomTestCase):
                 peak[2, 0] = 7
                 mass[2, 0] += 1
                 stats = pairs.view(torch.int64).squeeze(-1)
-                plain = merge_tile_stats(stats, pack_tile_max=False)
-                packed = merge_tile_stats(stats, pack_tile_max=True)
-                self.assertTrue(torch.equal(plain, packed[:, :2]))
-                self.assertTrue(torch.equal(peak, packed[:, 2:]))
-                self.assertTrue(torch.equal(plain[:, 0], peak.amax(1)))
-                self.assertEqual(plain[0, 1].item(), 0)
+                norm = merge_tile_stats(stats)
+                self.assertEqual(norm.shape, (len(stats), 2))
+                self.assertEqual(norm.dtype, torch.float32)
+                self.assertEqual(norm.device, stats.device)
+                self.assertTrue(torch.equal(norm[:, 0], peak.amax(1)))
+                self.assertEqual(norm[0, 1].item(), 0)
                 ref = torch.logsumexp(peak.double() + mass.double().log(), dim=1)
-                torch.testing.assert_close(plain.sum(1), ref.float(), atol=5e-6, rtol=0)
+                torch.testing.assert_close(norm.sum(1), ref.float(), atol=5e-6, rtol=0)
 
 
 if __name__ == "__main__":

@@ -295,14 +295,14 @@ def _select_trie(
     )
     if prefixes is None:
         return None
-    module = _trie_module(
-        device,
-        final,
-        metadata.csr is not None,
-        prepared_only=prepared_only,
-        indirect=indirect,
-    )
-    if module is None or module.capacity < (1 if indirect else groups):
+    spec = device, final, metadata.csr is not None
+    module = _trie_module(*spec, prepared_only=prepared_only, indirect=indirect)
+    if not indirect and (module is None or module.capacity < groups):
+        indirect = True
+        module = _trie_module(*spec, prepared_only=prepared_only, indirect=True)
+        # The table's CTA boundaries immediately follow the active records.
+        del packed.params[Decode.HEADER + groups * Decode.STRIDE :]
+    if module is None or module.capacity < 1:
         return None
 
     params = packed.params

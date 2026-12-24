@@ -73,7 +73,7 @@ def butterfly(m, s, levels: cutlass.Constexpr):
 
 
 @cute.jit
-def reduce_row(stats, offset, warp, tiles, packed=None):
+def reduce_row(stats, offset, warp, tiles):
     """Reduce interleaved (max, shifted sum) pairs. The offset counts pairs."""
     t = cute.arch.thread_idx()[0]
     m = Float32(-math.inf)
@@ -89,8 +89,6 @@ def reduce_row(stats, offset, warp, tiles, packed=None):
         else:
             j = pair * Int64(2)
             mx, sx = stats[j], stats[j + 1]
-        if cutlass.const_expr(packed is not None):
-            packed[2 + i] = mx
         m, s = merge_pair(m, s, mx, sx)
         i += BLOCK
     m, s = butterfly(m, s, 5)

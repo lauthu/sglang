@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""CuTe DSL beam projection, normalization and transform tests."""
+"""CuTe DSL beam projection, normalization and scaling tests."""
 
 import unittest
 
@@ -73,7 +73,7 @@ class TestBeamHeadProjection(CustomTestCase):
             )
             self.assertTrue(torch.equal(sid, x[:, 96:128].float()))
 
-    def test_stage1_projection_and_transforms(self):
+    def test_stage1_projection_and_scaling(self):
         major, _ = torch.cuda.get_device_capability()
         if major not in (9, 10, 12):
             self.skipTest("CuTe-DSL Stage-1 targets SM90, SM100, and SM120")
@@ -93,12 +93,7 @@ class TestBeamHeadProjection(CustomTestCase):
         cublas_logits = torch.matmul(x, w.T)
         row_idx = torch.arange(rows, device="cuda")
 
-        for scale, softcap in [
-            (None, None),
-            (0.75, None),
-            (None, 30.0),
-            (0.75, 30.0),
-        ]:
+        for scale in (None, 0.75):
             sid_out, norm = fused_trie_head_project(
                 x,
                 w,
@@ -108,7 +103,6 @@ class TestBeamHeadProjection(CustomTestCase):
                 codebook_size=codebook,
                 num_codebooks=3,
                 logit_scale=scale,
-                softcap=softcap,
             )
 
             ref_q = quack_logits.clone()
@@ -118,9 +112,6 @@ class TestBeamHeadProjection(CustomTestCase):
                 ref_c.mul_(scale)
             ref_qf = ref_q.float()
             ref_cf = ref_c.float()
-            if softcap is not None:
-                ref_qf = softcap * torch.tanh(ref_qf / softcap)
-                ref_cf = softcap * torch.tanh(ref_cf / softcap)
 
             ref_q_sid = ref_qf[:, TOKEN_START : TOKEN_START + 3 * codebook].view(
                 rows, 3, codebook
@@ -131,10 +122,7 @@ class TestBeamHeadProjection(CustomTestCase):
             ref_q_lse = torch.logsumexp(ref_qf, dim=-1)
             ref_c_lse = torch.logsumexp(ref_cf, dim=-1)
 
-            if softcap is None:
-                self.assertTrue(torch.equal(sid_out, ref_q_sid))
-            else:
-                self.assertTrue(torch.allclose(sid_out, ref_q_sid, atol=2e-5, rtol=0))
+            self.assertTrue(torch.equal(sid_out, ref_q_sid))
             self.assertTrue(
                 torch.allclose(norm[:, 0] + norm[:, 1], ref_q_lse, atol=5e-6, rtol=0)
             )
@@ -183,7 +171,7 @@ class TestBeamHeadProjection(CustomTestCase):
             graph.replay()
             ref = weight[:, :rows].T.float()
             self.assertTrue(torch.equal(sid, codes[idx, depths]))
-            norm = merge_tile_stats(stats, pack_tile_max=False)
+            norm = merge_tile_stats(stats)
             torch.testing.assert_close(
                 norm.sum(1), torch.logsumexp(ref, dim=1), atol=5e-6, rtol=0
             )

@@ -15,8 +15,8 @@
 
 One GEMM extracts the active SID codebook and computes online full-vocabulary
 LSE statistics without writing the full logits. Its epilogue rounds the FP32
-accumulator to BF16, applies optional BF16 scaling and FP32 softcapping, then
-uses the same values for both outputs. Merging the tile statistics can round
+accumulator to BF16, applies optional BF16 scaling and uses the same values
+for both outputs. Merging the tile statistics can round
 differently from reducing the original 8192-column chunks.
 """
 
@@ -32,7 +32,6 @@ import quack.layout_utils as layout_utils
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
-from quack.activation import tanh as quack_tanh
 from quack.compile_utils import make_fake_tensor
 from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.math import F2
@@ -76,15 +75,6 @@ def round_bf16_f32(x, *, loc=None, ip=None):
     return _round_bf16_scalar(x, loc=loc, ip=ip)
 
 
-@dsl_user_op
-def softcap_f32(z, inv_softcap: Float32, softcap: Float32, *, loc=None, ip=None):
-    # F2 supports packed *, not /, and quack.activation.tanh returns a plain tuple on SM100.
-    t = quack_tanh(z * inv_softcap, loc=loc, ip=ip)
-    if const_expr(isinstance(t, tuple)):
-        return F2(t[0], t[1]) * softcap
-    return t * softcap
-
-
 class _TileLsePair(OnlineLSEReduce):
     """Store Quack's online (max, shifted exp sum) as two FP32s in one word.
 
@@ -104,9 +94,8 @@ class _TileLsePair(OnlineLSEReduce):
 class _MergeLseKernel:
     """Merge (tile_max, shifted exp sum) pairs into (row_max, row_log_sum)."""
 
-    def __init__(self, n_tiles: int, pack_tile_max: bool):
+    def __init__(self, n_tiles: int):
         self.n_tiles = int(n_tiles)
-        self.pack_tile_max = bool(pack_tile_max)
 
     @cute.kernel
     def kernel(self, stats: cute.Tensor, norm: cute.Tensor):
@@ -117,10 +106,7 @@ class _MergeLseKernel:
         warp = cutlass.memory.SmemAllocator().allocate_tensor(
             Float32, cute.make_layout(16), byte_alignment=16
         )
-        packed = norm[row, None] if const_expr(self.pack_tile_max) else None
-        mx, lse = reduce_row(
-            stats[row, None], Int32(0), warp, Int32(self.n_tiles), packed
-        )
+        mx, lse = reduce_row(stats[row, None], Int32(0), warp, Int32(self.n_tiles))
         if tid == 0:
             norm[row, 0] = mx
             norm[row, 1] = lse
@@ -136,22 +122,24 @@ class _MergeLseKernel:
 
 
 @functools.cache
-def compiled_merge_lse(n_tiles: int, pack_tile_max: bool):
-    m_sym = cute.sym_int()
-    f_stats = make_fake_tensor(Int64, (m_sym, n_tiles), leading_dim=1, divisibility=1)
-    out_cols = (2 + n_tiles) if pack_tile_max else 2
-    f_norm = make_fake_tensor(Float32, (m_sym, out_cols), leading_dim=1, divisibility=1)
-    return cute.compile(
-        _MergeLseKernel(n_tiles, pack_tile_max),
-        f_stats,
-        f_norm,
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
-    )
+def compiled_merge_lse(n_tiles: int, device: torch.device):
+    with torch.cuda.device(device):
+        m_sym = cute.sym_int()
+        f_stats = make_fake_tensor(
+            Int64, (m_sym, n_tiles), leading_dim=1, divisibility=1
+        )
+        f_norm = make_fake_tensor(Float32, (m_sym, 2), leading_dim=1, divisibility=1)
+        return cute.compile(
+            _MergeLseKernel(n_tiles),
+            f_stats,
+            f_norm,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
 
 
-def merge_tile_stats(tile_stats: torch.Tensor, *, pack_tile_max: bool) -> torch.Tensor:
-    """Merge packed LM-head partials, appending tile maxima for vocab selection."""
+def merge_tile_stats(tile_stats: torch.Tensor) -> torch.Tensor:
+    """Merge packed tile partials into FP32 [rows, 2] row maxima and shifted log sums."""
     if (
         tile_stats.ndim != 2
         or not tile_stats.is_cuda
@@ -161,10 +149,9 @@ def merge_tile_stats(tile_stats: torch.Tensor, *, pack_tile_max: bool) -> torch.
     ):
         raise ValueError("Expected contiguous CUDA int64 [rows, tiles] LM-head stats")
     rows, n_tiles = tile_stats.shape
-    cols = 2 + n_tiles if pack_tile_max else 2
-    norm = torch.empty((rows, cols), dtype=torch.float32, device=tile_stats.device)
+    norm = torch.empty((rows, 2), dtype=torch.float32, device=tile_stats.device)
     if rows:
-        compiled_merge_lse(n_tiles, pack_tile_max)(tile_stats, norm)
+        compiled_merge_lse(n_tiles, tile_stats.device)(tile_stats, norm)
     return norm
 
 
@@ -176,14 +163,10 @@ def launch_lm_head_gemm(
     epi_args: dict,
     *,
     logit_scale: Optional[float] = None,
-    softcap: Optional[float] = None,
     static_sm90: bool = False,
 ) -> None:
     if logit_scale is not None and logit_scale != 1.0:
         epi_args["logit_scale"] = float(logit_scale)
-    if softcap is not None and softcap > 0.0:
-        epi_args["inv_softcap"] = 1.0 / float(softcap)
-        epi_args["softcap"] = float(softcap)
 
     major, _ = torch.cuda.get_device_capability(hidden_states.device)
     # Deferred trie selection on SM90 uses a static schedule to avoid
@@ -361,7 +344,6 @@ def _projection_mod(
     token_start: int,
     num_codebooks: int,
     has_scale: bool,
-    has_softcap: bool,
     *,
     check_oob: bool,
 ):
@@ -376,9 +358,6 @@ def _projection_mod(
     ops = {}
     if has_scale:
         ops["logit_scale"] = Scalar("logit_scale", Float32)
-    if has_softcap:
-        ops["inv_softcap"] = Scalar("inv_softcap", Float32)
-        ops["softcap"] = Scalar("softcap", Float32)
 
     # QuACK derives scalar operands from the selected epilogue signature.
     epilogue = gemm_epilogue(ops=ops, outs=outs, extra_ops=(rows,))
@@ -387,7 +366,7 @@ def _projection_mod(
     def _pack(z):
         return {k: z for k in out_keys}
 
-    if not has_scale and not has_softcap:
+    if not has_scale:
 
         @epilogue
         def _epi_plain(acc):
@@ -395,28 +374,11 @@ def _projection_mod(
 
         return _epi_plain
 
-    if has_scale and not has_softcap:
-
-        @epilogue
-        def _epi_scale(acc, logit_scale):
-            return _pack(round_bf16_f32(round_bf16_f32(acc) * logit_scale))
-
-        return _epi_scale
-
-    if not has_scale and has_softcap:
-
-        @epilogue
-        def _epi_softcap(acc, inv_softcap, softcap):
-            return _pack(softcap_f32(round_bf16_f32(acc), inv_softcap, softcap))
-
-        return _epi_softcap
-
     @epilogue
-    def _epi_scale_softcap(acc, logit_scale, inv_softcap, softcap):
-        z = round_bf16_f32(round_bf16_f32(acc) * logit_scale)
-        return _pack(softcap_f32(z, inv_softcap, softcap))
+    def _epi_scale(acc, logit_scale):
+        return _pack(round_bf16_f32(round_bf16_f32(acc) * logit_scale))
 
-    return _epi_scale_softcap
+    return _epi_scale
 
 
 # Cache before constructing QuACK operations, which belong to one module.
@@ -468,7 +430,6 @@ def fused_trie_head_project(
     codebook_size: int,
     num_codebooks: int = 3,
     logit_scale: Optional[float] = None,
-    softcap: Optional[float] = None,
     defer_merge: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return SID logits [M, C] and the full-vocabulary normalizer [M, 2].
@@ -491,7 +452,6 @@ def fused_trie_head_project(
         raise ValueError("SID codebooks must fit in the logical LM-head vocabulary")
     num_rows = hidden_states.shape[0]
     has_scale = logit_scale is not None and logit_scale != 1.0
-    has_softcap = softcap is not None and softcap > 0.0
 
     n_tiles = num_tiles(vocab_size)
     tile_stats = torch.empty(
@@ -505,7 +465,6 @@ def fused_trie_head_project(
         token_start,
         num_codebooks,
         has_scale,
-        has_softcap,
         check_oob=vocab_size % LM_HEAD_TILE_N != 0,
     )
     launch_lm_head_gemm(
@@ -516,9 +475,8 @@ def fused_trie_head_project(
         {"sid_out": sid_logits, "depths": depths, "tile_stats": tile_stats},
         static_sm90=defer_merge,
         logit_scale=logit_scale,
-        softcap=softcap,
     )
 
     if defer_merge:
         return sid_logits, tile_stats
-    return sid_logits, merge_tile_stats(tile_stats, pack_tile_max=False)
+    return sid_logits, merge_tile_stats(tile_stats)

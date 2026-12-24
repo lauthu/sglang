@@ -99,7 +99,6 @@ def try_select_vocab(
     leader_logits: torch.Tensor,
     tail_logits: torch.Tensor | None = None,
     first_step: bool = False,
-    native_decode: bool | None = None,
     **inputs,
 ) -> CuteVocabSelection | None:
     """Check raw views for direct callers before selecting on native logits.
@@ -107,13 +106,6 @@ def try_select_vocab(
     Prefill uses contiguous rows. Decode accepts consecutive views including
     padded strides. Both need the matching row reduction prepared at startup.
     """
-    # Older native callers pass this flag explicitly. Never reinterpret a tiled request.
-    if (
-        (native_decode is not None and native_decode != (not first_step))
-        or inputs.pop("leader_tile_stats", None) is not None
-        or inputs.pop("tail_tile_stats", None) is not None
-    ):
-        return None
     projection = BeamProjection.from_views(
         leader_logits, tail_logits, first=first_step, allow_padded=True
     )
