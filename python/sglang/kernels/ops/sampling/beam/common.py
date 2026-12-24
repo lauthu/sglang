@@ -49,8 +49,8 @@ class CuteVocabSelection(msgspec.Struct):
 
 
 def supported_arch() -> bool:
-    arch = current_arch()
-    return arch.is_sm(12, 0) or arch.is_sm(10, 0) or arch.is_sm(9, 0)
+    cuda = current_arch().cuda
+    return cuda is not None and cuda.capability in ((9, 0), (10, 0), (12, 0))
 
 
 def current_device(device: torch.device) -> torch.device | None:

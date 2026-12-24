@@ -43,6 +43,7 @@ from quack.epilogue.ops import (
 )
 from quack.utils import f32x2_to_i64
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.beam.cute_utils import _asm
 from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_M, LM_HEAD_TILE_N, num_tiles
 
@@ -168,7 +169,9 @@ def launch_lm_head_gemm(
     if logit_scale is not None and logit_scale != 1.0:
         epi_args["logit_scale"] = float(logit_scale)
 
-    major, _ = torch.cuda.get_device_capability(hidden_states.device)
+    cuda_arch = current_arch().cuda
+    assert cuda_arch is not None
+    major = cuda_arch.major
     # Deferred trie selection on SM90 uses a static schedule to avoid
     # capturing a separate counter initialization kernel before the GEMM.
     static_schedule = major == 9 and static_sm90
@@ -394,7 +397,6 @@ def fused_trie_head_projection_supported(
     """Whether CuTe-DSL fused trie projection covers this call on SM90/SM100/SM120."""
     if (
         not hidden_states.is_cuda
-        or torch.version.hip is not None
         or hidden_states.ndim != 2
         or weight.ndim != 2
         or depths.ndim != 1
@@ -416,8 +418,8 @@ def fused_trie_head_projection_supported(
         or weight.data_ptr() % 16 != 0
     ):
         return False
-    major, _ = torch.cuda.get_device_capability(hidden_states.device)
-    return major in (9, 10, 12)
+    cuda_arch = current_arch().cuda
+    return cuda_arch is not None and cuda_arch.major in (9, 10, 12)
 
 
 def fused_trie_head_project(
