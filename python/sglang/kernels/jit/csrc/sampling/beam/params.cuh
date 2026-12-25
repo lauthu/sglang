@@ -10,9 +10,14 @@ namespace sglang::beam {
 
 constexpr int BLOCK = 256;
 constexpr int WARPS_PER_CTA = BLOCK / 32;
-constexpr int BINS = 2048;
+// Each half of a packed key consumes three radix digits (11, 11, 10 bits).
+constexpr int WORD_PASSES = 3;
+constexpr int KEY_PASSES = 2 * WORD_PASSES;
+constexpr int DIGIT_BITS = (32 + WORD_PASSES - 1) / WORD_PASSES;
+constexpr int BINS = 1 << DIGIT_BITS;
 constexpr int AUX_SIZE = WARPS_PER_CTA + 3;
-constexpr int NEXT_REQUEST = 2 + 6 * BINS;
+constexpr int HIST_OFFSET = 2;  // Candidate and winner counts precede the histograms.
+constexpr int NEXT_REQUEST = HIST_OFFSET + KEY_PASSES * BINS;
 constexpr int STATE_SIZE = NEXT_REQUEST + 2;
 constexpr int INLINE_GROUPS = 8;
 

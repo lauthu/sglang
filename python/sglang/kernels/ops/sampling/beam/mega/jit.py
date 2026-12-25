@@ -9,6 +9,7 @@ from typing import Callable, NamedTuple
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.ops.sampling.beam.common import VECTOR_BYTES
 
 
 class Kernel(NamedTuple):
@@ -39,7 +40,7 @@ def _jit_selector(kind, dtype):
             (dtype, first, vec, partial)
             for first in (True, False)
             if first or dtype != torch.float16
-            for vec in (1, 16 // dtype.itemsize)
+            for vec in (1, VECTOR_BYTES // dtype.itemsize)
             for partial in ((False, True) if vec > 1 and not first else (False,))
         ]
     wrappers = []
@@ -65,9 +66,7 @@ def _kernel(device, indirect, kind, *spec):
         return None
     suffix = "_".join(make_cpp_args(*spec, indirect))
     capacity = getattr(mod, f"capacity_{suffix}")(device.index)
-    if capacity:
-        return Kernel(capacity, getattr(mod, f"run_{suffix}"))
-    return None
+    return Kernel(capacity, getattr(mod, f"run_{suffix}")) if capacity else None
 
 
 def trie_kernel(device, depth, sparse, indirect):
@@ -75,7 +74,7 @@ def trie_kernel(device, depth, sparse, indirect):
 
 
 def vocab_kernel(device, dtype, vocab, aligned, first, indirect):
-    vec = (4 if dtype == torch.float32 else 8) if aligned else 1
+    vec = VECTOR_BYTES // dtype.itemsize if aligned else 1
     return _kernel(device, indirect, "Vocab", dtype, first, vec, vocab % vec != 0)
 
 

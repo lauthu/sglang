@@ -8,8 +8,13 @@ from collections.abc import Sequence
 import torch
 
 from sglang.kernels.ops.sampling.beam.common import (
-    BINS,
     INLINE_GROUPS,
+    MAX_BEAM_WIDTH,
+    MAX_KV_REMAP_LEN,
+    MAX_VOCAB_DECODE_WIDTH,
+    NATIVE_STEP,
+    SMALL_TOPK_LIMIT,
+    VECTOR_BYTES,
     BeamProjection,
     CuteVocabSelection,
     KernelVariants,
@@ -17,8 +22,8 @@ from sglang.kernels.ops.sampling.beam.common import (
     upload_records,
 )
 
-_MAX_DECODE_WIDTH = 256
-_MAX_KV_REMAP_LEN = 256
+_MIN_CTAS = 32
+_PITCH_ALIGNMENT = 16  # Elements, independent of pointer alignment in bytes.
 
 _PREFILL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -45,27 +50,30 @@ def prepare_vocab_prefill(device: torch.device, dtype: torch.dtype, vocab: int) 
 def prepare_vocab_selector(
     device: torch.device, dtype: torch.dtype, vocab: int, *, first_step: bool = False
 ) -> bool:
-    """Warm the layouts for a native prefill or decode before capture."""
-    first = first_step
+    """Warm SM90/100/120 selectors for 8192 < V < 2**30 before capture.
+
+    Smaller vocabularies use a different FP32 reduction tree in row_logsumexp.
+    """
     device = current_device(torch.device(device))
-    dtypes = _PREFILL_DTYPES if first else (torch.bfloat16, torch.float32)
-    if dtype not in dtypes or not 8192 < vocab < 2**30:
+    dtypes = _PREFILL_DTYPES if first_step else (torch.bfloat16, torch.float32)
+    if dtype not in dtypes or not NATIVE_STEP // 2 < vocab < 2**30:
         return False
     # Sliced heads can have a different pitch from the logical vocabulary.
-    ready = _native.prepare(device, dtype, vocab, vocab % 16 == 0, first)
-    if not first and vocab % 16:
-        return _native.prepare(device, dtype, vocab, True, first) or ready
+    aligned = vocab % _PITCH_ALIGNMENT == 0
+    ready = _native.prepare(device, dtype, vocab, aligned, first_step)
+    if not first_step and not aligned:
+        return _native.prepare(device, dtype, vocab, True, first_step) or ready
     return ready
 
 
 def _prepared_kernel(logits, first, dynamic=False):
-    if logits.ndim != 2 or logits.data_ptr() % 16:
+    if logits.ndim != 2 or logits.data_ptr() % VECTOR_BYTES:
         return None
     key = (
         logits.device,
         logits.dtype,
         logits.shape[1],
-        logits.stride(0) % 16 == 0,
+        logits.stride(0) % _PITCH_ALIGNMENT == 0,
         first,
         dynamic,
     )
@@ -84,10 +92,12 @@ def try_select_vocab(
     first_step: bool = False,
     **inputs,
 ) -> CuteVocabSelection | None:
-    """Check raw views for direct callers before selecting on native logits.
+    """Select from 16-byte aligned [R,V] logits with 8192 < V < 2**30.
 
-    Prefill uses contiguous rows. Decode accepts consecutive views including
-    padded strides. Both need the matching row reduction prepared at startup.
+    Prefill takes contiguous FP32/BF16/FP16 rows and W=2..2048 (serving W>32).
+    Decode takes adjacent FP32/BF16 views, possibly padded, with W=33..256,
+    W*V < 2**31 and at most 256 KV slots to remap per beam. Nonfinal steps
+    with stops need 2W <= 2048. Each request needs at least one resident CTA.
     """
     projection = BeamProjection.from_views(
         leader_logits, tail_logits, first=first_step, allow_padded=True
@@ -107,7 +117,7 @@ def _select_vocab(
     kv_len: int = 0,
     **inputs,
 ) -> CuteVocabSelection | None:
-    """Check a segment of a validated batch. Stop lists must be sorted on device."""
+    """Use the shapes in try_select_vocab and sorted device stop lists."""
     logits = projection.logits
     groups = len(beam_widths)
     dynamic = groups > INLINE_GROUPS
@@ -118,7 +128,7 @@ def _select_vocab(
         or not 1 <= groups <= module.capacity
         or projection.leaders >= 2**31
         or (first_step and kv_len)
-        or (not final and not 0 <= kv_len <= _MAX_KV_REMAP_LEN)
+        or (not final and not 0 <= kv_len <= MAX_KV_REMAP_LEN)
     ):
         return None
     if final:
@@ -134,12 +144,14 @@ def _select_vocab(
         native=True,
         stop_token_ids=stop_token_ids,
         kv_len=0 if final else kv_len,
-        limits=(2, BINS) if first_step else (33, _MAX_DECODE_WIDTH),
+        limits=(2, MAX_BEAM_WIDTH)
+        if first_step
+        else (SMALL_TOPK_LIMIT + 1, MAX_VOCAB_DECODE_WIDTH),
         **inputs,
     )
     if packed is None:
         return None
-    blocks = min(module.capacity // groups, max(32, max(beam_widths)))
+    blocks = min(module.capacity // groups, max(_MIN_CTAS, max(beam_widths)))
     try:
         scratch = logits.new_empty((packed.vocab_words,), dtype=torch.int64)
         out = packed.outputs(stops=packed.has_stops)
@@ -148,7 +160,7 @@ def _select_vocab(
     pitch = inputs["req_to_token"].shape[1] if packed.kv_len else 0
     launched = packed.launch(
         module,
-        (blocks, groups),
+        blocks,
         upload_records,
         out.tokens,
         out.parent_idx,

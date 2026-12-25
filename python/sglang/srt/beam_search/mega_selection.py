@@ -24,6 +24,13 @@ import torch
 
 from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
+    MAX_BEAM_WIDTH,
+    MAX_DECODE_CODES,
+    MAX_KV_REMAP_LEN,
+    MAX_ROOT_CODES,
+    MAX_VOCAB_DECODE_WIDTH,
+    SMALL_TOPK_LIMIT,
+    TRIE_DECODE_STEPS,
     BeamProjection,
     CuteTrieSelection,
     CuteVocabSelection,
@@ -62,13 +69,13 @@ def _trie_decode_supported(
         vocab_size is None
         or not 0 < vocab_size < 2**31
         or not mega_selection_enabled()
-        or not 32 < trie_codebook_size <= 8192
+        or not SMALL_TOPK_LIMIT < trie_codebook_size <= MAX_DECODE_CODES
     ):
         return False
     from sglang.kernels.ops.sampling.beam.common import supported_arch
 
     width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-    if width is not None and not 32 < width <= 2048:
+    if width is not None and not SMALL_TOPK_LIMIT < width <= MAX_BEAM_WIDTH:
         return False
     # All segments index the same projection. Check the full physical batch
     # even when selection runs separately for different decode steps.
@@ -181,12 +188,12 @@ class _SegmentedSelector:
             return MegaSelectStep(0, final, 0)
         kv_len = 0 if final else group.leader.kv.kv_committed_len - group.prompt_len
         if isinstance(self, MegaBeamSelector):
-            if (depth, final, kv_len) not in ((1, False, 1), (2, True, 0)):
+            if (depth, final, kv_len) not in TRIE_DECODE_STEPS:
                 return None
         else:
             # Vocabulary decode shares a kernel across depths for the same KV length.
             depth = 1
-            if not 0 <= kv_len <= 256:
+            if not 0 <= kv_len <= MAX_KV_REMAP_LEN:
                 return None
         return MegaSelectStep(depth, final, kv_len)
 
@@ -233,7 +240,10 @@ class _SegmentedSelector:
 
 
 class MegaBeamSelector(_SegmentedSelector):
-    """Cooperative trie selection with immutable indices prepared at startup."""
+    """Serve W=33..2048 with C=33..16384 at D0 or C=33..8192 at D1/D2.
+
+    D0 uses the full vocabulary. Decode requires compact K1 rows and tile stats.
+    """
 
     def __init__(
         self, trie: BeamTrieConstraint, *, vocab_size: int | None = None
@@ -246,7 +256,7 @@ class MegaBeamSelector(_SegmentedSelector):
             vocab_size is None
             or not trie.root_mask.is_cuda
             or not mega_selection_enabled()
-            or not 32 < size <= 16384
+            or not SMALL_TOPK_LIMIT < size <= MAX_ROOT_CODES
         ):
             return
         from sglang.kernels.ops.sampling.beam.mega import trie as kernels
@@ -290,7 +300,7 @@ class MegaBeamSelector(_SegmentedSelector):
     def can_select(self, group: BeamGroup) -> bool:
         # Small CUDA topk uses a different unstable tie order.
         return (
-            32 < group.beam_width <= 2048
+            SMALL_TOPK_LIMIT < group.beam_width <= MAX_BEAM_WIDTH
             and self._metadata_by_depth.get(group.num_generated) is not None
         )
 
@@ -312,14 +322,17 @@ class MegaBeamSelector(_SegmentedSelector):
 
 
 class MegaVocabBeamSelector(_SegmentedSelector):
-    """Cooperative selection from the original prefill and decode logits."""
+    """Serve W=33..2048 for prefill and W=33..256 for decode, with W*V < 2**31.
+
+    Nonfinal prefill with stop tokens needs space for 2W candidates.
+    """
 
     def __init__(self, vocab_size: int) -> None:
         super().__init__(int(vocab_size))
         self._native_dtypes: set[torch.dtype] = set()
         self._prefill_ready = False
         # Token IDs encode parent * vocab_size + token in int32.
-        self._width_limit = min(2048, (2**31 - 1) // vocab_size)
+        self._width_limit = min(MAX_BEAM_WIDTH, (2**31 - 1) // vocab_size)
         if (
             not mega_selection_enabled()
             or not envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
@@ -332,7 +345,7 @@ class MegaVocabBeamSelector(_SegmentedSelector):
             device, torch.float32, self._vocab_size
         )
         width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-        if width is not None and not 32 < width <= 256:
+        if width is not None and not SMALL_TOPK_LIMIT < width <= MAX_VOCAB_DECODE_WIDTH:
             return
         # A batch may decline shared context, in which case logits are FP32.
         shared = envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
@@ -343,10 +356,10 @@ class MegaVocabBeamSelector(_SegmentedSelector):
 
     def can_select(self, group: BeamGroup) -> bool:
         width = group.beam_width
-        if not 32 < width <= self._width_limit:
+        if not SMALL_TOPK_LIMIT < width <= self._width_limit:
             return False
         if group.num_generated:
-            return bool(self._native_dtypes) and width <= 256
+            return bool(self._native_dtypes) and width <= MAX_VOCAB_DECODE_WIDTH
         return 2 * width <= self._vocab_size
 
     def can_fuse_prefill(self, group: BeamGroup) -> bool:
@@ -354,7 +367,7 @@ class MegaVocabBeamSelector(_SegmentedSelector):
             self._prefill_ready
             and self.can_select(group)
             and (
-                group.beam_width <= 1024
+                group.beam_width <= MAX_BEAM_WIDTH // 2
                 or group.next_step_is_final()
                 or group.stop_token_ids.numel() == 0
             )

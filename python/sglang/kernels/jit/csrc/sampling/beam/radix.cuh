@@ -76,6 +76,9 @@ SGL_DEVICE void reset_hist(int* hist) {
     hist[threadIdx.x + j] = 0;
   __syncthreads();
 }
+SGL_DEVICE int first_digit(uint32_t key) {
+  return key >> (32 - DIGIT_BITS);
+}
 SGL_DEVICE void add_hist(int* hist, int digit) {
   atomicAdd(hist + digit, 1);
 }
@@ -144,8 +147,7 @@ struct Radix {
   int n, width;
   Team team;
 
-  // Consume 11/11/10 bits of each half. The score producer has already
-  // contributed the first digit. Stop once all ties fit the rank buffer.
+  // The score producer contributes the first digit. Stop once all ties fit the rank buffer.
   template <int MinPass, int Passes, bool Raw = false>
   SGL_DEVICE uint64_t refine(int& phase, int& need, int& kept, uint64_t lower = 0, uint64_t upper = 0) const {
     const int first = team.bx * BLOCK + threadIdx.x;
@@ -153,12 +155,13 @@ struct Radix {
     uint64_t prefix = 0;
 #pragma unroll 1
     for (int pass = 0; pass < Passes && (pass < MinPass || kept > BINS); pass++) {
-      const int shift = ((5 - pass) * 32) / 3;
-      const int prev = ((6 - pass) * 32) / 3;
-      int* dest = state + 2 + (Raw ? (pass + 4) % 6 : pass) * BINS;
+      const int shift = (KEY_PASSES - pass - 1) * 32 / WORD_PASSES;
+      const int prev = (KEY_PASSES - pass) * 32 / WORD_PASSES;
+      constexpr int raw_start = WORD_PASSES + 1;  // After the score digits and the parent.
+      int* dest = state + HIST_OFFSET + (Raw ? (pass + raw_start) % KEY_PASSES : pass) * BINS;
       if constexpr (Raw) {
-        // Score and parent passes have finished reading these bins.
-        if (pass >= 2) {
+        // Clear the score and parent bins only when the raw passes wrap around.
+        if (pass >= KEY_PASSES - raw_start) {
           for (int i = first; i < BINS; i += stride)
             dest[i] = 0;
           phase = segment_sync(state, phase, team);
@@ -202,19 +205,19 @@ SGL_DEVICE int select_topk(
     int& phase,
     int row_size = 0,
     Team team = {}) {
-  publish(hist, state + 2);
+  publish(hist, state + HIST_OFFSET);
   phase = segment_sync(state, phase, team);
   if (n < 0) n = state[0];
   const int first = team.bx * BLOCK + threadIdx.x;
   const int stride = team.blocks * BLOCK;
   const Radix r{state, hist, aux, keys, raw, n, width, team};
   int need = width, kept = width;
-  auto cutoff = r.refine<MinPass, Raw ? 3 : 6>(phase, need, kept);
+  auto cutoff = r.refine<MinPass, Raw ? WORD_PASSES : KEY_PASSES>(phase, need, kept);
   uint64_t top = 0, raw_cutoff = 0;
   if constexpr (Raw) {
     if (kept > BINS) {
       // Isolate the boundary parent before breaking its ties by raw value.
-      int* dest = state + 2 + 3 * BINS;
+      int* dest = state + HIST_OFFSET + WORD_PASSES * BINS;
       reset_hist(hist);
       for (int i = first; i < n; i += stride) {
         const auto key = keys[i];
@@ -230,7 +233,7 @@ SGL_DEVICE int select_topk(
       kept = width - need + equal;
       top = cutoff | ~static_cast<uint32_t>((BINS - 1 - digit) * row_size);
       cutoff = top - (row_size - 1);
-      raw_cutoff = r.refine<0, 6, true>(phase, need, kept, cutoff, top);
+      raw_cutoff = r.refine<0, KEY_PASSES, true>(phase, need, kept, cutoff, top);
     }
   }
   for (int i = first; i < n; i += stride) {

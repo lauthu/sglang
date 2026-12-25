@@ -114,8 +114,8 @@ SGL_DEVICE void route_stops(const Params& p, const Group& g, const uint64_t* key
   }
 }
 
-// A grid row handles one request. Both radix rounds reuse the candidate storage,
-// with separate histogram state so the expansion needs no extra grid barrier.
+// Each grid row handles one request. Target two CTAs per SM to leave registers for native_norm.
+// The two radix rounds reuse candidate storage but keep separate histograms to avoid an extra barrier.
 template <typename T, bool First, int Vec, bool Partial, bool Table>
 __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__ VocabParams<Table> p) {
   __shared__ int32_t hist[BINS];
@@ -165,7 +165,7 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
         uk = vocab_score(decode(uk), norm, g.prior[row]);
       }
       keys[idx] = pack(uk, idx);
-      add_hist(hist, uk >> 21);
+      add_hist(hist, first_digit(uk));
     }
   }
 
@@ -199,7 +199,7 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
         }
         uk = max(uk, 1u);
         keys[dst] = pack(uk, row * vocab + col);
-        add_hist(hist, uk >> 21);
+        add_hist(hist, first_digit(uk));
       } else {
         keys[dst] = 0;
       }

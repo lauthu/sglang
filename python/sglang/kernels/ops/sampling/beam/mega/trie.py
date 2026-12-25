@@ -7,11 +7,16 @@ from collections.abc import Sequence
 
 import torch
 
+from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
     BINS,
     BLOCK,
     INLINE_GROUPS,
+    MAX_BEAM_WIDTH,
+    MAX_DECODE_CODES,
+    MAX_ROOT_CODES,
     STATE_SIZE,
+    TRIE_DECODE_STEPS,
     BeamProjection,
     CuteTrieSelection,
     KernelVariants,
@@ -26,6 +31,10 @@ from sglang.kernels.ops.sampling.beam.trie_metadata import (
     _Csr,
     _TrieMetadata,
 )
+
+_MIN_ROOT_VOCAB, _MAX_ROOT_VOCAB = 2048, 2**21
+_MIN_DECODE_CTAS = 64
+_MAX_TILES_PER_ROW = num_tiles(2**31 - 1)
 
 
 def _decode_kernel(device, final, sparse, indirect):
@@ -61,7 +70,10 @@ def prepare_trie_selector(
     depth: int = 0,
     sparse: bool = False,
 ) -> bool:
-    """Warm both argument layouts of a single supported trie depth."""
+    """Warm SM90/100/120 kernels before capture. D0 needs 2048 <= V <= 2**21.
+
+    D1 is dense. D2 accepts dense or CSR. Decode builds are width independent.
+    """
     if depth not in (0, 1, 2) or (sparse and depth != 2):
         return False
     if depth:
@@ -71,7 +83,7 @@ def prepare_trie_selector(
     if (
         not isinstance(device, torch.device)
         or not isinstance(vocab_size, int)
-        or not 2048 <= vocab_size <= 2**21
+        or not _MIN_ROOT_VOCAB <= vocab_size <= _MAX_ROOT_VOCAB
     ):
         return False
     return _trie_prefill_module.prepare(current_device(device))
@@ -93,7 +105,7 @@ def _team_offsets(widths: Sequence[int], capacity: int) -> Sequence[int]:
 
 def _launch_trie(
     module,
-    grid,
+    blocks,
     packed,
     metadata,
     token_start,
@@ -116,7 +128,7 @@ def _launch_trie(
     index = metadata.rank if depth else metadata.source
     launched = packed.launch(
         module,
-        grid,
+        blocks,
         upload_records,
         stats,
         metadata.ptr,
@@ -146,7 +158,7 @@ def _try_select_prefill(metadata, packed, token_start, final):
     rows, vocab_size = logits.shape
     if (
         not valid(metadata.source, device, torch.bool, (1, c))
-        or not 2048 <= vocab_size <= 2**21
+        or not _MIN_ROOT_VOCAB <= vocab_size <= _MAX_ROOT_VOCAB
         or not 0 <= metadata.max_degree <= c
         or not valid(logits, device, torch.float32, (rows, vocab_size))
         or rows * vocab_size >= 2**31
@@ -157,16 +169,17 @@ def _try_select_prefill(metadata, packed, token_start, final):
     module = _trie_prefill_module(
         device, indirect=groups > INLINE_GROUPS, prepared_only=True
     )
-    # Rank 32 winners per block. Each block also publishes one pair of
-    # vocabulary partials, so the final reduction can cover up to BLOCK CTAs.
-    needed = (min(c, BINS) + 31) // 32
+    # Cover every root winner even if the vocabulary reduction needs fewer CTAs.
+    per_cta = BLOCK // 8  # rank_root assigns eight lanes per winner.
+    needed = (min(c, BINS) + per_cta - 1) // per_cta
     if module is None or needed * groups > module.capacity:
         return None
-    target = min(BINS // 32, (vocab_size + 8 * BLOCK - 1) // (8 * BLOCK))
+    # Keep the reference FP32 partitioning at eight logits per thread.
+    step = 8 * BLOCK
+    target = min(BINS // per_cta, (vocab_size + step - 1) // step)
     blocks = max(needed, min(target, module.capacity // groups))
 
-    grid = blocks, groups
-    return _launch_trie(module, grid, packed, metadata, token_start, final)
+    return _launch_trie(module, blocks, packed, metadata, token_start, final)
 
 
 def try_select_trie(
@@ -183,13 +196,22 @@ def try_select_trie(
     prepared_only: bool = False,
     **inputs,
 ) -> CuteTrieSelection | None:
-    """Validate a direct caller's catalog and K1 views before group selection."""
+    """Select W=2..2048 per request on SM90/100/120. Serving requires W,C > 32.
+
+    D0 takes contiguous FP32 [R,V] with 2048 <= V <= 2**21, 2 <= C <= 16384,
+    V > C, token_start+C <= V and R*V < 2**31. Each request needs at least
+    ceil(min(C,2048)/32) resident CTAs.
+
+    D1/D2 take adjacent FP32 [R,C] views (2 <= C <= 8192) and packed int64
+    tile stats [R,T] with 1 <= T <= 2**24 and R*max(C,T) < 2**31. R counts
+    physical rows. D1 remaps one KV slot. D2 is final and accepts dense or CSR.
+    """
     c = codebook_size
     if (
         metadata is None
         or depth != metadata.depth
         or c != metadata.codebook_size
-        or not 1 < c <= (16384 if depth == 0 else 8192)
+        or not 1 < c <= (MAX_ROOT_CODES if depth == 0 else MAX_DECODE_CODES)
         or not 0 <= metadata.max_degree <= c
         or leader_logits.ndim != 2
     ):
@@ -258,7 +280,7 @@ def _select_trie(
     prepared_only: bool = True,
     **inputs,
 ) -> CuteTrieSelection | None:
-    """Select one segment. All row indices refer to the full projection."""
+    """Select a segment of the full projection with the shapes in try_select_trie."""
     logits = projection.logits
     device = logits.device
     c, depth = metadata.codebook_size, metadata.depth
@@ -277,7 +299,7 @@ def _select_trie(
     if depth == 0:
         if kv_len:
             return None
-    elif (depth, final, kv_len) not in ((1, False, 1), (2, True, 0)) or stats is None:
+    elif (depth, final, kv_len) not in TRIE_DECODE_STEPS or stats is None:
         return None
     prefixes = None
     if depth:
@@ -289,7 +311,7 @@ def _select_trie(
     packed = projection.segment_args(
         beam_widths,
         first=depth == 0,
-        limits=(2, BINS),
+        limits=(2, MAX_BEAM_WIDTH),
         dynamic=indirect,
         prefixes=prefixes,
         kv_len=kv_len,
@@ -302,7 +324,7 @@ def _select_trie(
 
     tiles_per_row = stats.shape[1]
     if (
-        not 0 < tiles_per_row <= 2**24
+        not 0 < tiles_per_row <= _MAX_TILES_PER_ROW
         or logits.size(0) * max(c, tiles_per_row) >= 2**31
     ):
         return None
@@ -311,22 +333,21 @@ def _select_trie(
     if not indirect and (module is None or module.capacity < groups):
         indirect = True
         module = _trie_module(*spec, prepared_only=prepared_only, indirect=True)
-    if module is None or module.capacity < 1:
+    if module is None:
         return None
 
+    blocks = module.capacity
     teams = None
     if indirect:
-        teams = _team_offsets(beam_widths, module.capacity)
-        grid = module.capacity, 1
+        teams = _team_offsets(beam_widths, blocks)
     else:
         # Surplus CTAs mostly wait at barriers unless a parent has many children.
-        blocks = module.capacity // groups
+        blocks //= groups
         if metadata.max_degree <= BINS:
-            blocks = min(blocks, max(BINS // 32, beam_widths[0]))
-        grid = blocks, groups
+            blocks = min(blocks, max(_MIN_DECODE_CTAS, beam_widths[0]))
     return _launch_trie(
         module,
-        grid,
+        blocks,
         packed,
         metadata,
         token_start,

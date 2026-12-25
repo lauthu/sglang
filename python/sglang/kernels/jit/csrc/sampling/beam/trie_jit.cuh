@@ -17,14 +17,16 @@ struct Trie {
   static int32_t capacity(int32_t device) {
     const int resident = Launcher::capacity(device);
     if constexpr (Depth == 0) {
-      // The number of D0 partials determines FP32 summation order. Keep the
-      // reference grid even when a newer compiler allows more resident CTAs.
-      const int per_sm = Table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
-      return std::min(resident, per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
+      // D0 emits one FP32 partial per CTA. Cap residency at the reference grid
+      // to preserve summation order even when the compiler fits more CTAs.
+      const int reference_per_sm = Table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
+      return std::min(resident, reference_per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
     }
     return resident;
   }
 
+  // D0 reads [rows, vocab] logits with C <= 16384. D1/D2 read [rows, C] logits
+  // with C <= 8192 and one packed K1 stats row per logit row. All widths fit BINS.
   static void
   run(Tensor logits,
       OptionalTensor stats,

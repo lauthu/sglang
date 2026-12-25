@@ -7,6 +7,8 @@
 namespace sglang::beam {
 template <class T, bool First, int Vec, bool Partial, bool Table>
 struct Vocab : Cooperative<vocab_kernel<T, First, Vec, Partial, Table>> {
+  // Python admits 8192 < V < 2^30 and at most BINS candidates (2W with active stops).
+  // Decode uses W <= 256 and W * V < 2^31 for flat IDs, even with a padded pitch.
   static void
   run(Tensor logits,
       Tensor tokens,

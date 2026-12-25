@@ -6,7 +6,11 @@ from __future__ import annotations
 import msgspec
 import torch
 
-from sglang.kernels.ops.sampling.beam.common import supported_arch
+from sglang.kernels.ops.sampling.beam.common import (
+    MAX_DECODE_CODES,
+    MAX_ROOT_CODES,
+    supported_arch,
+)
 
 _Csr = tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
 _MAX_DENSE_CHILDREN = 8192**2
@@ -49,11 +53,16 @@ def build_trie_metadata(
     child_masks: torch.Tensor | None = None,
     sparse_csr: _Csr | None = None,
 ) -> _TrieMetadata | None:
-    """Compact one immutable, validated trie level once, before serving."""
+    """Build one CUDA level before capture. Dense masks have shape [C**depth, C].
+
+    Root C is 2..16384, decode C is 2..8192. D2 also accepts sorted CSR
+    with at most C² prefixes and fewer than 16384 entries per row before
+    deduplication. Dense masks must fit int32 indexing and the index budget.
+    """
     c = codebook_size
     root = child_masks is not None and child_masks.shape == (1, c)
     if (child_masks is None) == (sparse_csr is None) or not 1 < c <= (
-        16384 if root else 8192
+        MAX_ROOT_CODES if root else MAX_DECODE_CODES
     ):
         return None
     source = child_masks if child_masks is not None else sparse_csr[0]

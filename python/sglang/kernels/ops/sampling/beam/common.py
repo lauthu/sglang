@@ -15,14 +15,27 @@ from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_N, num_tiles
 # Maximum records passed by value. Device tables can hold more requests.
 INLINE_GROUPS = 8
 BLOCK = 256
-BINS = 2048
+BINS = 1 << 11
 # Two counters, six digit histograms, a request queue and a team barrier.
 STATE_SIZE = 6 * BINS + 4
 
+# Serving preserves CUDA topk tie order for small widths. Direct prefill
+# and trie callers can still select widths down to two.
+SMALL_TOPK_LIMIT = 32
+MAX_BEAM_WIDTH = BINS
+MAX_ROOT_CODES = 16384
+MAX_DECODE_CODES = 8192
+MAX_VOCAB_DECODE_WIDTH = 256
+MAX_KV_REMAP_LEN = 256
+TRIE_DECODE_STEPS = ((1, False, 1), (2, True, 0))  # depth, final, KV length
+
+# Match the FP32 reduction tree and vector loads in native_row_norm.cuh.
+NATIVE_STEP = 64 * BLOCK
+VECTOR_BYTES = 16
+
 
 def native_steps(vocab: int) -> int:
-    step = 64 * BLOCK
-    return (vocab + step - 1) // step
+    return (vocab + NATIVE_STEP - 1) // NATIVE_STEP
 
 
 # Allocation sizes count int64 words. The JIT layout test compares these
@@ -219,7 +232,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
             row_offsets=rows,
         )
 
-    def launch(self, module, grid, upload, *args, teams=None):
+    def launch(self, module, blocks, upload, *args, teams=None):
         """Only allocation and upload failures can decline a launch."""
         groups = len(self.offsets) - 1
         records, table = self.records, None
@@ -232,7 +245,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
                 return False
             records = []
         # A failed launch may already have modified KV. Propagate every error.
-        module.launch(self.logits, *args, groups, grid[0], records, table)
+        module.launch(self.logits, *args, groups, blocks, records, table)
         return True
 
 
@@ -421,7 +434,7 @@ def projection_pair(leader, tail, *, allow_padded=False) -> torch.Tensor | None:
 
 
 class KernelVariants:
-    """Cache inline and table kernels independently. Never JIT on a cold capture."""
+    """Cache positive-capacity kernels or None. Never JIT on a cold capture."""
 
     def __init__(self, build):
         self.build = build
@@ -447,6 +460,4 @@ class KernelVariants:
             return False
         inline = self(device, *spec)
         table = self(device, *spec, indirect=True)
-        return (inline is not None and inline.capacity > 0) or (
-            allow_table_only and table is not None and table.capacity > 0
-        )
+        return inline is not None or (allow_table_only and table is not None)

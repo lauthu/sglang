@@ -22,7 +22,7 @@ SGL_DEVICE uint32_t raw_logit_key(float z) {
 
 SGL_DEVICE float native_exp(float x) {
   // Match tl.exp's rounded scale and non-FTZ exponential.
-  return exp2_approx(__fmul_rn(x, device::math::log2e));
+  return device::beam::ptx::ex2(__fmul_rn(x, device::math::log2e));
 }
 
 SGL_DEVICE float2 merge_step(float2 acc, float2 step) {
@@ -116,8 +116,7 @@ native_step(const T* __restrict__ row, int32_t vocab, int32_t base, float* warp,
   }
   constexpr int pack_size = SGL_CUDA_ARCH >= 1000 ? 2 : 1;
 #pragma unroll
-  for (int level = 0; level < (pack_size == 2 ? 5 : 6); ++level) {
-    const int d = pack_size << level;
+  for (int d = pack_size; d < NATIVE_ITEMS; d *= 2) {
 #pragma unroll
     for (int i = 0; i < NATIVE_ITEMS; i += 2 * d) {
 #pragma unroll

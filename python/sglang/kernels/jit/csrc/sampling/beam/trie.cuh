@@ -28,7 +28,8 @@ template <int Limit>
 SGL_DEVICE void rank_root(const uint64_t* winners, int32_t kept, uint64_t* order, uint64_t& mine, int32_t& rank) {
   static_assert(Limit % BLOCK == 0 && BLOCK == 256);
   const int32_t t = threadIdx.x;
-  const int32_t begin = blockIdx.x * 32;
+  constexpr int lanes = 8;
+  const int32_t begin = blockIdx.x * (BLOCK / lanes);
   if (begin >= kept) return;
 #pragma unroll
   for (int j = 0; j < Limit; j += BLOCK) {
@@ -37,18 +38,19 @@ SGL_DEVICE void rank_root(const uint64_t* winners, int32_t kept, uint64_t* order
   }
   __syncthreads();
 
-  const int32_t i = begin + t / 8;
+  const int32_t i = begin + t / lanes;
   mine = order[i];
-  const int32_t lane = device::get_lane_id<8>();
+  const int32_t lane = device::get_lane_id<lanes>();
   int32_t greater = 0;
 #pragma unroll 4
-  for (int j = 0; j < Limit; j += 8) {
+  for (int j = 0; j < Limit; j += lanes) {
     greater += order[j + lane] > mine;
   }
-  greater = device::warp::reduce_sum<8>(greater);
+  greater = device::warp::reduce_sum<lanes>(greater);
   if (lane == 0 && i < kept) rank = greater;
 }
 
+// Target five CTAs per SM for D0 and four for decode. The launcher checks actual residency.
 template <bool Indirect>
 __global__ __launch_bounds__(BLOCK, 5) void trie_prefill(const __grid_constant__ TriePrefillParams<Indirect> p) {
   __shared__ TrieScratch<true> s;
@@ -83,7 +85,7 @@ __global__ __launch_bounds__(BLOCK, 5) void trie_prefill(const __grid_constant__
       winners[i] = pack(key, code);
     } else {
       keys[i] = pack(key, code);
-      add_hist(s.hist, key >> 21);
+      add_hist(s.hist, first_digit(key));
     }
   }
 
@@ -234,7 +236,7 @@ SGL_DEVICE void decode_team(const TrieDecodeParams<Indirect>& p, int32_t group, 
       // The dense and CSR references both rank a C-wide masked row.
       keys[pos + i] = pack(key, row * c + code);
       raw[pos + i] = value;
-      add_hist(s.hist, key >> 21);
+      add_hist(s.hist, first_digit(key));
     }
     __syncthreads();
   }
