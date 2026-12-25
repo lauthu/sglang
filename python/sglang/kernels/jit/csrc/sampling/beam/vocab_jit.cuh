@@ -3,12 +3,23 @@
 
 #include "launch.cuh"
 #include "vocab.cuh"
+#include <algorithm>
 
 namespace sglang::beam {
 template <class T, bool First, int Vec, bool Partial, bool Table>
-struct Vocab : Cooperative<vocab_kernel<T, First, Vec, Partial, Table>> {
+struct Vocab {
+  template <bool ParallelKV>
+  using Launcher = Cooperative<vocab_kernel<T, First, Vec, Partial, Table, ParallelKV>>;
+
+  static int32_t capacity(int32_t device) {
+    // Both decode variants use the same prepared grid. Query residency before capture.
+    const int32_t blocks = Launcher<false>::capacity(device);
+    if constexpr (!First) return std::min(blocks, Launcher<true>::capacity(device));
+    return blocks;
+  }
+
   // Python admits 8192 < V < 2^30 and at most BINS candidates (2W with active stops).
-  // Decode uses W <= 256 and W * V < 2^31 for flat IDs, even with a padded pitch.
+  // Decode requires W * V < 2^31 for flat IDs, even with a padded pitch.
   static void
   run(Tensor logits,
       Tensor tokens,
@@ -48,7 +59,13 @@ struct Vocab : Cooperative<vocab_kernel<T, First, Vec, Partial, Table>> {
     p.kv_len = old_kv.has_value() ? static_cast<int32_t>(old_kv.value().size(1)) : 0;
     p.old_kv = optional_ptr<int32_t>(old_kv);
     p.new_kv = optional_ptr<int32_t>(new_kv);
-    Vocab::launch(p, logits.device(), blocks, groups);
+    // Keep the serial stop router from copying a full warp or more of KV per survivor.
+    if constexpr (!First) {
+      if (p.counts && p.kv_len >= static_cast<int32_t>(device::kWarpSize)) {
+        return Launcher<true>::launch(p, logits.device(), blocks, groups);
+      }
+    }
+    Launcher<false>::launch(p, logits.device(), blocks, groups);
   }
 };
 }  // namespace sglang::beam

@@ -39,7 +39,17 @@ SGL_DEVICE const T* vocab_row(const Params& p, const Group& g, int32_t row) {
   return static_cast<const T*>(p.logits) + physical * p.logit_pitch;
 }
 
-template <typename Params, typename Group>
+template <int Lanes, typename Params, typename Group>
+SGL_DEVICE void copy_vocab_kv(const Params& p, const Group& g, int32_t pos, int32_t parent, int32_t lane) {
+  auto* dest = g.table + g.kv_rows[pos] * p.kv_pitch;
+  for (int32_t j = lane; j < p.kv_len; j += Lanes) {
+    const int32_t slot = p.old_kv[(g.offset + parent) * p.kv_len + j];
+    p.new_kv[(g.offset + pos) * p.kv_len + j] = slot;
+    dest[j] = slot;
+  }
+}
+
+template <bool ParallelKV, typename Params, typename Group>
 SGL_DEVICE void write_vocab(const Params& p, const Group& g, int32_t pos, uint64_t key) {
   const int32_t flat = key ? static_cast<int32_t>(~static_cast<uint32_t>(key)) : 0;
   const int32_t parent = flat / p.vocab_size;
@@ -47,14 +57,8 @@ SGL_DEVICE void write_vocab(const Params& p, const Group& g, int32_t pos, uint64
   p.tokens[dst] = flat % p.vocab_size;
   p.parents[dst] = parent;
   p.scores[dst] = key ? vocab_value(key) : 0.f;
-  if (pos < g.width && p.kv_len > 0) {
-    // Empty survivor slots inherit row zero, just like the padded parent IDs.
-    auto* dest = g.table + g.kv_rows[pos] * p.kv_pitch;
-    for (int32_t j = 0; j < p.kv_len; ++j) {
-      const int32_t slot = p.old_kv[(g.offset + parent) * p.kv_len + j];
-      p.new_kv[dst * p.kv_len + j] = slot;
-      dest[j] = slot;
-    }
+  if (!ParallelKV && pos < g.width && p.kv_len > 0) {
+    copy_vocab_kv<1>(p, g, pos, parent, 0);
   }
 }
 
@@ -72,7 +76,7 @@ SGL_DEVICE bool is_stop(const int64_t* stops, int32_t count, int32_t token) {
 }
 
 // Stable partition through the W-th survivor. The remaining ranked keys are ignored.
-template <typename Params, typename Group>
+template <bool ParallelKV, typename Params, typename Group>
 SGL_DEVICE void route_stops(const Params& p, const Group& g, const uint64_t* keys, int32_t* aux, int32_t limit) {
   const int32_t t = threadIdx.x;
   const int32_t lane = device::get_lane_id();
@@ -98,16 +102,16 @@ SGL_DEVICE void route_stops(const Params& p, const Group& g, const uint64_t* key
       survivors += aux[i];
     }
     if (valid && before < width) {
-      write_vocab(p, g, eos ? fin_base + pos - before : before, key);
+      write_vocab<ParallelKV>(p, g, eos ? fin_base + pos - before : before, key);
       if (!eos && before + 1 == width) aux[WARPS_PER_CTA] = pos + 1 - width;
     }
     __syncthreads();
   }
   const int32_t finished = survivors >= width ? aux[WARPS_PER_CTA] : 2 * width - survivors;
   for (int32_t i = survivors + t; i < width; i += BLOCK)
-    write_vocab(p, g, i, 0);
+    write_vocab<ParallelKV>(p, g, i, 0);
   for (int32_t i = finished + t; i < 2 * width; i += BLOCK)
-    write_vocab(p, g, fin_base + i, 0);
+    write_vocab<ParallelKV>(p, g, fin_base + i, 0);
   if (t == 0) {
     p.counts[blockIdx.y] = min(survivors, width);
     p.counts[blockIdx.y + gridDim.y] = finished;
@@ -116,7 +120,7 @@ SGL_DEVICE void route_stops(const Params& p, const Group& g, const uint64_t* key
 
 // Each grid row handles one request. Target two CTAs per SM to leave registers for native_norm.
 // The two radix rounds reuse candidate storage but keep separate histograms to avoid an extra barrier.
-template <typename T, bool First, int Vec, bool Partial, bool Table>
+template <typename T, bool First, int Vec, bool Partial, bool Table, bool ParallelKV>
 __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__ VocabParams<Table> p) {
   __shared__ int32_t hist[BINS];
   __shared__ int32_t aux[AUX_SIZE];
@@ -218,16 +222,23 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
         // Normalize after ranking so large priors cannot round distinct logits into ties.
         key = raw_key(vocab_score(vocab_value(key), norms[0], g.prior[0]), key);
       }
-      if (p.counts) {
+      if (ParallelKV || p.counts) {
         keys[rank] = key;
       } else {
-        write_vocab(p, g, rank, key);
+        write_vocab<false>(p, g, rank, key);
       }
     }
   }
-  if (p.counts) {
-    segment_sync(state, phase);
-    if (block == 0) route_stops(p, g, keys, aux, target);
+  if (ParallelKV || p.counts) {
+    phase = segment_sync(state, phase);
+    if (block == 0) route_stops<ParallelKV>(p, g, keys, aux, target);
+    if constexpr (ParallelKV) {
+      // Publish all W parent IDs, including the padded slots that inherit row zero.
+      segment_sync(state, phase);
+      for (int32_t i = first / device::kWarpSize; i < width; i += stride / device::kWarpSize) {
+        copy_vocab_kv<device::kWarpSize>(p, g, i, static_cast<int32_t>(p.parents[g.offset + i]), lane);
+      }
+    }
   }
 }
 

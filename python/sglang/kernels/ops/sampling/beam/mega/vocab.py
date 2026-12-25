@@ -11,7 +11,6 @@ from sglang.kernels.ops.sampling.beam.common import (
     INLINE_GROUPS,
     MAX_BEAM_WIDTH,
     MAX_KV_REMAP_LEN,
-    MAX_VOCAB_DECODE_WIDTH,
     NATIVE_STEP,
     SMALL_TOPK_LIMIT,
     VECTOR_BYTES,
@@ -95,7 +94,7 @@ def try_select_vocab(
     """Select from 16-byte aligned [R,V] logits with 8192 < V < 2**30.
 
     Prefill takes contiguous FP32/BF16/FP16 rows and W=2..2048 (serving W>32).
-    Decode takes adjacent FP32/BF16 views, possibly padded, with W=33..256,
+    Decode takes adjacent FP32/BF16 views, possibly padded, with W=33..2048,
     W*V < 2**31 and at most 256 KV slots to remap per beam. Nonfinal steps
     with stops need 2W <= 2048. Each request needs at least one resident CTA.
     """
@@ -122,7 +121,6 @@ def _select_vocab(
     groups = len(beam_widths)
     dynamic = groups > INLINE_GROUPS
     module = _prepared_kernel(logits, first_step, dynamic)
-    # EOS routing uses one CTA per group. Limit its serial KV loop.
     if (
         module is None
         or not 1 <= groups <= module.capacity
@@ -144,9 +142,7 @@ def _select_vocab(
         native=True,
         stop_token_ids=stop_token_ids,
         kv_len=0 if final else kv_len,
-        limits=(2, MAX_BEAM_WIDTH)
-        if first_step
-        else (SMALL_TOPK_LIMIT + 1, MAX_VOCAB_DECODE_WIDTH),
+        limits=(2 if first_step else SMALL_TOPK_LIMIT + 1, MAX_BEAM_WIDTH),
         **inputs,
     )
     if packed is None:

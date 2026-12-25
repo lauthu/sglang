@@ -257,6 +257,8 @@ class TestMegaBeamVocab(CustomTestCase):
             (16385, 512, 512, True),
             (32001, 37, 74, False),
             (151936, 256, 256, False),
+            (16384, 1024, 2048, False),
+            (151936, 2048, 2048, False),
         ):
             words = vocab_workspace_words(
                 num_tiles(vocab),
@@ -288,6 +290,7 @@ class TestMegaBeamVocab(CustomTestCase):
         vocab=151936,
         dtype=torch.bfloat16,
         padded=False,
+        kv_len=5,
     ):
         gen = torch.Generator(device="cuda").manual_seed(1218)
         w = sum(widths)
@@ -319,8 +322,9 @@ class TestMegaBeamVocab(CustomTestCase):
         elif len(stops[0]) == 1:
             cum[0] = -torch.inf
         self.assertTrue(prepare_native_decode(logits.device, logits.dtype, vocab))
-        table = torch.arange((w + 3) * 13, device="cuda", dtype=torch.int32).view(
-            -1, 13
+        kv_pitch = kv_len + 8
+        table = torch.arange((w + 3) * kv_pitch, device="cuda", dtype=torch.int32).view(
+            -1, kv_pitch
         )
         before, reference = table.clone(), table.clone()
         common = {
@@ -336,7 +340,7 @@ class TestMegaBeamVocab(CustomTestCase):
             "final": final,
             "kv_rows": torch.randperm(w, device="cuda", generator=gen) + 1,
             "kv_starts": [(i + 3) % 9 for i in range(len(widths))],
-            "kv_len": 5,
+            "kv_len": kv_len,
         }
         expected = reference_vocab(**common, req_to_token=reference)
         args = dict(**common, req_to_token=table)
@@ -617,9 +621,9 @@ class TestMegaBeamVocab(CustomTestCase):
                     self.assertTrue(torch.equal(got.cum_logprobs[rows], scores))
 
     def test_decode_rejects_unsupported_widths(self):
-        logits = torch.zeros((257, 32000), dtype=torch.bfloat16, device="cuda")
-        self.assertTrue(prepare_native_decode(logits.device, logits.dtype, 32000))
-        for width in (32, 257):
+        logits = torch.zeros((2049, 16384), dtype=torch.bfloat16, device="cuda")
+        self.assertTrue(prepare_native_decode(logits.device, logits.dtype, 16384))
+        for width, stops in ((32, []), (2049, []), (1025, [7])):
             self.assertIsNone(
                 try_select_vocab(
                     leader_logits=logits[:1],
@@ -628,8 +632,20 @@ class TestMegaBeamVocab(CustomTestCase):
                     tail_starts=[0],
                     beam_widths=[width],
                     cum_logprobs=torch.zeros(width, device="cuda"),
+                    stop_token_ids=[
+                        torch.tensor(stops, dtype=torch.int64, device="cuda")
+                    ],
                 )
             )
+
+    def test_decode_full_candidate_capacity(self):
+        # Each group needs 2048 candidates. Only the first doubles its width
+        # for EOS, even though both groups share the same output buffers.
+        self._check_decode_graph([1024, 2048], [[7], []], vocab=16384)
+        # The final step ignores stops even when 2W would overflow.
+        self._check_decode_graph(
+            [1025], [[7]], final=True, dtype=torch.float32, vocab=16384
+        )
 
     def test_decode_dynamic_vocabulary(self):
         # EOS expands 2W tiles. At T=250 the token keys outgrow the tile keys.
@@ -641,9 +657,12 @@ class TestMegaBeamVocab(CustomTestCase):
     def test_decode_eos_crosses_warp_and_cta_boundaries(self):
         # W-1 stop tokens precede the W-th survivor in the second 256 ranks.
         self._check_decode_graph([256], [[7]])
+        # Exercise the full survivor window and the longest allowed KV remap.
+        self._check_decode_graph([1024], [[7]], vocab=8193, kv_len=256)
 
     def test_decode_no_survivors_pads_from_first_parent(self):
-        got = self._check_decode_graph([37], [[7, 151935]])
+        # Every padded slot must copy the last partial warp of KV entries too.
+        got = self._check_decode_graph([37], [[7, 151935]], kv_len=33)
         self.assertEqual(got.num_survivors.item(), 0)
         self.assertEqual(got.num_finished.item(), 74)
 

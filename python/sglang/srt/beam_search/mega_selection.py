@@ -28,7 +28,6 @@ from sglang.kernels.ops.sampling.beam.common import (
     MAX_DECODE_CODES,
     MAX_KV_REMAP_LEN,
     MAX_ROOT_CODES,
-    MAX_VOCAB_DECODE_WIDTH,
     SMALL_TOPK_LIMIT,
     TRIE_DECODE_STEPS,
     BeamProjection,
@@ -322,9 +321,9 @@ class MegaBeamSelector(_SegmentedSelector):
 
 
 class MegaVocabBeamSelector(_SegmentedSelector):
-    """Serve W=33..2048 for prefill and W=33..256 for decode, with W*V < 2**31.
+    """Serve W=33..2048 for prefill and decode, with W*V < 2**31.
 
-    Nonfinal prefill with stop tokens needs space for 2W candidates.
+    Nonfinal steps with stop tokens need space for 2W candidates.
     """
 
     def __init__(self, vocab_size: int) -> None:
@@ -345,7 +344,7 @@ class MegaVocabBeamSelector(_SegmentedSelector):
             device, torch.float32, self._vocab_size
         )
         width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-        if width is not None and not SMALL_TOPK_LIMIT < width <= MAX_VOCAB_DECODE_WIDTH:
+        if width is not None and not SMALL_TOPK_LIMIT < width <= self._width_limit:
             return
         # A batch may decline shared context, in which case logits are FP32.
         shared = envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
@@ -358,20 +357,19 @@ class MegaVocabBeamSelector(_SegmentedSelector):
         width = group.beam_width
         if not SMALL_TOPK_LIMIT < width <= self._width_limit:
             return False
+        # Reject oversized 2W requests before grouping them with eligible rows.
+        if (
+            width > MAX_BEAM_WIDTH // 2
+            and group.stop_token_ids.numel()
+            and not group.next_step_is_final()
+        ):
+            return False
         if group.num_generated:
-            return bool(self._native_dtypes) and width <= MAX_VOCAB_DECODE_WIDTH
+            return bool(self._native_dtypes)
         return 2 * width <= self._vocab_size
 
     def can_fuse_prefill(self, group: BeamGroup) -> bool:
-        return (
-            self._prefill_ready
-            and self.can_select(group)
-            and (
-                group.beam_width <= MAX_BEAM_WIDTH // 2
-                or group.next_step_is_final()
-                or group.stop_token_ids.numel() == 0
-            )
-        )
+        return self._prefill_ready and self.can_select(group)
 
     def try_select(self, step, groups, **inputs) -> CuteVocabSelection | None:
         from sglang.kernels.ops.sampling.beam.mega.vocab import _select_vocab

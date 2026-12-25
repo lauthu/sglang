@@ -62,11 +62,11 @@ Incompatible layouts or insufficient workspace can trigger fallback before launc
 | Trie D0 | [Root selection](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) from contiguous FP32 full logits. `33 <= W <= 2048`, `33 <= C <= 16384`, `2048 <= V <= 2^21`. | [Constrained row Top-K](../../python/sglang/srt/beam_search/trie_constraint.py) and ordinary selection. Spawn members after choosing A. |
 | Dense trie D1, full projection | [Fused K1](../../python/sglang/kernels/ops/gemm/beam/trie_head_projection.py), persistent K2 and one remapped KV slot per parent. `33 <= W <= 2048`, `33 <= C <= 8192`. | Compact SID logits with merged normalizers or full logits. Select and remap KV per request. |
 | Final trie D2 | Same decode limits as full D1. [Dense children or CSR index](../../python/sglang/kernels/ops/sampling/beam/trie_metadata.py), full K1 and final K2 without KV remap. | Ordinary dense or CSR constrained selection and final Top-W. |
-| No trie, prefill | Fast vocabulary selection enabled, [contiguous FP32 logits](../../python/sglang/kernels/ops/sampling/beam/mega/vocab.py), `8192 < V < 2^30`, `33 <= W <= 2048`, `2W <= V`, `W * V < 2^31`. Nonfinal stops require `W <= 1024`. | Full logits, row normalization, Top-K and [joint selection](../../python/sglang/srt/beam_search/joint_select.py). |
-| No trie, decode | Same fast vocabulary setting and index bounds, `33 <= W <= 256`, up to 256 remapped KV slots. [Native K2](../../python/sglang/kernels/jit/csrc/sampling/beam/vocab.cuh) accepts FP32 or supported shared-context BF16 logits, including padded row strides. | Ordinary selection on the model's output dtype. |
+| No trie, prefill | Fast vocabulary selection enabled, [contiguous FP32 logits](../../python/sglang/kernels/ops/sampling/beam/mega/vocab.py), `8192 < V < 2^30`, `33 <= W <= 2048`, `2W <= V`, `W * V < 2^31`. | Full logits, row normalization, Top-K and [joint selection](../../python/sglang/srt/beam_search/joint_select.py). |
+| No trie, decode | Same fast vocabulary setting, width and index bounds as prefill. Up to 256 remapped KV slots per beam. [Native K2](../../python/sglang/kernels/jit/csrc/sampling/beam/vocab.cuh) accepts FP32 or supported shared-context BF16 logits, including padded row strides. | Ordinary selection on the model's output dtype. |
 
 On [nonfinal vocabulary steps with stops](../../test/registered/kernels/ops/sampling/test_mega_beam_vocab.py),
-K2 selects up to `2W` candidates and separates finished beams from survivors.
+K2 selects `2W` candidates and separates finished beams from survivors. Both prefill and decode require `W <= 1024` on these steps.
 Otherwise it selects `W`. Final steps skip KV writes.
 
 ## Follow one SID request

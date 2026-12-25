@@ -277,15 +277,21 @@ class TestMegaSelection(CustomTestCase):
         with envs.SGLANG_ENABLE_BEAM_MEGA_SELECTION.override(False):
             trie = MegaBeamSelector(_make_trie(sparse_level2=True))
             vocab = MegaVocabBeamSelector(151936)
-        group = SimpleNamespace(num_generated=1, beam_width=256)
+            large_vocab = MegaVocabBeamSelector(1 << 20)
+        group = SimpleNamespace(
+            num_generated=1,
+            beam_width=256,
+            stop_token_ids=torch.empty(0, dtype=torch.int64, device="cuda"),
+            next_step_is_final=lambda: False,
+        )
         self.assertFalse(trie.can_select(group))
         trie._metadata_by_depth[1] = object()
         vocab._native_dtypes.add(torch.float32)
         for depth, width, trie_ok, vocab_ok in (
             (1, 32, False, False),
             (1, 256, True, True),
-            (1, 257, True, False),
-            (1, 2048, True, False),
+            (1, 257, True, True),
+            (1, 2048, True, True),
             (1, 2049, False, False),
             (0, 32, False, False),
             (0, 2048, False, True),
@@ -295,14 +301,25 @@ class TestMegaSelection(CustomTestCase):
             self.assertEqual(vocab.can_select(group), vocab_ok, (depth, width))
         trie._metadata_by_depth[0] = object()
         self.assertTrue(trie.can_select(group))
-        group.stop_token_ids = torch.empty(0, dtype=torch.int64, device="cuda")
-        group.next_step_is_final = lambda: False
         vocab._prefill_ready = True
         self.assertTrue(vocab.can_fuse_prefill(group))
         group.stop_token_ids = torch.tensor([9], device="cuda")
         self.assertFalse(vocab.can_fuse_prefill(group))
         group.beam_width = 1024
         self.assertTrue(vocab.can_fuse_prefill(group))
+        group.num_generated = 1
+        self.assertTrue(vocab.can_select(group))
+        group.beam_width = 1025
+        self.assertFalse(vocab.can_select(group))
+        group.next_step_is_final = lambda: True
+        self.assertTrue(vocab.can_select(group))
+
+        # The flat parent/token space must contain fewer than 2**31 entries.
+        large_vocab._native_dtypes.add(torch.float32)
+        group.beam_width = 2047
+        self.assertTrue(large_vocab.can_select(group))
+        group.beam_width = 2048
+        self.assertFalse(large_vocab.can_select(group))
 
     def test_trie_projection_preserves_parent_order(self):
         if torch.cuda.get_device_capability() != (12, 0):
@@ -437,7 +454,8 @@ class TestMegaSelection(CustomTestCase):
 
     def test_native_decode_uses_actual_dtype_and_declines_tile_stats(self):
         self._require_cooperative()
-        width, vocab = 64, 32000
+        # Fixed-width startup must warm decode beyond the old 256-beam limit.
+        width, vocab = 257, 32000
         self.enterContext(envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(width))
         # Shared attention is optional even when requested. Try both forward dtypes.
         for dtype in (torch.bfloat16, torch.float32):
