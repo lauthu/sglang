@@ -70,13 +70,19 @@ SGL_DEVICE float2 butterfly(float2 v) {
   return v;
 }
 
+// Keep the 256-thread tile assignment and warp butterfly identical for
+// standalone merge, single-row decode and grouped decode.
+SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ stats, int tiles) {
+  float2 v{-CUDART_INF_F, 0.f};
+  for (int i = threadIdx.x; i < tiles; i += BLOCK)
+    v = merge_pair(v, stats[i]);
+  return butterfly<32>(v);
+}
+
 // Both the standalone merge and D1/D2 consume the same packed K1 partials.
 SGL_DEVICE float2 reduce_row(const float2* __restrict__ stats, int tiles, float* warp) {
   const int t = threadIdx.x;
-  float2 v{-CUDART_INF_F, 0.f};
-  for (int i = t; i < tiles; i += BLOCK)
-    v = merge_pair(v, stats[i]);
-  v = butterfly<32>(v);
+  float2 v = row_warp_partial(stats, tiles);
   if (t % 32 == 0) {
     warp[2 * (t / 32)] = v.x;
     warp[2 * (t / 32) + 1] = v.y;

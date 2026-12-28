@@ -45,16 +45,18 @@ SGL_DEVICE void copy_vocab_kv(const Params& p, const Group& g, int32_t pos, int3
   }
 }
 
-template <bool ParallelKV, typename Params, typename Group>
-SGL_DEVICE void write_vocab(const Params& p, const Group& g, int32_t pos, uint64_t key) {
+template <bool ParallelKV, int Lanes = 1, typename Params, typename Group>
+SGL_DEVICE void write_vocab(const Params& p, const Group& g, int32_t pos, uint64_t key, int32_t lane = 0) {
   const int32_t flat = key ? static_cast<int32_t>(~static_cast<uint32_t>(key)) : 0;
   const int32_t parent = flat / p.vocab_size;
-  const int64_t dst = g.offset + pos;
-  p.tokens[dst] = flat % p.vocab_size;
-  p.parents[dst] = parent;
-  p.scores[dst] = key ? vocab_value(key) : 0.f;
+  if (lane == 0) {
+    const int64_t dst = g.offset + pos;
+    p.tokens[dst] = flat % p.vocab_size;
+    p.parents[dst] = parent;
+    p.scores[dst] = key ? vocab_value(key) : 0.f;
+  }
   if (!ParallelKV && pos < g.width && p.kv_len > 0) {
-    copy_vocab_kv<1>(p, g, pos, parent, 0);
+    copy_vocab_kv<Lanes>(p, g, pos, parent, lane);
   }
 }
 
@@ -212,6 +214,13 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
       state, winners, keys, raw, raw_winners, hist, aux, tile_target * VOCAB_TILE, target, phase, vocab);
   for (int32_t i = first / 32; i < ntokens; i += stride / 32) {
     const int32_t rank = winner_rank<!First>(winners, ntokens, i, raw_winners, vocab);
+    if constexpr (!First && !ParallelKV) {
+      // The whole warp knows the rank. Mixed batches still route every request through counts.
+      if (!p.counts) {
+        if (rank < target) write_vocab<false, device::kWarpSize>(p, g, rank, winners[i], lane);
+        continue;
+      }
+    }
     if (lane == 0 && rank < target) {
       uint64_t key = winners[i];
       if constexpr (First) {

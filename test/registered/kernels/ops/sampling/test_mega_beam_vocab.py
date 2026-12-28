@@ -670,6 +670,17 @@ class TestMegaBeamVocab(CustomTestCase):
     def test_decode_ignored_eos_and_tie_order(self):
         self._check_decode_graph([64], [[]], tied=True)
 
+    def test_decode_winner_warp_kv(self):
+        # Ties make every winner in the first request reuse the same parent.
+        # The second request has a nonzero offset and a different KV start.
+        for kv_len in (33, 256):
+            with self.subTest(kv_len=kv_len):
+                self._check_decode_graph(
+                    [256, 37], [[], []], vocab=16384, tied=True, kv_len=kv_len
+                )
+        # A stop in just one request routes both through the survivor counts.
+        self._check_decode_graph([33, 37], [[], [7]], vocab=16384, kv_len=32)
+
     def test_decode_final_step_ignores_stops_and_preserves_kv(self):
         self._check_decode_graph([256], [[7, 151935]], final=True)
 

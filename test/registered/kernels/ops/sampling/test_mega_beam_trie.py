@@ -543,6 +543,21 @@ class TestMegaBeamTrie(CustomTestCase):
     def test_batched_equal_widths(self):
         self._check(1, [64] * 8, 256)
 
+    def test_decode_partial_row_groups(self):
+        # Force two groups of eight rows and a partial group on each CTA.
+        # Padding for parent zero competes with real children on tied replays.
+        device = torch.device("cuda", torch.cuda.current_device())
+        modules = mega_trie._trie_module.modules
+        for depth, sparse in ((1, False), (2, False), (2, True)):
+            with self.subTest(depth=depth, sparse=sparse):
+                key = (device, depth, sparse, False)
+                kernel = mega_trie._trie_module(device, depth, sparse)
+                self.assertIsNotNone(kernel)
+                with patch.dict(modules, {key: kernel._replace(capacity=2 * 13)}):
+                    self._check(
+                        depth, [239] * 2, 256, sparse=sparse, subset=True, tiles=257
+                    )
+
     def test_batched_mixed_widths(self):
         # Exercise widths both above and below the maximum degree of 32.
         self._check(1, [19, 20, 128, 19], 256, subset=True)

@@ -14,6 +14,7 @@ struct Trie {
       return trie_decode<(Depth == 2), Sparse, Table>;
   }();
   using Launcher = Cooperative<kernel>;
+  using Grouped = Cooperative<trie_decode<(Depth == 2), Sparse, false, true>>;
   static int32_t capacity(int32_t device) {
     const int resident = Launcher::capacity(device);
     if constexpr (Depth == 0) {
@@ -22,6 +23,8 @@ struct Trie {
       const int reference_per_sm = Table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
       return std::min(resident, reference_per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
     }
+    // The grid is prepared before the width and degree are known.
+    if constexpr (Depth > 0 && !Table) return std::min(resident, Grouped::capacity(device));
     return resident;
   }
 
@@ -86,6 +89,14 @@ struct Trie {
       p.key_stride = layout.key_stride;
       p.raw = reinterpret_cast<uint32_t*>(base + layout.extra);
       p.raw_winners = p.raw + (layout.extra - layout.keys);
+      if constexpr (!Table) {
+        // Inline teams have equal widths. Group rows only when CTAs have
+        // multiple parents, at most two warp loads each, and only row 0 pads.
+        const int64_t width = p.records[0].width;
+        if (width > blocks && width <= codes && max_degree <= width && max_degree <= 64) {
+          return Grouped::launch(p, logits.device(), blocks, groups);
+        }
+      }
     }
     Launcher::launch(p, logits.device(), blocks, Table && Depth > 0 ? 1 : groups);
   }

@@ -180,7 +180,34 @@ SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t start, int32_t 
   return lo + j;
 }
 
-template <bool Final, bool Sparse, bool Indirect>
+// Reduce up to eight parents with one CTA barrier. Each warp finishes
+// one row and consumes its own result. Only lane zero has the reference
+// butterfly order because merge_pair rounds its two operands differently.
+SGL_DEVICE float2
+reduce_trie_rows(const TrieDecodeParams<false>& p, const TrieDecodeGroup& g, int32_t base, int32_t step) {
+  __shared__ float2 partial[WARPS_PER_CTA][WARPS_PER_CTA];
+  const int32_t lane = device::get_lane_id();
+  const int32_t warp = threadIdx.x / 32;
+#pragma unroll 1
+  for (int32_t j = 0, row = base; j < WARPS_PER_CTA && row < g.width; ++j, row += step) {
+    const int32_t src = static_cast<int32_t>(row == 0 ? g.leader : g.tail + row - 1);
+    const float2 v = row_warp_partial(p.stats + src * p.tiles_per_row, p.tiles_per_row);
+    if (lane == 0) partial[j][warp] = v;
+  }
+  __syncthreads();
+
+  float2 v{-CUDART_INF_F, 0.f};
+  if (base + warp * step < g.width) {
+    if (lane < WARPS_PER_CTA) v = partial[warp][lane];
+    v = butterfly<WARPS_PER_CTA>(v);
+    v.x = __shfl_sync(0xffffffff, v.x, 0);
+    v.y = __shfl_sync(0xffffffff, v.y, 0);
+    v.y = v.x == -CUDART_INF_F ? 0.f : log_fast(v.y);
+  }
+  return v;
+}
+
+template <bool Final, bool Sparse, bool Indirect, bool MultiRow = false>
 SGL_DEVICE void decode_team(const TrieDecodeParams<Indirect>& p, int32_t group, Team team) {
   __shared__ TrieScratch<Indirect> s;
   const auto& g = p.group(group);
@@ -200,27 +227,64 @@ SGL_DEVICE void decode_team(const TrieDecodeParams<Indirect>& p, int32_t group, 
   const int32_t stride = team.blocks * BLOCK;
   if constexpr (!Indirect) {
     for (int32_t i = first; i < STATE_SIZE; i += stride)
-      state[i] = 0;
+      state[i] = MultiRow && i == 0 ? width : 0;
   }
   reset_hist(s.hist);
   if constexpr (!Indirect) segment_sync(state, 0);
 
-  // Each CTA scores a full parent row. Snapshot D1 KV before any winner can overwrite it.
-  for (int32_t row = team.bx; row < width; row += team.blocks) {
-    const int32_t src = static_cast<int32_t>(row == 0 ? g.leader : g.tail + row - 1);
-    const int32_t parent = trie_parent<Final, Sparse>(g.prefix, row, c, p.rank);
-    const int32_t start = p.ptr[parent];
-    const int32_t degree = p.ptr[parent + 1] - start;
-    // Later padding loses on (score, -flat) to the first ceil(width / lower) rows.
-    const int32_t count = row * lower < width ? max(degree, lower) : degree;
-    const float prior = g.prior[row];
-    if (t == 0) {
-      s.base = atomicAdd(state, count);
-      if constexpr (!Final) p.old_kv[offset + row] = p.req_to_token[g.kv_rows[row] * p.kv_pitch + g.kv_start];
+  // Grouped decode has max_degree <= width <= C. Reserve [0, width)
+  // for parent zero during initialization and share its padding across
+  // the team so a single warp never has to fill the entire beam.
+  if constexpr (MultiRow) {
+    static_assert(!Indirect);
+    for (int32_t i = first; i < width; i += stride) {
+      const int32_t parent = trie_parent<Final, Sparse>(g.prefix, 0, c, p.rank);
+      const int32_t start = p.ptr[parent];
+      const int32_t degree = p.ptr[parent + 1] - start;
+      if (i >= degree) {
+        keys[i] = pack(neg, padding_code(p.children, start, degree, i - degree));
+        raw[i] = neg;
+        add_hist(s.hist, first_digit(neg));
+      }
     }
-    const float2 norm = reduce_row(p.stats + src * p.tiles_per_row, p.tiles_per_row, s.warp);
-    const int32_t pos = s.base;
-    for (int32_t i = t; i < count; i += BLOCK) {
+  }
+
+  constexpr int rows = MultiRow ? WARPS_PER_CTA : 1;
+  constexpr int threads = BLOCK / rows;
+  const int32_t slot = MultiRow ? t / threads : 0;
+  const int32_t index = MultiRow ? t % threads : t;
+  for (int32_t base = team.bx; base < width; base += team.blocks * rows) {
+    const int32_t row = base + slot * team.blocks;
+    int32_t src = 0, start = 0, degree = 0, count = 0, pos = 0;
+    float prior = 0.f;
+    if (!MultiRow || row < width) {
+      src = static_cast<int32_t>(row == 0 ? g.leader : g.tail + row - 1);
+      const int32_t parent = trie_parent<Final, Sparse>(g.prefix, row, c, p.rank);
+      start = p.ptr[parent];
+      degree = p.ptr[parent + 1] - start;
+      // Later padding loses on (score, -flat) to the first ceil(width / lower) rows.
+      count = !MultiRow && row * lower < width ? max(degree, lower) : degree;
+      prior = g.prior[row];
+      if (index == 0) {
+        if constexpr (MultiRow) {
+          if (row != 0) pos = atomicAdd(state, count);
+        } else {
+          s.base = atomicAdd(state, count);
+        }
+        // Snapshot D1 KV before any winner can overwrite it.
+        if constexpr (!Final) p.old_kv[offset + row] = p.req_to_token[g.kv_rows[row] * p.kv_pitch + g.kv_start];
+      }
+    }
+    // Incomplete groups must still participate in every first-level reduction.
+    float2 norm;
+    if constexpr (MultiRow) {
+      norm = reduce_trie_rows(p, g, base, team.blocks);
+      pos = __shfl_sync(0xffffffff, pos, 0);
+    } else {
+      norm = reduce_row(p.stats + src * p.tiles_per_row, p.tiles_per_row, s.warp);
+      pos = s.base;
+    }
+    for (int32_t i = index; i < count; i += threads) {
       uint32_t key = neg, value = neg;
       int32_t code;
       if (i < degree) {
@@ -277,11 +341,11 @@ SGL_DEVICE void decode_team(const TrieDecodeParams<Indirect>& p, int32_t group, 
   }
 }
 
-template <bool Final, bool Sparse, bool Indirect>
+template <bool Final, bool Sparse, bool Indirect, bool MultiRow = false>
 __global__ __launch_bounds__(BLOCK, 4) void trie_decode(const __grid_constant__ TrieDecodeParams<Indirect> p) {
   static_assert(!Sparse || Final);
   if constexpr (!Indirect) {
-    decode_team<Final, Sparse>(p, blockIdx.y, Team{});
+    decode_team<Final, Sparse, false, MultiRow>(p, blockIdx.y, Team{});
   } else {
     // Descriptor-backed teams have variable CTA counts. The last boundary is the grid size.
     const int32_t capacity = gridDim.x;
