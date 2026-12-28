@@ -24,7 +24,6 @@ from sglang.kernels.ops.sampling.beam.common import (
     group_tensors,
     projection_pair,
     trie_workspace_words,
-    upload_records,
     valid,
 )
 from sglang.kernels.ops.sampling.beam.trie_metadata import (
@@ -37,20 +36,11 @@ _MIN_DECODE_CTAS = 64
 _MAX_TILES_PER_ROW = num_tiles(2**31 - 1)
 
 
-def _decode_kernel(device, final, sparse, indirect):
+@KernelVariants
+def _trie_module(device, depth, sparse, indirect):
     from sglang.kernels.ops.sampling.beam.mega.jit import trie_kernel
 
-    return trie_kernel(device, 2 if final else 1, sparse, indirect)
-
-
-def _prefill_kernel(device, indirect):
-    from sglang.kernels.ops.sampling.beam.mega.jit import trie_kernel
-
-    return trie_kernel(device, 0, False, indirect)
-
-
-_trie_module = KernelVariants(_decode_kernel)
-_trie_prefill_module = KernelVariants(_prefill_kernel)
+    return trie_kernel(device, depth, sparse, indirect)
 
 
 def prepare_trie_decode(device: torch.device, *, final: bool, sparse: bool) -> bool:
@@ -76,17 +66,15 @@ def prepare_trie_selector(
     """
     if depth not in (0, 1, 2) or (sparse and depth != 2):
         return False
-    if depth:
-        return _trie_module.prepare(
-            current_device(device), depth == 2, sparse, allow_table_only=True
-        )
-    if (
+    if depth == 0 and (
         not isinstance(device, torch.device)
         or not isinstance(vocab_size, int)
         or not _MIN_ROOT_VOCAB <= vocab_size <= _MAX_ROOT_VOCAB
     ):
         return False
-    return _trie_prefill_module.prepare(current_device(device))
+    return _trie_module.prepare(
+        current_device(device), depth, sparse, allow_table_only=depth > 0
+    )
 
 
 def _team_offsets(widths: Sequence[int], capacity: int) -> Sequence[int]:
@@ -129,7 +117,6 @@ def _launch_trie(
     launched = packed.launch(
         module,
         blocks,
-        upload_records,
         stats,
         metadata.ptr,
         metadata.children,
@@ -166,8 +153,8 @@ def _try_select_prefill(metadata, packed, token_start, final):
         or vocab_size < token_start + c
     ):
         return None
-    module = _trie_prefill_module(
-        device, indirect=groups > INLINE_GROUPS, prepared_only=True
+    module = _trie_module(
+        device, 0, False, indirect=groups > INLINE_GROUPS, prepared_only=True
     )
     # Cover every root winner even if the vocabulary reduction needs fewer CTAs.
     per_cta = BLOCK // 8  # rank_root assigns eight lanes per winner.
@@ -290,11 +277,6 @@ def _select_trie(
         return None
     if metadata.source.device != device or not 0 <= token_start <= 2**31 - 1 - c:
         return None
-    # Equal teams can be represented by a rectangular grid. Inline records
-    # avoid a host-to-device copy when the argument buffer can hold them.
-    indirect = groups > INLINE_GROUPS or (
-        depth > 0 and groups > 1 and min(beam_widths) != max(beam_widths)
-    )
     stats = projection.tile_stats
     if depth == 0:
         if kv_len:
@@ -312,7 +294,6 @@ def _select_trie(
         beam_widths,
         first=depth == 0,
         limits=(2, MAX_BEAM_WIDTH),
-        dynamic=indirect,
         prefixes=prefixes,
         kv_len=kv_len,
         **inputs,
@@ -328,7 +309,11 @@ def _select_trie(
         or logits.size(0) * max(c, tiles_per_row) >= 2**31
     ):
         return None
-    spec = device, final, metadata.csr is not None
+    # Only equal-width teams fit a rectangular inline grid.
+    indirect = groups > INLINE_GROUPS or (
+        groups > 1 and min(beam_widths) != max(beam_widths)
+    )
+    spec = device, depth, metadata.csr is not None
     module = _trie_module(*spec, prepared_only=prepared_only, indirect=indirect)
     if not indirect and (module is None or module.capacity < groups):
         indirect = True

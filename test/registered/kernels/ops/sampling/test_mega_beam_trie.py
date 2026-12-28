@@ -99,7 +99,7 @@ class TestMegaBeamTrie(CustomTestCase):
             )
         )
         # Reject an oversized cooperative grid before touching output buffers.
-        with patch.object(mega_trie, "_trie_prefill_module") as lookup:
+        with patch.object(mega_trie, "_trie_module") as lookup:
             lookup.return_value.capacity = len(widths) - 1
             self.assertIsNone(try_select_trie(**candidate))
             lookup.return_value.launch.assert_not_called()
@@ -176,9 +176,9 @@ class TestMegaBeamTrie(CustomTestCase):
                 side_effect=RuntimeError("JIT failed"),
             ) as build,
         ):
-            self.assertIsNone(mega_trie._trie_module(device, True, False))
-            self.assertIsNone(mega_trie._trie_module(device, True, False))
-            build.assert_called_once_with(device, True, False, False)
+            self.assertIsNone(mega_trie._trie_module(device, 2, False))
+            self.assertIsNone(mega_trie._trie_module(device, 2, False))
+            build.assert_called_once_with(device, 2, False, False)
 
     def test_cold_capture_does_not_cache_a_decline(self):
         device = torch.device("cuda", torch.cuda.current_device())
@@ -188,14 +188,18 @@ class TestMegaBeamTrie(CustomTestCase):
             patch.object(torch.cuda, "is_current_stream_capturing") as capturing,
         ):
             capturing.return_value = True
-            self.assertIsNone(mega_trie._trie_module(device, True, False))
+            self.assertIsNone(mega_trie._trie_module(device, 2, False))
             build.assert_not_called()
             capturing.return_value = False
-            actual = mega_trie._trie_module(device, True, False)
+            actual = mega_trie._trie_module(device, 2, False)
             self.assertIs(actual, build.return_value)
+            for depth, sparse in ((0, False), (1, False), (2, True)):
+                self.assertIsNone(
+                    mega_trie._trie_module(device, depth, sparse, prepared_only=True)
+                )
             capturing.return_value = True
-            self.assertIs(mega_trie._trie_module(device, True, False), actual)
-            build.assert_called_once_with(device, True, False, False)
+            self.assertIs(mega_trie._trie_module(device, 2, False), actual)
+            build.assert_called_once_with(device, 2, False, False)
 
     def test_prepare_prefill(self):
         device = torch.device("cuda", torch.cuda.current_device())
@@ -210,8 +214,8 @@ class TestMegaBeamTrie(CustomTestCase):
         # the addition order, or reject a batch of wide requests outright.
         device = torch.device("cuda", torch.cuda.current_device())
         self.assertTrue(mega_trie.prepare_trie_selector(device, _FIXTURE_VOCAB))
-        table = mega_trie._trie_prefill_module(
-            device, indirect=True, prepared_only=True
+        table = mega_trie._trie_module(
+            device, 0, False, indirect=True, prepared_only=True
         )
         self.assertEqual(
             table.capacity,
@@ -589,7 +593,7 @@ class TestMegaBeamTrie(CustomTestCase):
 
     def test_uniform_decode_falls_back_to_table(self):
         device = torch.device("cuda", torch.cuda.current_device())
-        inline_key = (device, False, False, False)  # Dense D1, inline.
+        inline_key = (device, 1, False, False)  # Dense D1, inline.
         for inline in (None, Mock(capacity=1)):
             with (
                 self.subTest(inline=inline),

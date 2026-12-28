@@ -30,6 +30,7 @@ import cutlass.cute as cute
 import quack.layout_utils as layout_utils
 import torch
 from cutlass import Boolean, Float32, Int32, const_expr
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 from quack.epilogue.frontend import gemm_epilogue
@@ -43,7 +44,6 @@ from quack.epilogue.ops import (
 from quack.utils import f32x2_to_i64
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.gemm.beam.cute_utils import _asm
 from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_M, LM_HEAD_TILE_N, num_tiles
 
 # Preserve the validated SM120 launch order. QuACK 0.6.5 adds the grid
@@ -54,11 +54,14 @@ _SM120_POST_INIT_ATTRS = (("use_pdl", False),)
 @dsl_user_op
 def _round_bf16_scalar(x: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
-        _asm(
+        llvm.inline_asm(
             T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
             "{ .reg .b16 tmp; cvt.rn.bf16.f32 tmp, $1; cvt.f32.bf16 $0, tmp; }",
             "=f,f",
-            [Float32(x).ir_value(loc=loc, ip=ip)],
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )

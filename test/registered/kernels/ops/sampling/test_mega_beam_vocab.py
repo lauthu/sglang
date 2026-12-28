@@ -11,6 +11,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.gemm.beam.tiles import num_tiles
+from sglang.kernels.ops.sampling.beam import common
 from sglang.kernels.ops.sampling.beam.common import (
     BINS,
     BLOCK,
@@ -48,7 +49,7 @@ class TestVocabLaunchArguments(CustomTestCase):
         with (
             patch.object(mega_vocab, "_prepared_kernel") as lookup,
             patch.object(
-                mega_vocab, "upload_records", side_effect=torch.cuda.OutOfMemoryError
+                common, "upload_records", side_effect=torch.cuda.OutOfMemoryError
             ) as upload,
         ):
             module = lookup.return_value
@@ -65,10 +66,10 @@ class TestVocabLaunchArguments(CustomTestCase):
         with patch.object(torch, "tensor", side_effect=error):
             error.error_code = 2  # cudaErrorMemoryAllocation
             with self.assertRaises(torch.cuda.OutOfMemoryError):
-                mega_vocab.upload_records([], "cuda")
+                common.upload_records([], "cuda")
             error.error_code = 700  # cudaErrorIllegalAddress
             with self.assertRaises(torch.AcceleratorError) as caught:
-                mega_vocab.upload_records([], "cuda")
+                common.upload_records([], "cuda")
             self.assertIs(caught.exception, error)
 
     def test_record_upload_survives_pinned_buffer_reuse(self):
@@ -80,11 +81,11 @@ class TestVocabLaunchArguments(CustomTestCase):
         payload = torch.arange(count, dtype=torch.int64)
         params = payload.tolist()
         with torch.cuda.stream(torch.cuda.Stream()):
-            warm = mega_vocab.upload_records(params, "cuda")
+            warm = common.upload_records(params, "cuda")
             self.assertTrue(torch.equal(warm.cpu(), payload))
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                records = mega_vocab.upload_records(params, "cuda")
+                records = common.upload_records(params, "cuda")
             for poison in (-2, -3):
                 buffers = [
                     torch.empty(count, dtype=torch.int64, pin_memory=True).fill_(poison)
@@ -164,7 +165,7 @@ class TestVocabLaunchArguments(CustomTestCase):
 
             with (
                 patch.object(mega_vocab, "_prepared_kernel") as lookup,
-                patch.object(mega_vocab, "upload_records") as upload,
+                patch.object(common, "upload_records") as upload,
             ):
                 module = lookup.return_value
                 module.capacity = 1024

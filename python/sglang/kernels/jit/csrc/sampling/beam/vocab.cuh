@@ -23,10 +23,6 @@ struct VocabWorkspace {
         words(raw + (first ? 0 : (norms + 1) / 2)) {}
 };
 
-SGL_DEVICE uint32_t vocab_score(float z, float2 norm, float prior) {
-  return sortable(__fadd_rn(prior, __fsub_rn(__fsub_rn(z, norm.x), norm.y)));
-}
-
 SGL_DEVICE float vocab_value(uint64_t key) {
   const auto uk = static_cast<uint32_t>(key >> 32);
   return uk <= 1 ? -CUDART_INF_F : decode(uk);
@@ -166,7 +162,7 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
       uint32_t uk = static_cast<uint32_t>(keys[idx] >> 32);
       if constexpr (!First) {
         raw[idx] = uk;
-        uk = vocab_score(decode(uk), norm, g.prior[row]);
+        uk = score_key(decode(uk), norm, g.prior[row]);
       }
       keys[idx] = pack(uk, idx);
       add_hist(hist, first_digit(uk));
@@ -199,7 +195,7 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
         uint32_t uk = raw_logit_key(z);
         if constexpr (!First) {
           raw[dst] = uk;
-          uk = vocab_score(z, norms[row], g.prior[row]);
+          uk = score_key(z, norms[row], g.prior[row]);
         }
         uk = max(uk, 1u);
         keys[dst] = pack(uk, row * vocab + col);
@@ -220,7 +216,7 @@ __global__ __launch_bounds__(BLOCK, 2) void vocab_kernel(const __grid_constant__
       uint64_t key = winners[i];
       if constexpr (First) {
         // Normalize after ranking so large priors cannot round distinct logits into ties.
-        key = raw_key(vocab_score(vocab_value(key), norms[0], g.prior[0]), key);
+        key = raw_key(score_key(vocab_value(key), norms[0], g.prior[0]), key);
       }
       if (ParallelKV || p.counts) {
         keys[rank] = key;

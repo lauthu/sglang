@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/sampling.cuh>
 
@@ -15,11 +16,6 @@ SGL_DEVICE float ex2(float x) {
   asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
 }
-SGL_DEVICE float ex2_ftz(float x) {
-  float y;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-  return y;
-}
 SGL_DEVICE float max_nan(float a, float b) {
   float y;
   asm("max.NaN.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
@@ -31,7 +27,7 @@ namespace sglang::beam {
 
 using device::beam::ptx::max_nan;
 SGL_DEVICE float exp_fast(float x) {
-  return device::beam::ptx::ex2_ftz(__fmul_rn(x, device::math::log2e));
+  return device::activation::ptx::ex2_approx_ftz(__fmul_rn(x, device::math::log2e));
 }
 SGL_DEVICE float log_fast(float x) {
   return __fmul_rn(device::ptx::lg2_approx_ftz(x), device::math::loge2);

@@ -18,7 +18,6 @@ from sglang.kernels.ops.sampling.beam.common import (
     CuteVocabSelection,
     KernelVariants,
     current_device,
-    upload_records,
 )
 
 _MIN_CTAS = 32
@@ -27,13 +26,11 @@ _PITCH_ALIGNMENT = 16  # Elements, independent of pointer alignment in bytes.
 _PREFILL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
-def _vocab_kernel(device, dtype, vocab_size, aligned, first_step, indirect):
+@KernelVariants
+def _native(device, dtype, vocab_size, aligned, first_step, indirect):
     from sglang.kernels.ops.sampling.beam.mega.jit import vocab_kernel
 
     return vocab_kernel(device, dtype, vocab_size, aligned, first_step, indirect)
-
-
-_native = KernelVariants(_vocab_kernel)
 
 
 def prepare_native_decode(device: torch.device, dtype: torch.dtype, vocab: int) -> bool:
@@ -119,8 +116,7 @@ def _select_vocab(
     """Use the shapes in try_select_vocab and sorted device stop lists."""
     logits = projection.logits
     groups = len(beam_widths)
-    dynamic = groups > INLINE_GROUPS
-    module = _prepared_kernel(logits, first_step, dynamic)
+    module = _prepared_kernel(logits, first_step, groups > INLINE_GROUPS)
     if (
         module is None
         or not 1 <= groups <= module.capacity
@@ -138,7 +134,6 @@ def _select_vocab(
     packed = projection.segment_args(
         beam_widths,
         first=first_step,
-        dynamic=dynamic,
         native=True,
         stop_token_ids=stop_token_ids,
         kv_len=0 if final else kv_len,
@@ -157,7 +152,6 @@ def _select_vocab(
     launched = packed.launch(
         module,
         blocks,
-        upload_records,
         out.tokens,
         out.parent_idx,
         out.cum_logprobs,

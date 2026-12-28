@@ -231,7 +231,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
             row_offsets=rows,
         )
 
-    def launch(self, module, blocks, upload, *args, teams=None):
+    def launch(self, module, blocks, *args, teams=None):
         """Only allocation and upload failures can decline a launch."""
         groups = len(self.offsets) - 1
         records, table = self.records, None
@@ -239,7 +239,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
             if teams is not None:
                 records.extend(teams)
             try:
-                table = upload(records, self.logits.device)
+                table = upload_records(records, self.logits.device)
             except torch.cuda.OutOfMemoryError:
                 return False
             records = []
@@ -268,7 +268,6 @@ class BeamProjection(msgspec.Struct, frozen=True):
         kv_len: int = 0,
         first: bool,
         limits: tuple[int, int],
-        dynamic: bool = False,
         native: bool = False,
         prefixes: GroupTensors | None = None,
         stop_token_ids: tuple[torch.Tensor, ...] | None = None,
@@ -276,8 +275,6 @@ class BeamProjection(msgspec.Struct, frozen=True):
         """Preserve physical inputs and pack group-local output offsets."""
         groups, device = len(widths), self.logits.device
         if not 1 <= groups <= self.leaders or len(leader_rows) != groups:
-            return None
-        if not dynamic and groups > INLINE_GROUPS:
             return None
         low, high = limits
         if min(widths) < low or max(widths) > high:
@@ -441,17 +438,18 @@ class KernelVariants:
 
     def __call__(self, device, *spec, indirect=False, prepared_only=False):
         key = device, *spec, indirect
-        if key not in self.modules:
-            if prepared_only or torch.cuda.is_current_stream_capturing():
-                return None
+        if prepared_only or key in self.modules:
+            return self.modules.get(key)
+        if torch.cuda.is_current_stream_capturing():
+            return None
 
-            try:
-                self.modules[key] = self.build(device, *spec, indirect)
-            except (ImportError, OSError, RuntimeError):
-                logging.getLogger(__name__).warning(
-                    "Cannot prepare %s for %s", self.build.__name__, key, exc_info=True
-                )
-                self.modules[key] = None
+        try:
+            self.modules[key] = self.build(device, *spec, indirect)
+        except (ImportError, OSError, RuntimeError):
+            logging.getLogger(__name__).warning(
+                "Cannot prepare %s for %s", self.build.__name__, key, exc_info=True
+            )
+            self.modules[key] = None
         return self.modules[key]
 
     def prepare(self, device, *spec, allow_table_only=False):

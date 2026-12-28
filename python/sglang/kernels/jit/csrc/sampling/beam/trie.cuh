@@ -228,7 +228,7 @@ SGL_DEVICE void decode_team(const TrieDecodeParams<Indirect>& p, int32_t group, 
         const float z = p.logits[src * c + code];
         value = sortable(z);
         if (prior != -CUDART_INF_F && z != -CUDART_INF_F) {
-          key = sortable(__fadd_rn(prior, __fsub_rn(__fsub_rn(z, norm.x), norm.y)));
+          key = score_key(z, norm, prior);
         }
       } else {
         code = padding_code(p.children, start, degree, i - degree);

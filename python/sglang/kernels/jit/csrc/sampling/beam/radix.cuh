@@ -37,6 +37,11 @@ SGL_DEVICE uint32_t sortable(float value) {
   const auto bits = __float_as_uint(value);
   return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
 }
+
+SGL_DEVICE uint32_t score_key(float z, float2 norm, float prior) {
+  return sortable(__fadd_rn(prior, __fsub_rn(__fsub_rn(z, norm.x), norm.y)));
+}
+
 SGL_DEVICE float decode(uint32_t key) {
   return __uint_as_float(key & 0x80000000u ? key ^ 0x80000000u : ~key);
 }
@@ -108,12 +113,7 @@ SGL_DEVICE int choose(const int* src, int& need, int& equal, int* hist, int* aux
     counts[j] = hist[N * t + j];
     total += counts[j];
   }
-  int inclusive = total;
-#pragma unroll
-  for (int d = 1; d < 32; d *= 2) {
-    const int other = __shfl_up_sync(0xffffffff, inclusive, d);
-    if (lane >= d) inclusive += other;
-  }
+  const int inclusive = device::warp::inclusive_sum(total, lane);
   if (lane == 31) aux[warp] = inclusive;
   __syncthreads();
   int before = inclusive - total;
