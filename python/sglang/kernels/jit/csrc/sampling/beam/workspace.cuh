@@ -183,15 +183,25 @@ struct TrieSharedStorage {
   int32_t base;                   // D0 padding code or decode candidate reservation
 };
 
-// Static shared memory per Vocab CTA. All entries are 4 bytes.
-// | hist | aux | warp | = RADIX_BINS + CTA_AUX_INTS + WARPS_PER_CTA entries.
-// The rounds reuse hist after reset and aux after the scan. After ranking,
-// the routing CTA reuses aux for survivor counts. Scalar loads also need
-// NATIVE_ITEMS * WARPS_PER_CTA uint32 partials, declared in vocab_kernel.
+// Static shared memory per Vocab CTA. vocab_kernel declares each array
+// separately so the compiler can place them independently. Packing these
+// arrays into a single object changes register allocation on SM90/100/120.
+// There are no fixed offsets between arrays. All indices count 4-byte elements.
+//
+// | hist | aux | warp | + scalar loads only | partial |
+// Common size = RADIX_BINS + CTA_AUX_INTS + WARPS_PER_CTA elements.
+// Both rounds reuse hist after reset and aux after the scan. After ranking,
+// the routing CTA reuses aux for survivor counts. The step reduction
+// releases warp and partial before the next step can overwrite them.
 struct VocabSharedStorage {
-  int32_t hist[RADIX_BINS];   // [RADIX_BINS] per-pass histogram
-  int32_t aux[CTA_AUX_INTS];  // [CTA_AUX_INTS] scan/cutoff or EOS routing
-  float warp[WARPS_PER_CTA];  // [WARPS_PER_CTA] normalization reduction
+  using Histogram = int32_t[RADIX_BINS];  // Per-pass counts by radix digit.
+  using Aux = int32_t[CTA_AUX_INTS];      // Scan/cutoff or EOS routing.
+  using Warp = float[WARPS_PER_CTA];      // One normalization partial per warp.
+
+  // Scalar loads use [NATIVE_ITEMS, WARPS_PER_CTA] tile maxima. The unused
+  // one-element placeholder on vector paths is eliminated by the compiler.
+  template <int Vec>
+  using Partial = uint32_t[Vec == 1 ? NATIVE_ITEMS * WARPS_PER_CTA : 1];
 };
 
 }  // namespace sglang::beam

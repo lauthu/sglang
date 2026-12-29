@@ -49,8 +49,13 @@ static_assert(sizeof(TrieSharedStorage<false>) ==
               histogram_bytes + trie_tail_bytes);
 static_assert(sizeof(TrieSharedStorage<true>) ==
               MAX_WINNERS * sizeof(uint64_t) + trie_tail_bytes);
-static_assert(sizeof(VocabSharedStorage) ==
-              histogram_bytes + auxiliary_bytes + warp_bytes);
+static_assert(sizeof(VocabSharedStorage::Histogram) == histogram_bytes);
+static_assert(sizeof(VocabSharedStorage::Aux) == auxiliary_bytes);
+static_assert(sizeof(VocabSharedStorage::Warp) == warp_bytes);
+static_assert(sizeof(VocabSharedStorage::Partial<1>) ==
+              NATIVE_ITEMS * WARPS_PER_CTA * sizeof(uint32_t));
+static_assert(sizeof(VocabSharedStorage::Partial<4>) == sizeof(uint32_t));
+static_assert(sizeof(VocabSharedStorage::Partial<8>) == sizeof(uint32_t));
 
 inline bool check_constants(int inline_requests, int threads, int passes,
                             int bins, int winners, int state_ints) {

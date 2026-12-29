@@ -110,11 +110,10 @@ SGL_DEVICE void route_stops(const Params& p, const Request& req, const uint64_t*
 // The two radix rounds reuse candidate storage but keep separate histograms to avoid an extra barrier.
 template <typename T, bool First, int Vec, bool Partial, bool Table, bool ParallelKV>
 __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_constant__ VocabParams<Table> p) {
-  __shared__ VocabSharedStorage s;
-  // Scalar loads use CTA-local partial[NATIVE_ITEMS, WARPS_PER_CTA] uint32
-  // maxima through the step's block reduction. Vector paths never access
-  // the placeholder, so the compiler can eliminate it independently.
-  __shared__ uint32_t partial[Vec == 1 ? NATIVE_ITEMS * WARPS_PER_CTA : 1];
+  __shared__ VocabSharedStorage::Histogram hist;
+  __shared__ VocabSharedStorage::Aux aux;
+  __shared__ VocabSharedStorage::Warp warp;
+  __shared__ VocabSharedStorage::Partial<Vec> partial;
 
   const int32_t block = blockIdx.x;
   const int32_t blocks = gridDim.x;
@@ -133,7 +132,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
   const auto ws = layout.view(p.scratch + req.scratch_offset);
   for (int32_t i = first; i < 2 * RADIX_STATE_INTS; i += stride)
     ws.tile_state[i] = 0;
-  reset_hist(s.hist);
+  reset_hist(hist);
 
   for (int32_t task = block; task < tasks; task += blocks) {
     const int32_t row = First ? 0 : task;
@@ -144,8 +143,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
     }
     const T* logits = vocab_row<T>(p, req, row);  // [vocab_size] logical elements
     // The current parent reserves a [tiles] row within the tile keys.
-    const float2 norm =
-        native_norm<T, First, Vec, Partial>(logits, vocab, task, s.warp, partial, ws.keys + row * tiles);
+    const float2 norm = native_norm<T, First, Vec, Partial>(logits, vocab, task, warp, partial, ws.keys + row * tiles);
     if (t == 0) ws.norms[task] = norm;
     const int32_t start = First ? task * TILES_PER_STEP : 0;
     const int32_t end = First ? min(tiles, start + TILES_PER_STEP) : tiles;
@@ -157,7 +155,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
         uk = score_key(decode(uk), norm, req.prior[row]);
       }
       ws.keys[idx] = pack(uk, idx);
-      add_hist(s.hist, first_digit(uk));
+      add_hist(hist, first_digit(uk));
     }
   }
 
@@ -174,15 +172,15 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
       ws.keys,
       ws.raw,
       ws.raw_winners,
-      s.hist,
-      s.aux,
+      hist,
+      aux,
       layout.tile_count,
       tile_target,
       phase,
       tiles);
 
   // One warp expands each winning tile. Padding sorts below real tokens, even -inf.
-  reset_hist(s.hist);
+  reset_hist(hist);
   for (int32_t i = first / 32; i < ntiles; i += stride / 32) {
     const int32_t rank = ntiles == tile_target ? i : winner_rank<!First>(ws.winners, ntiles, i, ws.raw_winners, tiles);
     if (rank >= tile_target) continue;
@@ -203,7 +201,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
         }
         uk = max(uk, 1u);
         ws.keys[dst] = pack(uk, row * vocab + col);
-        add_hist(s.hist, first_digit(uk));
+        add_hist(hist, first_digit(uk));
       } else {
         ws.keys[dst] = 0;
       }
@@ -217,8 +215,8 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
       ws.keys,
       ws.raw,
       ws.raw_winners,
-      s.hist,
-      s.aux,
+      hist,
+      aux,
       tile_target * VOCAB_TILE,
       target,
       phase,
@@ -247,7 +245,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
   }
   if (ParallelKV || p.counts) {
     phase = segment_sync(ws.token_state, phase);
-    if (block == 0) route_stops<ParallelKV>(p, req, ws.keys, s.aux, target);
+    if (block == 0) route_stops<ParallelKV>(p, req, ws.keys, aux, target);
     if constexpr (ParallelKV) {
       // Publish all W parent IDs, including the padded slots that inherit row zero.
       segment_sync(ws.token_state, phase);
