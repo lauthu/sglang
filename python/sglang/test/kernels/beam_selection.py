@@ -10,7 +10,10 @@ from itertools import accumulate, pairwise
 
 import torch
 
-from sglang.kernels.ops.sampling.beam.common import CuteTrieSelection
+from sglang.kernels.ops.sampling.beam.common import (
+    CuteTrieSelection,
+    CuteVocabSelection,
+)
 
 
 def _rows(leader, tail, group, leader_rows, tail_starts, n):
@@ -135,5 +138,98 @@ def reference_trie(
         old,
         new,
         offsets,
+        row_offsets,
+    )
+
+
+def reference_vocab(
+    *,
+    leader_logits,
+    leader_rows,
+    beam_widths,
+    cum_logprobs,
+    first_step=False,
+    final=False,
+    stop_token_ids=None,
+    tail_logits=None,
+    tail_starts=None,
+    req_to_token=None,
+    kv_rows=None,
+    kv_starts=None,
+    kv_len=0,
+):
+    from sglang.srt.layers.logsumexp import row_logsumexp
+
+    # Match the original tensor layout when Triton specializes its reduction.
+    leader_normalizer = torch.stack(row_logsumexp(leader_logits), dim=1)
+    tail_normalizer = (
+        None if first_step else torch.stack(row_logsumexp(tail_logits), dim=1)
+    )
+    offsets = list(accumulate(beam_widths, initial=0))
+    row_offsets = list(range(len(offsets))) if first_step else offsets
+    active, finished, counts = [], [], []
+    has_stops = (
+        not final and stop_token_ids is not None and any(len(x) for x in stop_token_ids)
+    )
+    for g, w in enumerate(beam_widths):
+        lo, hi = row_offsets[g : g + 2]
+        x = _rows(leader_logits, tail_logits, g, leader_rows, tail_starts, hi - lo)
+        norm = _rows(
+            leader_normalizer, tail_normalizer, g, leader_rows, tail_starts, hi - lo
+        )
+        prior = cum_logprobs[lo:hi, None]
+        stop = stop_token_ids[g] if has_stops else None
+        k = 2 * w if has_stops and len(stop) else w
+        # CUDA topk ranks all NaN encodings first. Stable argsort alone
+        # can put negative NaNs last on its radix path.
+        x = x.masked_fill(x.isnan(), torch.nan)
+        # Descending score, then parent, original logit and token ID.
+        ids = x.argsort(dim=1, descending=True, stable=True)[:, :k]
+        raw = x.gather(1, ids)
+        score = prior + ((raw - norm[:, :1]) - norm[:, 1:2])
+        order = (
+            (raw if first_step else score)
+            .flatten()
+            .argsort(descending=True, stable=True)[:k]
+        )
+        tokens = ids.flatten()[order]
+        ranked = (tokens, order // ids.shape[1], score.flatten()[order])
+        if not has_stops:
+            active.append(ranked)
+            continue
+        eos = torch.isin(tokens, stop)
+        preceding = (~eos).long().cumsum(0) - (~eos).long()
+        alive = (~eos) & (preceding < w)
+        done = eos & (preceding < w)
+        counts.append(torch.stack((alive.sum(), done.sum())))
+        for result, mask, n in ((active, alive, w), (finished, done, 2 * w)):
+            slots = mask.nonzero().flatten()
+            result.append(
+                tuple(
+                    torch.nn.functional.pad(t[slots], (0, n - len(slots)))
+                    for t in ranked
+                )
+            )
+    tokens, parents, scores = (torch.cat(xs) for xs in zip(*active, strict=True))
+    nf = ns = ft = fp = fs = None
+    if has_stops:
+        ns, nf = torch.stack(counts, dim=1).unbind(0)
+        ft, fp, fs = (torch.cat(xs) for xs in zip(*finished, strict=True))
+    old, new = _remap(
+        req_to_token, kv_rows, kv_starts, 0 if final else kv_len, offsets, parents
+    )
+    return CuteVocabSelection(
+        tokens,
+        parents,
+        scores,
+        ns,
+        ft,
+        fp,
+        fs,
+        nf,
+        old,
+        new,
+        offsets,
+        [2 * p for p in offsets],
         row_offsets,
     )
