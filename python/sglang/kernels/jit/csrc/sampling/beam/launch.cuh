@@ -47,16 +47,15 @@ inline T* optional_ptr(const OptionalTensor& t) {
   return t.has_value() ? static_cast<T*>(t.value().data_ptr()) : nullptr;
 }
 
-// Both layouts start with [num_requests, stride] row-major int64 fields.
-// Copy host words into inline storage or borrow the device request table,
-// including the trailing CTA offsets for Trie decode.
+// The stride of each row-major record is sizeof(Request) / sizeof(int64_t) words.
 template <typename Request>
 inline void requests(
-    Requests<Request>& p,
-    int32_t num_requests,
-    const Words& words,
-    const OptionalTensor& request_table,
-    int32_t num_cta_offsets = 0) {
+    Requests<Request>& p,                 // Kernel parameters passed by value
+    int32_t num_requests,                 // Number of records R, excluding CTA offsets
+    const Words& words,                   // Host [R * stride] copied into inline_requests, empty in table mode
+    const OptionalTensor& request_table,  // Borrowed device int64[R * stride + num_cta_offsets]
+    int32_t num_cta_offsets = 0           // Trailing CTA group boundaries for table-based Trie decode only
+) {
   constexpr int stride = sizeof(Request) / sizeof(int64_t);
   static_assert(std::is_trivially_copyable_v<Request>);
   CHECK_HOST(num_requests > 0 && num_requests <= INT32_MAX / RADIX_STATE_INTS);

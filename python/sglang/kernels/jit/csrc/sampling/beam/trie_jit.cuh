@@ -30,37 +30,30 @@ struct Trie {
     }
   }
 
-  // Host views for one launch. R = num_requests, W = total_width, C = codes.
-  // All tensors are contiguous. D0 takes logits[num_rows, vocab_size] (C <= 16384),
-  // children[C] and index[1, C] as the mask. ptr is unused. D1/D2 take
-  // logits[num_rows, C] (C <= 8192), packed stats[num_rows, tiles_per_row],
-  // ptr[num_parent_rows + 1], children[num_edges] and only sparse D2 uses
-  // index[ceil(C*C/32), 2]. Only D1 has kv[num_req_slots, kv_pitch] and
-  // old_kv/new_kv[W, 1]. Absent optional tensors bind to null.
-  // tokens, parents and scores each have shape [W]. Nonfinal prefix is
-  // [W, Depth + 1]. scratch[layout.total_words] holds only the workspace.
-  // Only a decode request_table appends CTA boundaries after its R records.
+  // Tensors are contiguous. Absent optional views bind to null.
+  // W is the sum of beam widths. The request stride is 4 int64 words at D0 and 8 on decode.
   static void
-  run(Tensor logits,
-      OptionalTensor stats,
-      Tensor ptr,
-      Tensor children,
-      OptionalTensor index,
-      OptionalTensor kv,
-      Tensor tokens,
-      Tensor parents,
-      Tensor scores,
-      OptionalTensor prefix,
-      OptionalTensor old_kv,
-      OptionalTensor new_kv,
-      Tensor scratch,
-      int32_t codes,
-      int32_t max_degree,
-      int32_t token_start,
-      int32_t num_requests,
-      int32_t blocks,
-      Words words,
-      OptionalTensor request_table) {
+  run(Tensor logits,                // [num_rows, vocab_size] at D0, [num_rows, C] on decode
+      OptionalTensor stats,         // [num_rows, tiles_per_row] packed K1 pairs on decode
+      Tensor ptr,                   // [num_parent_rows + 1] child offsets on decode, unused at D0
+      Tensor children,              // [C] valid then masked root codes at D0, [num_edges] child codes on decode
+      OptionalTensor index,         // [1, C] mask at D0, [ceil(C*C/32), 2] rank and bitmap for sparse D2
+      OptionalTensor kv,            // [num_req_slots, kv_pitch] request-to-token table at D1
+      Tensor tokens,                // [W] selected vocabulary IDs
+      Tensor parents,               // [W] request-local parent beam indices
+      Tensor scores,                // [W] cumulative log probabilities
+      OptionalTensor prefix,        // [W, Depth + 1] output codes on nonfinal steps
+      OptionalTensor old_kv,        // [W, 1] D1 slots before remapping
+      OptionalTensor new_kv,        // [W, 1] D1 slots after remapping
+      Tensor scratch,               // [layout.total_words] int64 workspace for this launch
+      int32_t codes,                // Codebook size C, at most 16384 at D0 and 8192 on decode
+      int32_t max_degree,           // Upper bound on children per parent
+      int32_t token_start,          // Vocabulary ID of local code zero
+      int32_t num_requests,         // Number of requests R in this launch
+      int32_t blocks,               // CTAs per request, or total CTAs for decode with a device table
+      Words words,                  // [R * stride] host words for up to 8 inline requests, otherwise empty
+      OptionalTensor request_table  // [R * stride] device words plus min(R, blocks) + 1 CTA offsets on decode only
+  ) {
     using namespace host;
     auto dev = SymbolicDevice{};
     TensorMatcher({-1, -1}).with_device<kDLCUDA>(dev).with_dtype<float>().verify(logits);
