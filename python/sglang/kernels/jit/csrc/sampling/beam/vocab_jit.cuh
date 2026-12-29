@@ -20,8 +20,15 @@ struct Vocab {
     return blocks;
   }
 
-  // Python admits 8192 < V < 2^30 and at most MAX_WINNERS candidates (2W with active stops).
-  // Decode requires W * V < 2^31 for flat IDs, even with a padded pitch.
+  // Python admits 8192 < V < 2^30 and at most MAX_WINNERS candidates per
+  // request (2 * width with stops). Decode flat IDs require width * V < 2^31.
+  // Host views for a launch of R requests and W total beams. logits[num_rows, V]
+  // has stride (logit_pitch, 1) in T elements. tokens, parents and scores each
+  // expose [W] with a further [2 * W] in the same storage when counts is present.
+  // counts similarly exposes [R] survivors followed by [R] finished counts.
+  // counts is null without stops. old_kv and new_kv are [W, kv_len] when
+  // remapping, null otherwise. scratch[sum(request.total_words)] is contiguous int64.
+  // words or table holds R packed VocabRequest records, with no boundaries.
   static void
   run(Tensor logits,
       Tensor tokens,

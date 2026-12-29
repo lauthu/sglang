@@ -232,7 +232,7 @@ class TestMegaBeamVocab(CustomTestCase):
         if not torch.cuda.is_available() or not supported_arch():
             self.skipTest("Cooperative selection requires SM90, SM100 or SM120")
 
-    def test_jit_workspace_layout(self):
+    def test_jit_workspace_layout(self) -> None:
         # Expose the actual host/device offsets without compiling GPU kernels
         # or adding any probes to the serving modules.
         from sglang.kernels.jit.utils import load_jit
@@ -240,7 +240,7 @@ class TestMegaBeamVocab(CustomTestCase):
         layout = load_jit(
             "test_beam_workspace",
             cuda_files=[
-                "sampling/beam/vocab.cuh",
+                "sampling/beam/params.cuh",
                 str(Path(__file__).resolve().with_name("beam_layout.cuh")),
             ],
             cuda_wrappers=[
@@ -259,27 +259,44 @@ class TestMegaBeamVocab(CustomTestCase):
                 RADIX_STATE_INTS,
             )
         )
-        for args in (
-            (9, 171, 8192, 31, True),
-            (1, 37, 256, 37, False),
-            (8, 2000, 256, 256, False),
+        # D0 uses one full codebook per request. D1 and D2 share a layout
+        # for both dense and CSR indices. Exercise both parities of the raw
+        # key count, including compact batches with multiple requests.
+        for args, slots in (
+            ((9, 171, 8192, 31, True), 9 * 8192),
+            ((1, 37, 256, 37, False), 37 * 39),
+            ((3, 117, 8192, 5, False), 117 * 7),
+            ((8, 2000, 256, 256, False), 2000 * 256),
         ):
-            self.assertEqual(layout.trie(*args), trie_workspace_words(*args))
-        for vocab, width, target, first in (
-            (151936, 256, 512, True),
-            (16385, 512, 512, True),
-            (32001, 37, 74, False),
-            (151936, 256, 256, False),
-            (16384, 1024, 2048, False),
-            (151936, 2048, 2048, False),
+            with self.subTest(trie=args):
+                words = trie_workspace_words(*args)
+                scratch = torch.empty(words, dtype=torch.int64, device="cuda")
+                self.assertEqual(layout.trie(scratch, *args, slots), words)
+
+        # The slot counts are independent of the allocator. At V=32001,
+        # 251 tiles per parent dominate for W candidates. For 2W candidates
+        # the expanded 128-token tiles dominate instead.
+        for vocab, width, target, first, slots in (
+            (151936, 256, 512, True, 512 * 128),
+            (16385, 512, 512, True, 129 * 128),
+            (151936, 2, 2, True, 1187),
+            (32001, 37, 37, False, 37 * 251),
+            (32001, 37, 74, False, 74 * 128),
+            (151936, 256, 256, False, 256 * 1187),
+            (16384, 1024, 2048, False, 2048 * 128),
+            (151936, 2048, 2048, False, 2048 * 1187),
         ):
-            words = vocab_workspace_words(
-                num_tiles(vocab),
-                native_steps(vocab) if first else 0,
-                1 if first else width,
-                target,
-            )
-            self.assertEqual(layout.vocab(vocab, width, target, first), words)
+            with self.subTest(vocab=vocab, width=width, target=target, first=first):
+                steps = native_steps(vocab) if first else 0
+                parents = 1 if first else width
+                words = vocab_workspace_words(num_tiles(vocab), steps, parents, target)
+                scratch = torch.empty(words, dtype=torch.int64, device="cuda")
+                self.assertEqual(
+                    layout.vocab(
+                        scratch, vocab, width, target, first, slots, steps or parents
+                    ),
+                    words,
+                )
 
     def _assert_equal(self, actual, expected):
         self.assertIsNotNone(actual)

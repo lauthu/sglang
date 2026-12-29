@@ -10,20 +10,10 @@
 
 namespace sglang::beam {
 
-// Descriptor-backed decode and D0 reuse the histogram once the cutoff is final.
-template <bool CacheWinners>
-struct TrieScratch {
-  union {
-    int32_t hist[RADIX_BINS];
-    uint64_t order[CacheWinners ? MAX_WINNERS : 1];
-  };
-  float warp[2 * WARPS_PER_CTA];
-  int32_t aux[CTA_AUX_INTS];
-  int32_t base;  // D0 padding code or the current decode row's first candidate slot.
-};
-
 // D0 ranks raw logits before subtracting the full-vocabulary normalizer.
-// Eight lanes share a key, so one CTA can emit 32 winners.
+// Eight lanes share a key, so one CTA can emit 32 winners. Copy global
+// winners[kept] into the CTA's order[Limit] and zero-fill the unused tail.
+// order aliases the now-dead histogram. All threads stage it before ranking.
 template <int Limit>
 SGL_DEVICE void rank_root(const uint64_t* winners, int32_t kept, uint64_t* order, uint64_t& mine, int32_t& rank) {
   static_assert(Limit % THREADS_PER_CTA == 0 && THREADS_PER_CTA == 256);
@@ -54,7 +44,7 @@ SGL_DEVICE void rank_root(const uint64_t* winners, int32_t kept, uint64_t* order
 template <bool Indirect>
 __global__
 __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_constant__ TriePrefillParams<Indirect> p) {
-  __shared__ TrieScratch<true> s;
+  __shared__ TrieSharedStorage<true> s;
   const int32_t request_idx = blockIdx.y;
   const int32_t bx = blockIdx.x;
   const int32_t blocks = gridDim.x;
@@ -65,10 +55,12 @@ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_constant__ 
   const int32_t width = static_cast<int32_t>(req.width);
   const int32_t target = min(width, p.codebook_size);
   const int32_t n = max(target, p.max_degree);
-  const float* row = p.logits + req.leader * p.vocab_size;
-  auto* state = p.state + request_idx * RADIX_STATE_INTS;
-  auto* keys = p.keys + request_idx * p.codebook_size;
-  auto* winners = p.winners + request_idx * MAX_WINNERS;
+  // Current request's contiguous global slices. Each CTA writes one column
+  // of partial[2, THREADS_PER_CTA], first the maximum, then the shifted sum.
+  const float* row = p.logits + req.leader * p.vocab_size;  // [vocab_size]
+  auto* state = p.state + request_idx * RADIX_STATE_INTS;   // [RADIX_STATE_INTS]
+  auto* keys = p.keys + request_idx * p.codebook_size;      // [codebook_size]
+  auto* winners = p.winners + request_idx * MAX_WINNERS;    // [MAX_WINNERS]
   auto* partial = p.partial + request_idx * (2 * THREADS_PER_CTA);
   const uint32_t neg = sortable(-CUDART_INF_F);
 
@@ -154,18 +146,22 @@ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_constant__ 
   }
 }
 
+// prefix[width, Final ? 2 : 1] is request-local. Only sparse D2 reads
+// rank[ceil(c*c/32), 2] from the shared global index. Dense calls pass null.
 template <bool Final, bool Sparse>
 SGL_DEVICE int32_t trie_parent(const int64_t* prefix, int32_t row, int32_t c, const int32_t* rank) {
   if constexpr (!Final) return static_cast<int32_t>(prefix[row]);
   const int32_t ab = static_cast<int32_t>(prefix[2 * row]) * c + static_cast<int32_t>(prefix[2 * row + 1]);
   if constexpr (!Sparse) return ab;
-  // Each word stores a prefix rank and a bitmap. Absent AB uses the empty sentinel at row zero.
+  // Each int32 pair stores a prefix rank and a bitmap. Absent AB uses the empty sentinel at row zero.
   const int32_t word = 2 * (ab >> 5);
   const uint32_t bits = static_cast<uint32_t>(rank[word + 1]);
   const uint32_t bit = 1u << (ab & 31);
   return (bits & bit) ? rank[word] + __popc(bits & (bit - 1)) + 1 : 0;
 }
 
+// Search within the sorted slice children[start .. start + degree) of the
+// global children[num_edges]. For an empty list no pointer is dereferenced.
 // Invert the rank of the j-th gap. Each child's code minus its position counts preceding gaps.
 SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t start, int32_t degree, int32_t j) {
   int32_t lo = 0;
@@ -186,12 +182,16 @@ SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t start, int32_t 
 // butterfly order because merge_pair rounds its two operands differently.
 SGL_DEVICE float2
 reduce_trie_rows(const TrieDecodeParams<false>& p, const TrieDecodeRequest& req, int32_t base, int32_t step) {
+  // MultiRow-only CTA storage, WARPS_PER_CTA squared float2 pairs.
+  // [parent within batch, source warp] is published at the barrier below
+  // and reused after the caller's end-of-batch barrier.
   __shared__ float2 partial[WARPS_PER_CTA][WARPS_PER_CTA];
   const int32_t lane = device::get_lane_id();
   const int32_t warp = threadIdx.x / 32;
 #pragma unroll 1
   for (int32_t j = 0, row = base; j < WARPS_PER_CTA && row < req.width; ++j, row += step) {
     const int32_t src = static_cast<int32_t>(row == 0 ? req.leader : req.tail + row - 1);
+    // The physical row is a contiguous [tiles_per_row] slice of K1 pairs.
     const float2 v = row_warp_partial(p.stats + src * p.tiles_per_row, p.tiles_per_row);
     if (lane == 0) partial[j][warp] = v;
   }
@@ -209,11 +209,11 @@ reduce_trie_rows(const TrieDecodeParams<false>& p, const TrieDecodeRequest& req,
 }
 
 // Compact legal children and the padding that can still reach the top W.
-// All CTAs finish scoring and snapshotting D1 slots before the radix barriers
-// release winners to update the KV table. D2 only emits the final ranking.
+// The request's CTAs finish scoring and snapshotting D1 slots before the
+// radix barriers release winners to update KV. D2 only emits the final ranking.
 template <bool Final, bool Sparse, bool Indirect, bool MultiRow = false>
 SGL_DEVICE void decode_request(const TrieDecodeParams<Indirect>& p, int32_t request_idx, CTAGroup ctas) {
-  __shared__ TrieScratch<Indirect> s;
+  __shared__ TrieSharedStorage<Indirect> s;
   const auto& req = p.request(request_idx);
   const int32_t t = threadIdx.x;
   const int32_t width = static_cast<int32_t>(req.width);
@@ -221,11 +221,12 @@ SGL_DEVICE void decode_request(const TrieDecodeParams<Indirect>& p, int32_t requ
   const int32_t c = p.codebook_size;
   const int32_t lower = min(width, c);
   const int64_t first_key = static_cast<int64_t>(offset) * p.key_stride;
-  auto* state = p.state + request_idx * RADIX_STATE_INTS;
-  auto* winners = p.winners + request_idx * MAX_WINNERS;
-  auto* raw_winners = p.raw_winners + request_idx * MAX_WINNERS;
-  auto* keys = p.keys + first_key;
-  auto* raw = p.raw + first_key;
+  auto* state = p.state + request_idx * RADIX_STATE_INTS;         // [RADIX_STATE_INTS]
+  auto* winners = p.winners + request_idx * MAX_WINNERS;          // [MAX_WINNERS]
+  auto* raw_winners = p.raw_winners + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
+  // Current request's compacted global candidates share the same flat index.
+  auto* keys = p.keys + first_key;  // [width * key_stride] packed keys
+  auto* raw = p.raw + first_key;    // [width * key_stride] raw logits
   const uint32_t neg = sortable(-CUDART_INF_F);
   const int32_t first = ctas.rank * THREADS_PER_CTA + t;
   const int32_t stride = ctas.size * THREADS_PER_CTA;
@@ -285,6 +286,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams<Indirect>& p, int32_t requ
       norm = reduce_trie_rows(p, req, base, ctas.size);
       pos = __shfl_sync(0xffffffff, pos, 0);
     } else {
+      // stats for this physical row span [tiles_per_row] float2 pairs.
       norm = reduce_row(p.stats + src * p.tiles_per_row, p.tiles_per_row, s.warp);
       pos = s.base;
     }
@@ -316,7 +318,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams<Indirect>& p, int32_t requ
     for (int32_t i = t; i < kept; i += THREADS_PER_CTA)
       s.order[i] = winners[i];
     __syncthreads();
-    winners = s.order;
+    winners = s.order;  // [kept] ranked from this CTA's shared copy
   }
   for (int32_t i = first / 32; i < kept; i += stride / 32) {
     const uint64_t winner = winners[i];
@@ -355,7 +357,7 @@ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_constant__ T
     // Locate this CTA in the half-open intervals [starts[i], starts[i + 1]).
     const int32_t capacity = gridDim.x;
     const int32_t block = blockIdx.x;
-    const auto* starts = p.cta_group_offsets();
+    const auto* starts = p.cta_group_offsets();  // [min(num_requests, capacity) + 1] CTA offsets
     int32_t lo = 0, hi = min(p.num_requests, capacity);
     while (lo + 1 < hi) {
       const int32_t mid = (lo + hi) / 2;
@@ -374,6 +376,8 @@ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_constant__ T
       p.state[i] = 0;
     }
     segment_sync(p.state, 0);
+    // One CTA-local int32 for persistent scheduling. Thread zero broadcasts
+    // the next request index between barriers before the slot is reused.
     __shared__ int32_t next;
     int32_t request_idx = lo;
     while (request_idx < p.num_requests) {

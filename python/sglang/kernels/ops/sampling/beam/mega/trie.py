@@ -113,6 +113,7 @@ def _launch_trie(
     words = trie_workspace_words(num_requests, w, c, metadata.max_degree, depth == 0)
     try:
         out = packed.outputs(prefix_width=0 if final else depth + 1)
+        # One int64[words] allocation shared by the launch until stream completion.
         scratch = out.tokens.new_empty((words,))
     except torch.cuda.OutOfMemoryError:
         return None

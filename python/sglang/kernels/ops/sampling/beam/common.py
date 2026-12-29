@@ -12,7 +12,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_N, num_tiles
 
-# Match params.cuh. Each radix state holds two counters, one histogram per
+# Match params.cuh and workspace.cuh. Each state has two counters, one histogram per
 # radix pass, a queue slot and a barrier counter, all in int32 elements.
 MAX_INLINE_REQUESTS = 8
 THREADS_PER_CTA = 256
@@ -40,26 +40,32 @@ def native_steps(vocab: int) -> int:
     return (vocab + NATIVE_STEP - 1) // NATIVE_STEP
 
 
-# Allocation sizes count int64 words. The JIT layout test compares these
-# host calculations to the last offset of each C++ workspace.
+# Mirror workspace.cuh in 64-bit words. test_jit_workspace_layout checks
+# every C++ region against these allocations without a serving-time FFI call.
 def trie_workspace_words(num_requests, total_width, codes, max_degree, first):
-    state_and_winners = num_requests * (RADIX_STATE_WORDS + MAX_WINNERS)
+    """TrieWorkspaceLayout.total_words for one field-major launch."""
+    winner_slots = num_requests * MAX_WINNERS
+    state_and_winners = num_requests * RADIX_STATE_WORDS + winner_slots
     if first:
-        # Reserve one FP32 max and one FP32 sum per possible CTA.
+        # One key per code and a pair of FP32 partials per possible CTA.
         return state_and_winners + num_requests * (codes + THREADS_PER_CTA)
-    # Compact rows need at most two extra padding keys per beam on average.
-    # Each candidate and winner also retains one 32-bit raw logit.
-    keys = total_width * min(codes, max_degree + 2)
-    return state_and_winners + keys + (keys + num_requests * MAX_WINNERS + 1) // 2
+    key_stride = min(codes, max_degree + 2)
+    candidate_slots = total_width * key_stride
+    # raw_winners follows raw immediately, including at odd uint32 indices.
+    raw_words = (candidate_slots + winner_slots + 1) // 2
+    return state_and_winners + candidate_slots + raw_words
 
 
 def vocab_workspace_words(tiles, steps, parents, target):
-    # Tile and token rounds share keys and winners, with two int32 states.
-    count = parents * tiles
-    keys = max(count, LM_HEAD_TILE_N * min(count, target)) + MAX_WINNERS
-    if steps:
-        return keys + steps + 2 * RADIX_STATE_WORDS
-    return keys + parents + 2 * RADIX_STATE_WORDS + (keys + 1) // 2
+    """VocabWorkspaceLayout.total_words for one request. Only prefill has steps."""
+    tile_count = parents * tiles
+    tile_target = min(tile_count, target)
+    candidate_slots = max(tile_count, LM_HEAD_TILE_N * tile_target)
+    keys_and_winners = candidate_slots + MAX_WINNERS
+    # One float2 per task and independent tile and token radix states.
+    tasks = steps or parents
+    raw_words = 0 if steps else (keys_and_winners + 1) // 2
+    return keys_and_winners + tasks + 2 * RADIX_STATE_WORDS + raw_words
 
 
 class CuteTrieSelection(msgspec.Struct):
@@ -119,7 +125,11 @@ def valid(tensor, device, dtype, shape) -> bool:
 
 
 class RequestTensors(msgspec.Struct, frozen=True):
-    """Addresses for the device records and owners that keep their storage alive."""
+    """Device byte addresses[num_requests] and owners of the borrowed views.
+
+    Entry i points to contiguous [widths[i], *tail] in either its own tensor
+    or a slice of [sum(widths), *tail]. Prefill priors use widths[i] = 1.
+    """
 
     owners: tuple[torch.Tensor, ...]
     addresses: list[int]
@@ -148,7 +158,10 @@ def request_tensors(value, widths, device, dtype, tail=()):
 
 
 def kv_remap_rows(table, rows, starts, length, widths, device):
-    """Check the live KV spans before either selector can write to the table."""
+    """Validate int32 table[num_req_slots, kv_pitch] and spans of length KV slots.
+
+    Each request selects rows[width] and columns [start, start + length).
+    """
     if (
         starts is None
         or len(starts) != len(widths)
@@ -183,6 +196,10 @@ def upload_records(params, device):
 
 class BeamSegment(msgspec.Struct, frozen=True):
     """Validated launch arguments for a subset of the physical projection.
+
+    offsets and row_offsets are [num_requests + 1] prefix sums in output
+    beams and logical input rows, respectively. vocab_words sums all request
+    slices in 64-bit words and is zero for Trie.
 
     The ABI stores raw addresses. Retain the views, even for lazy sequences
     that create new CUDA tensors on each access, until the launch returns.
@@ -252,7 +269,11 @@ class BeamSegment(msgspec.Struct, frozen=True):
 
 
 class BeamProjection(msgspec.Struct, frozen=True):
-    """Borrow the complete projection once. Segments keep physical row indices."""
+    """Borrow logits[num_rows, vocab_size] with physical row IDs across segments.
+
+    Only native vocab decode permits row padding (stride in logits elements).
+    Trie decode also borrows int64 tile_stats[num_rows, tiles_per_row].
+    """
 
     logits: torch.Tensor
     leaders: int
@@ -304,7 +325,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
             )
             if indices is None:
                 return None
-            table = req_to_token.data_ptr()
+            table = req_to_token.data_ptr()  # int32[num_req_slots, kv_pitch]
             slot_bytes = req_to_token.element_size()
         elif not native and any(
             t is not None for t in (req_to_token, kv_rows, kv_starts)
@@ -326,8 +347,8 @@ class BeamProjection(msgspec.Struct, frozen=True):
                 if not 0 <= tail_starts[i] <= rows - self.leaders - (width - 1):
                     return None
                 tail += tail_starts[i]
-            rows_ptr = indices.addresses[i] if indices else 0
-            prior = priors.addresses[i]
+            rows_ptr = indices.addresses[i] if indices else 0  # int64[width] or null
+            prior = priors.addresses[i]  # float32[1 if first else width]
             leader = leader_rows[i]
             # Emit each request once, in the field order of beam/params.cuh.
             if native:
@@ -340,12 +361,13 @@ class BeamProjection(msgspec.Struct, frozen=True):
                     if stop_count:
                         if not valid(ids, device, torch.int64, (stop_count,)):
                             return None
-                        stops = ids.data_ptr()
+                        stops = ids.data_ptr()  # int64[stop_count], null when empty
                         has_stops = True
                 parents = 1 if first else width
                 target = width * 2 if stop_count else width
                 if not target <= parents * vocab < 2**31 or target > MAX_WINNERS:
                     return None
+                # int32[num_req_slots, kv_len] at the first live column, original row stride.
                 kv = table + slot_bytes * kv_starts[i] if indices else 0
                 records.extend(
                     (
@@ -366,7 +388,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
                 records.extend((prior, leader, width, offsets[-1]))
             else:
                 start = kv_starts[i] if indices else 0
-                prefix = prefixes.addresses[i]
+                prefix = prefixes.addresses[i]  # int64[width, depth]
                 records.extend(
                     (prefix, prior, rows_ptr, width, leader, tail, start, offsets[-1])
                 )

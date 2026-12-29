@@ -5,32 +5,13 @@
 
 namespace sglang::beam {
 
-// Offsets count 64-bit words within one request. Candidate keys and winners
-// precede one float2 per normalization task and two int32 radix states.
-// Decode appends uint32 raw keys for candidates and winners. Each task covers
-// one prefill step or one parent. Capacity fits tile keys or expanded tokens.
-struct VocabWorkspace {
-  int32_t tiles, tasks, tile_count, tile_target, capacity;
-  int32_t norms, state, raw, words;
-
-  SGL_DEVICE_HOST constexpr VocabWorkspace(int32_t vocab, int32_t width, int32_t target, bool first)
-      : tiles((vocab + VOCAB_TILE - 1) / VOCAB_TILE),
-        tasks(first ? (vocab + NATIVE_STEP - 1) / NATIVE_STEP : width),
-        tile_count(first ? tiles : width * tiles),
-        tile_target(target < tile_count ? target : tile_count),
-        capacity(tile_count > tile_target * VOCAB_TILE ? tile_count : tile_target * VOCAB_TILE),
-        norms(capacity + MAX_WINNERS),
-        state(norms + tasks),
-        raw(state + 2 * RADIX_STATE_WORDS),
-        words(raw + (first ? 0 : (norms + 1) / 2)) {}
-};
-
 SGL_DEVICE float vocab_value(uint64_t key) {
   const auto uk = static_cast<uint32_t>(key >> 32);
   return uk <= 1 ? -CUDART_INF_F : decode(uk);
 }
 
-// Only source addresses use the padded pitch. Flat IDs always use the logical vocabulary.
+// Returns a contiguous T[vocab_size] row of global logits. The source stride
+// is logit_pitch elements, but flat IDs use the logical vocabulary size.
 template <typename T, typename Params, typename Request>
 SGL_DEVICE const T* vocab_row(const Params& p, const Request& req, int32_t row) {
   const int64_t physical = row == 0 ? req.leader : req.tail + row - 1;
@@ -39,7 +20,9 @@ SGL_DEVICE const T* vocab_row(const Params& p, const Request& req, int32_t row) 
 
 template <int Lanes, typename Params, typename Request>
 SGL_DEVICE void copy_vocab_kv(const Params& p, const Request& req, int32_t pos, int32_t parent, int32_t lane) {
-  auto* dest = req.table + req.kv_rows[pos] * p.kv_pitch;
+  // The device table starts at the first remapped column. Only invoked
+  // with live KV. Copy from the snapshot so writes cannot erase a parent.
+  auto* dest = req.table + req.kv_rows[pos] * p.kv_pitch;  // [kv_len] int32 slots
   for (int32_t j = lane; j < p.kv_len; j += Lanes) {
     const int32_t slot = p.old_kv[(req.offset + parent) * p.kv_len + j];
     p.new_kv[(req.offset + pos) * p.kv_len + j] = slot;
@@ -62,6 +45,7 @@ SGL_DEVICE void write_vocab(const Params& p, const Request& req, int32_t pos, ui
   }
 }
 
+// Request-local sorted global stops[count] may be null when count is zero.
 SGL_DEVICE bool is_stop(const int64_t* stops, int32_t count, int32_t token) {
   int32_t lo = 0, hi = count;
   while (lo < hi) {
@@ -75,7 +59,9 @@ SGL_DEVICE bool is_stop(const int64_t* stops, int32_t count, int32_t token) {
   return lo < count && stops[lo] == token;
 }
 
-// Stable partition through the W-th survivor. The remaining ranked keys are ignored.
+// One CTA stably partitions the ranked global keys[limit] through the W-th
+// survivor. CTA-local aux[CTA_AUX_INTS] holds warp counts and the EOS count.
+// Both views are required, even for requests without stops in a mixed batch.
 template <bool ParallelKV, typename Params, typename Request>
 SGL_DEVICE void route_stops(const Params& p, const Request& req, const uint64_t* keys, int32_t* aux, int32_t limit) {
   const int32_t t = threadIdx.x;
@@ -124,9 +110,10 @@ SGL_DEVICE void route_stops(const Params& p, const Request& req, const uint64_t*
 // The two radix rounds reuse candidate storage but keep separate histograms to avoid an extra barrier.
 template <typename T, bool First, int Vec, bool Partial, bool Table, bool ParallelKV>
 __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_constant__ VocabParams<Table> p) {
-  __shared__ int32_t hist[RADIX_BINS];
-  __shared__ int32_t aux[CTA_AUX_INTS];
-  __shared__ float warp[WARPS_PER_CTA];
+  __shared__ VocabSharedStorage s;
+  // Scalar loads use CTA-local partial[NATIVE_ITEMS, WARPS_PER_CTA] uint32
+  // maxima through the step's block reduction. Vector paths never access
+  // the placeholder, so the compiler can eliminate it independently.
   __shared__ uint32_t partial[Vec == 1 ? NATIVE_ITEMS * WARPS_PER_CTA : 1];
 
   const int32_t block = blockIdx.x;
@@ -139,17 +126,14 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
   const int32_t width = static_cast<int32_t>(req.width);
   const int32_t vocab = p.vocab_size;
   const int32_t target = req.stop_count ? 2 * width : width;
-  const VocabWorkspace layout(vocab, width, target, First);
+  const VocabWorkspaceLayout layout(vocab, width, target, First);
   const int32_t tiles = layout.tiles, tasks = layout.tasks, tile_target = layout.tile_target;
-  auto* keys = p.scratch + req.scratch_offset;
-  auto* winners = keys + layout.capacity;
-  auto* norms = reinterpret_cast<float2*>(keys + layout.norms);
-  auto* state = reinterpret_cast<int32_t*>(keys + layout.state);
-  auto* raw = First ? nullptr : reinterpret_cast<uint32_t*>(keys + layout.raw);
-  auto* raw_winners = First ? nullptr : raw + layout.capacity;
+  // This grid row borrows scratch[req.scratch_offset .. + layout.total_words).
+  // Clear both contiguous state rows as one [2, RADIX_STATE_INTS] span.
+  const auto ws = layout.view(p.scratch + req.scratch_offset);
   for (int32_t i = first; i < 2 * RADIX_STATE_INTS; i += stride)
-    state[i] = 0;
-  reset_hist(hist);
+    ws.tile_state[i] = 0;
+  reset_hist(s.hist);
 
   for (int32_t task = block; task < tasks; task += blocks) {
     const int32_t row = First ? 0 : task;
@@ -158,41 +142,53 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
         p.old_kv[(req.offset + row) * p.kv_len + j] = req.table[req.kv_rows[row] * p.kv_pitch + j];
       }
     }
-    const T* logits = vocab_row<T>(p, req, row);
-    const float2 norm = native_norm<T, First, Vec, Partial>(logits, vocab, task, warp, partial, keys + row * tiles);
-    if (t == 0) norms[task] = norm;
+    const T* logits = vocab_row<T>(p, req, row);  // [vocab_size] logical elements
+    // The current parent reserves a [tiles] row within the tile keys.
+    const float2 norm =
+        native_norm<T, First, Vec, Partial>(logits, vocab, task, s.warp, partial, ws.keys + row * tiles);
+    if (t == 0) ws.norms[task] = norm;
     const int32_t start = First ? task * TILES_PER_STEP : 0;
     const int32_t end = First ? min(tiles, start + TILES_PER_STEP) : tiles;
     for (int32_t i = start + t; i < end; i += THREADS_PER_CTA) {
       const int32_t idx = row * tiles + i;
-      uint32_t uk = static_cast<uint32_t>(keys[idx] >> 32);
+      uint32_t uk = static_cast<uint32_t>(ws.keys[idx] >> 32);
       if constexpr (!First) {
-        raw[idx] = uk;
+        ws.raw[idx] = uk;
         uk = score_key(decode(uk), norm, req.prior[row]);
       }
-      keys[idx] = pack(uk, idx);
-      add_hist(hist, first_digit(uk));
+      ws.keys[idx] = pack(uk, idx);
+      add_hist(s.hist, first_digit(uk));
     }
   }
 
   // Publish cleared state, normalization pairs and the KV snapshot before
   // any remap. Subsequent barriers involve only the CTAs for this request.
-  int32_t phase = segment_sync(state, 0);
+  int32_t phase = segment_sync(ws.tile_state, 0);
   if constexpr (First) {
     // D0 ranks raw logits. Fold its step pairs between existing barriers.
-    if (first == 0) finish_prefill_norm(norms, tasks);
+    if (first == 0) finish_prefill_norm(ws.norms, tasks);
   }
   const int32_t ntiles = select_topk<!First, First ? 1 : 2>(
-      state, winners, keys, raw, raw_winners, hist, aux, layout.tile_count, tile_target, phase, tiles);
+      ws.tile_state,
+      ws.winners,
+      ws.keys,
+      ws.raw,
+      ws.raw_winners,
+      s.hist,
+      s.aux,
+      layout.tile_count,
+      tile_target,
+      phase,
+      tiles);
 
   // One warp expands each winning tile. Padding sorts below real tokens, even -inf.
-  reset_hist(hist);
+  reset_hist(s.hist);
   for (int32_t i = first / 32; i < ntiles; i += stride / 32) {
-    const int32_t rank = ntiles == tile_target ? i : winner_rank<!First>(winners, ntiles, i, raw_winners, tiles);
+    const int32_t rank = ntiles == tile_target ? i : winner_rank<!First>(ws.winners, ntiles, i, ws.raw_winners, tiles);
     if (rank >= tile_target) continue;
-    const int32_t tile = static_cast<int32_t>(~static_cast<uint32_t>(winners[i]));
+    const int32_t tile = static_cast<int32_t>(~static_cast<uint32_t>(ws.winners[i]));
     const int32_t row = First ? 0 : tile / tiles;
-    const T* logits = vocab_row<T>(p, req, row);
+    const T* logits = vocab_row<T>(p, req, row);  // [vocab_size] logical elements
     const int32_t base = (tile - row * tiles) * VOCAB_TILE;
 #pragma unroll
     for (int j = 0; j < VOCAB_TILE; j += 32) {
@@ -202,50 +198,59 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
         const float z = device::cast<float>(logits[col]);
         uint32_t uk = raw_logit_key(z);
         if constexpr (!First) {
-          raw[dst] = uk;
-          uk = score_key(z, norms[row], req.prior[row]);
+          ws.raw[dst] = uk;
+          uk = score_key(z, ws.norms[row], req.prior[row]);
         }
         uk = max(uk, 1u);
-        keys[dst] = pack(uk, row * vocab + col);
-        add_hist(hist, first_digit(uk));
+        ws.keys[dst] = pack(uk, row * vocab + col);
+        add_hist(s.hist, first_digit(uk));
       } else {
-        keys[dst] = 0;
+        ws.keys[dst] = 0;
       }
     }
   }
 
-  state += RADIX_STATE_INTS;
   phase = 1;
   const int32_t ntokens = select_topk<!First>(
-      state, winners, keys, raw, raw_winners, hist, aux, tile_target * VOCAB_TILE, target, phase, vocab);
+      ws.token_state,
+      ws.winners,
+      ws.keys,
+      ws.raw,
+      ws.raw_winners,
+      s.hist,
+      s.aux,
+      tile_target * VOCAB_TILE,
+      target,
+      phase,
+      vocab);
   for (int32_t i = first / 32; i < ntokens; i += stride / 32) {
-    const int32_t rank = winner_rank<!First>(winners, ntokens, i, raw_winners, vocab);
+    const int32_t rank = winner_rank<!First>(ws.winners, ntokens, i, ws.raw_winners, vocab);
     if constexpr (!First && !ParallelKV) {
       // The whole warp knows the rank. Mixed batches still route every request through counts.
       if (!p.counts) {
-        if (rank < target) write_vocab<false, device::kWarpSize>(p, req, rank, winners[i], lane);
+        if (rank < target) write_vocab<false, device::kWarpSize>(p, req, rank, ws.winners[i], lane);
         continue;
       }
     }
     if (lane == 0 && rank < target) {
-      uint64_t key = winners[i];
+      uint64_t key = ws.winners[i];
       if constexpr (First) {
         // Normalize after ranking so large priors cannot round distinct logits into ties.
-        key = raw_key(score_key(vocab_value(key), norms[0], req.prior[0]), key);
+        key = raw_key(score_key(vocab_value(key), ws.norms[0], req.prior[0]), key);
       }
       if (ParallelKV || p.counts) {
-        keys[rank] = key;
+        ws.keys[rank] = key;
       } else {
         write_vocab<false>(p, req, rank, key);
       }
     }
   }
   if (ParallelKV || p.counts) {
-    phase = segment_sync(state, phase);
-    if (block == 0) route_stops<ParallelKV>(p, req, keys, aux, target);
+    phase = segment_sync(ws.token_state, phase);
+    if (block == 0) route_stops<ParallelKV>(p, req, ws.keys, s.aux, target);
     if constexpr (ParallelKV) {
       // Publish all W parent IDs, including the padded slots that inherit row zero.
-      segment_sync(state, phase);
+      segment_sync(ws.token_state, phase);
       for (int32_t i = first / device::kWarpSize; i < width; i += stride / device::kWarpSize) {
         copy_vocab_kv<device::kWarpSize>(p, req, i, static_cast<int32_t>(p.parents[req.offset + i]), lane);
       }

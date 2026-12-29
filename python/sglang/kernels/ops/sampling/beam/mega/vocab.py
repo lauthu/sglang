@@ -144,6 +144,7 @@ def _select_vocab(
         return None
     blocks = min(module.capacity // num_requests, max(_MIN_CTAS, max(beam_widths)))
     try:
+        # Each request borrows its own slice of int64[vocab_words] for this launch.
         scratch = logits.new_empty((packed.vocab_words,), dtype=torch.int64)
         out = packed.outputs(stops=packed.has_stops)
     except torch.cuda.OutOfMemoryError:

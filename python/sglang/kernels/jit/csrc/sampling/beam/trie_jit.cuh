@@ -29,8 +29,16 @@ struct Trie {
     return resident;
   }
 
-  // D0 reads [rows, vocab] logits with C <= 16384. D1/D2 read [rows, C] logits
-  // with C <= 8192 and one packed K1 stats row per logit row. All widths fit MAX_WINNERS.
+  // Host views for one launch. R = num_requests, W = total_width, C = codes.
+  // All tensors are contiguous. D0 takes logits[num_rows, vocab_size] (C <= 16384),
+  // children[C] and index[1, C] as the mask. ptr is unused. D1/D2 take
+  // logits[num_rows, C] (C <= 8192), packed stats[num_rows, tiles_per_row],
+  // ptr[num_parent_rows + 1], children[num_edges] and only sparse D2 uses
+  // index[ceil(C*C/32), 2]. Only D1 has kv[num_req_slots, kv_pitch] and
+  // old_kv/new_kv[W, 1]. Absent optional tensors bind to null.
+  // tokens, parents and scores each have shape [W]. Nonfinal prefix is
+  // [W, Depth + 1]. scratch[layout.total_words] holds only the workspace.
+  // words or table holds R records plus any CTA boundaries (see requests).
   static void
   run(Tensor logits,
       OptionalTensor stats,
@@ -67,17 +75,18 @@ struct Trie {
     p.out_prefix = optional_ptr<int64_t>(prefix);
     p.token_start = token_start;
     p.codebook_size = codes;
-    const TrieWorkspace layout(num_requests, tokens.size(0), codes, max_degree, Depth == 0);
-    CHECK_HOST(scratch.size(0) == layout.words);
-    auto* base = static_cast<uint64_t*>(scratch.data_ptr());
-    p.state = reinterpret_cast<int32_t*>(base);
-    p.winners = base + layout.winners;
-    p.keys = base + layout.keys;
+    const TrieWorkspaceLayout layout(num_requests, tokens.size(0), codes, max_degree, Depth == 0);
+    CHECK_HOST(scratch.size(0) == layout.total_words);
+    // Bind the typed views of scratch[layout.total_words] without copying device data.
+    const auto workspace = layout.view(static_cast<uint64_t*>(scratch.data_ptr()));
+    p.state = workspace.state;
+    p.winners = workspace.winners;
+    p.keys = workspace.keys;
     if constexpr (Depth == 0) {
       p.vocab_size = static_cast<int32_t>(logits.size(1));
       p.max_degree = max_degree;
       p.mask = optional_ptr<uint8_t>(index);
-      p.partial = reinterpret_cast<float*>(base + layout.extra);
+      p.partial = workspace.partial;
     } else {
       p.stats = optional_ptr<float2>(stats);
       p.tiles_per_row = static_cast<int32_t>(stats.value().size(1));
@@ -88,8 +97,8 @@ struct Trie {
       p.new_kv = optional_ptr<int32_t>(new_kv);
       p.kv_pitch = kv.has_value() ? kv.value().size(1) : 0;
       p.key_stride = layout.key_stride;
-      p.raw = reinterpret_cast<uint32_t*>(base + layout.extra);
-      p.raw_winners = p.raw + (layout.extra - layout.keys);
+      p.raw = workspace.raw;
+      p.raw_winners = workspace.raw_winners;
       if constexpr (!Table) {
         // Inline requests have equal widths. Batch rows only when CTAs have
         // multiple parents, at most two warp loads each, and only row 0 pads.

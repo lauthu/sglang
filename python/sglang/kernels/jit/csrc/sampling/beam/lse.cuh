@@ -25,6 +25,9 @@ SGL_DEVICE float max_nan(float a, float b) {
 
 namespace sglang::beam {
 
+// Reduction buffers are required, disjoint and contiguous. Indices count
+// elements of the pointed-to type. Each CTA owns its shared storage.
+
 using device::beam::ptx::max_nan;
 SGL_DEVICE float exp_fast(float x) {
   return device::activation::ptx::ex2_approx_ftz(__fmul_rn(x, device::math::log2e));
@@ -33,8 +36,9 @@ SGL_DEVICE float log_fast(float x) {
   return __fmul_rn(device::ptx::lg2_approx_ftz(x), device::math::loge2);
 }
 
-// All threads participate. The first barrier publishes one float per warp,
-// and the last lets the caller reuse shared storage immediately.
+// All threads participate. The first barrier publishes one float per warp
+// in shared warp[WARPS_PER_CTA], indexed by warp ID. The final barrier
+// lets the caller reuse that storage immediately.
 template <bool Add>
 SGL_DEVICE float block_reduce(float x, float* warp) {
   const int t = threadIdx.x;
@@ -76,6 +80,7 @@ SGL_DEVICE float2 butterfly(float2 v) {
 
 // Keep the 256-thread tile assignment and warp butterfly identical for
 // standalone merge, single-row decode and multi-row decode.
+// Global stats[tiles] is one read-only row of K1 float2 pairs in tile order.
 SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ stats, int tiles) {
   float2 v{-CUDART_INF_F, 0.f};
   for (int i = threadIdx.x; i < tiles; i += THREADS_PER_CTA)
@@ -84,8 +89,10 @@ SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ stats, int tiles) 
 }
 
 // Both the standalone merge and D1/D2 consume the same packed K1 partials.
+// Global stats[tiles] holds one row. Shared warp[WARPS_PER_CTA, 2] stores
+// consecutive FP32 (peak, shifted sum) pairs at stride two per warp.
 // Warp zero merges the warp leaders' pairs and broadcasts (peak, log mass)
-// through shared memory. All threads must read it before the next row.
+// through warp[0:2]. All threads must read it before the next row.
 SGL_DEVICE float2 reduce_row(const float2* __restrict__ stats, int tiles, float* warp) {
   const int t = threadIdx.x;
   float2 v = row_warp_partial(stats, tiles);

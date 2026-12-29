@@ -30,6 +30,8 @@ struct Cooperative {
     });
   }
 
+  // CUDA copies p by value. Its device pointers borrow caller-owned
+  // buffers through kernel completion, including each graph replay.
   template <class Params>
   static void launch(const Params& p, DLDevice device, int32_t blocks, int32_t grid_rows) {
     CHECK_HOST(blocks > 0 && grid_rows > 0 && int64_t{blocks} * grid_rows <= capacity(device.device_id));
@@ -37,13 +39,18 @@ struct Cooperative {
   }
 };
 
+// Borrow T[t.shape...] with the caller-supplied logical shape and strides,
+// or return null for an absent tensor. Casting preserves the base address
+// and exposes t's storage in units of T (e.g. one float2 per packed int64).
 template <typename T>
 inline T* optional_ptr(const OptionalTensor& t) {
   return t.has_value() ? static_cast<T*>(t.value().data_ptr()) : nullptr;
 }
 
-// The device table may include trailing int64 CTA boundaries. Inline
-// records are copied into the launch parameters in the same field order.
+// Both layouts start with [num_requests, stride] row-major int64 fields.
+// Table mode requires contiguous device storage followed by [boundaries]
+// int64 CTA offsets and ignores host words. Inline mode copies host words
+// into the launch parameters in the same field order and needs no table.
 template <typename Request, bool Table>
 inline void requests(
     Requests<Request, Table>& p,
@@ -62,11 +69,12 @@ inline void requests(
         .with_device<kDLCUDA>()
         .with_dtype<int64_t>()
         .verify(records);
+    // The borrowed Request[num_requests] aliases the device table up to the offsets.
     p.records = static_cast<const Request*>(records.data_ptr());
   } else {
     CHECK_HOST(num_requests <= MAX_INLINE_REQUESTS && words.size() == num_requests * stride);
     for (int i = 0; i < num_requests; i++) {
-      int64_t record[stride];
+      int64_t record[stride];  // Host staging for one request, copied before the next iteration.
       for (int j = 0; j < stride; j++)
         record[j] = words[i * stride + j];
       std::memcpy(&p.records[i], record, sizeof(Request));

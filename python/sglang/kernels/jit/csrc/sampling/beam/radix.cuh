@@ -10,6 +10,10 @@
 
 namespace sglang::beam {
 
+// All spans below are contiguous, indexed in elements and non-null unless
+// marked optional. Each request owns disjoint global slices for a selection
+// round. Each CTA reuses its own shared scratch between passes.
+
 // Rank and size within the CTAs cooperating on one request. A rectangular
 // grid uses each grid row as a group. Persistent decode supplies its own bounds.
 struct CTAGroup {
@@ -17,9 +21,10 @@ struct CTAGroup {
   int32_t size = static_cast<int32_t>(gridDim.x);
 };
 
-// Phase zero publishes initialization across the resident grid. Requests
-// can then take different numbers of passes. For a multi-CTA group, each CTA contributes one
-// arrival per local phase, so the cumulative counter needs no reset.
+// Phase zero publishes initialization across the resident grid and ignores
+// state. Later phases use this round's global int32 state[RADIX_STATE_INTS].
+// Requests can take different numbers of passes. In a multi-CTA group each
+// CTA contributes one arrival per local phase, so the counter needs no reset.
 SGL_DEVICE int segment_sync(int* state, int phase, CTAGroup ctas = {}) {
   if (phase == 0) {
     cooperative_groups::this_grid().sync();
@@ -55,6 +60,9 @@ SGL_DEVICE uint64_t pack(uint32_t key, int slot) {
   return raw_key(key, ~static_cast<uint32_t>(slot));
 }
 
+// One warp ranks slot index within the live prefix winners[0:kept], in global
+// memory or its shared copy in indirect Trie decode. raw[0:kept] holds the
+// matching global raw logit keys when Raw is true, otherwise raw is null.
 template <bool Raw>
 SGL_DEVICE int winner_rank(const uint64_t* winners, int kept, int index, const uint32_t* raw, int row_size) {
   const auto mine = winners[index];
@@ -78,6 +86,7 @@ SGL_DEVICE int winner_rank(const uint64_t* winners, int kept, int index, const u
   return device::warp::reduce_sum<32>(greater);
 }
 
+// Zero this CTA's shared hist[RADIX_BINS] before counting the next digit.
 SGL_DEVICE void reset_hist(int* hist) {
 #pragma unroll
   for (int j = 0; j < RADIX_BINS; j += THREADS_PER_CTA)
@@ -87,10 +96,13 @@ SGL_DEVICE void reset_hist(int* hist) {
 SGL_DEVICE int first_digit(uint32_t key) {
   return key >> (32 - RADIX_DIGIT_BITS);
 }
+// digit indexes one bin in shared hist[RADIX_BINS].
 SGL_DEVICE void add_hist(int* hist, int digit) {
   atomicAdd(hist + digit, 1);
 }
 
+// Accumulate shared hist[RADIX_BINS] into global dest[RADIX_BINS], a
+// single pass in state. The group barrier before choose makes it readable.
 SGL_DEVICE void publish(int* hist, int* dest) {
   __syncthreads();
 #pragma unroll
@@ -101,6 +113,8 @@ SGL_DEVICE void publish(int* hist, int* dest) {
 }
 
 // Scan the descending histogram to locate the rank inside the boundary bin.
+// Copy global src[RADIX_BINS] into shared hist[RADIX_BINS] in reverse.
+// Shared aux[CTA_AUX_INTS] holds warp sums and the three cutoff fields.
 SGL_DEVICE int choose(const int* src, int& need, int& equal, int* hist, int* aux) {
   constexpr int N = RADIX_BINS / THREADS_PER_CTA;
   const int t = threadIdx.x;
@@ -110,7 +124,7 @@ SGL_DEVICE int choose(const int* src, int& need, int& equal, int* hist, int* aux
   for (int j = 0; j < RADIX_BINS; j += THREADS_PER_CTA)
     hist[t + j] = src[RADIX_BINS - 1 - t - j];
   __syncthreads();
-  int counts[N], total = 0;
+  int counts[N], total = 0;  // This thread's consecutive bins from the reversed histogram.
 #pragma unroll
   for (int j = 0; j < N; j++) {
     counts[j] = hist[N * t + j];
@@ -145,12 +159,12 @@ SGL_DEVICE int choose(const int* src, int& need, int& equal, int* hist, int* aux
 // Each CTA builds a private histogram and scans the combined counts in the
 // same order. Only the cutoff bin needs another digit when too many keys tie.
 struct Radix {
-  int* state;
-  int* hist;
-  int* aux;
-  const uint64_t* keys;
-  const uint32_t* raw;
-  int n, width;  // Candidate count and requested top-k.
+  int* state;            // Global [RADIX_STATE_INTS] counters, histograms and barrier.
+  int* hist;             // Shared [RADIX_BINS] counts by digit.
+  int* aux;              // Shared [CTA_AUX_INTS] scan scratch.
+  const uint64_t* keys;  // Global [n] packed keys in candidate-slot order.
+  const uint32_t* raw;   // Global [n] raw logit keys in the same slots, null for prefill.
+  int n, width;          // Candidate count and requested top-k.
   CTAGroup ctas;
 
   // The score producer contributes the first digit. Stop once all ties fit the rank buffer.
@@ -164,6 +178,7 @@ struct Radix {
       const int shift = (RADIX_PASSES_PER_KEY - pass - 1) * 32 / RADIX_PASSES_PER_WORD;
       const int prev = (RADIX_PASSES_PER_KEY - pass) * 32 / RADIX_PASSES_PER_WORD;
       constexpr int raw_start = RADIX_PASSES_PER_WORD + 1;  // After the score digits and the parent.
+      // Global dest[RADIX_BINS] aliases one histogram in state for this pass.
       int* dest = state + STATE_HISTOGRAMS + (Raw ? (pass + raw_start) % RADIX_PASSES_PER_KEY : pass) * RADIX_BINS;
       if constexpr (Raw) {
         // Clear the score and parent bins only when the raw passes wrap around.
@@ -197,15 +212,19 @@ struct Radix {
   }
 };
 
+// CTAs for one request publish the first global [RADIX_BINS] histogram at
+// state + STATE_HISTOGRAMS. Compact Trie rows pass n = -1 until the first
+// barrier publishes the actual candidate count.
+// The last barrier publishes the first kept winner slots in insertion order.
 template <bool Raw, int MinPass = 2>
 SGL_DEVICE int select_topk(
-    int* state,
-    uint64_t* winners,
-    const uint64_t* keys,
-    const uint32_t* raw,
-    uint32_t* raw_winners,
-    int* hist,
-    int* aux,
+    int* state,             // Global [RADIX_STATE_INTS] for this round.
+    uint64_t* winners,      // Global [MAX_WINNERS] packed output keys.
+    const uint64_t* keys,   // Global [n] packed candidates.
+    const uint32_t* raw,    // Global [n] raw keys parallel to keys, null unless Raw.
+    uint32_t* raw_winners,  // Global [MAX_WINNERS] parallel to winners, null unless Raw.
+    int* hist,              // Shared [RADIX_BINS] seeded by the score producer.
+    int* aux,               // Shared [CTA_AUX_INTS] for choose.
     int n,
     int width,
     int& phase,
@@ -223,6 +242,7 @@ SGL_DEVICE int select_topk(
   if constexpr (Raw) {
     if (kept > MAX_WINNERS) {
       // Isolate the boundary parent before breaking its ties by raw value.
+      // Global dest[RADIX_BINS] aliases the state histogram after the score digits.
       int* dest = state + STATE_HISTOGRAMS + RADIX_PASSES_PER_WORD * RADIX_BINS;
       reset_hist(hist);
       for (int i = first; i < n; i += stride) {
