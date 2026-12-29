@@ -19,7 +19,7 @@ codebooks are invalid.
 [Environment settings](../../python/sglang/srt/environ.py) use the `SGLANG_` prefix.
 `ENABLE_BEAM_MEGA_SELECTION`, `ENABLE_BEAM_DECODE_GRAPH`,
 `ENABLE_BEAM_TRIE_SELECTION_GRAPH` and `ENABLE_BEAM_SHARED_CONTEXT_ATTENTION` default
-to false. Models without a trie keep their existing selection path.
+to false. `USE_BEAM_FAST_VOCAB_SELECTION` defaults to true.
 `BEAM_DECODE_GRAPH_FIXED_WIDTH` is unset.
 
 ```mermaid
@@ -62,6 +62,12 @@ Incompatible layouts or insufficient workspace can trigger fallback before launc
 | Trie D0 | [Root selection](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) from contiguous FP32 full logits. `33 <= W <= 2048`, `33 <= C <= 16384`, `2048 <= V <= 2^21`. | [Constrained row Top-K](../../python/sglang/srt/beam_search/trie_constraint.py) and ordinary selection. Spawn members after choosing A. |
 | Dense trie D1, full projection | [Fused K1](../../python/sglang/kernels/ops/gemm/beam/trie_head_projection.py), persistent K2 and one remapped KV slot per parent. `33 <= W <= 2048`, `33 <= C <= 8192`. | Compact SID logits with merged normalizers or full logits. Select and remap KV per request. |
 | Final trie D2 | Same decode limits as full D1. [Dense children or CSR index](../../python/sglang/kernels/ops/sampling/beam/trie_metadata.py), full K1 and final K2 without KV remap. | Ordinary dense or CSR constrained selection and final Top-W. |
+| No trie, prefill | Fast vocabulary selection enabled, [contiguous FP32 logits](../../python/sglang/kernels/ops/sampling/beam/mega/vocab.py), `8192 < V < 2^30`, `33 <= W <= 2048`, `2W <= V`, `W * V < 2^31`. | Full logits, row normalization, Top-K and [joint selection](../../python/sglang/srt/beam_search/joint_select.py). |
+| No trie, decode | Same fast vocabulary setting, width and index bounds as prefill. Up to 256 remapped KV slots per beam. [Native K2](../../python/sglang/kernels/jit/csrc/sampling/beam/vocab.cuh) accepts FP32 or supported shared-context BF16 logits, including padded row strides. | Ordinary selection on the model's output dtype. |
+
+On [nonfinal vocabulary steps with stops](../../test/registered/kernels/ops/sampling/test_mega_beam_vocab.py),
+K2 selects `2W` candidates and separates finished beams from survivors. Both prefill and decode require `W <= 1024` on these steps.
+Otherwise it selects `W`. Final steps skip KV writes.
 
 ## Follow one SID request
 
@@ -95,8 +101,9 @@ most 256 after D0. The other rows start at `-inf`. K2 still returns 1,800 beams.
 **Numerics.** The standalone CUDA reduction and K2 share the [FP32 tile merge](../../python/sglang/kernels/jit/csrc/sampling/beam/lse.cuh).
 If the standalone kernel is unavailable or has not been prepared for graph capture,
 PyTorch merges the tile statistics with FP64 accumulation. Low score bits can differ.
-Trie D0 uses a full-vocabulary FP32 reduction without startup calibration.
-Reduction order can vary with batch size and differ from the reference.
+Trie D0 and [native vocabulary selection](../../python/sglang/kernels/jit/csrc/sampling/beam/native_row_norm.cuh)
+use full-vocabulary FP32 reductions without startup calibration. Reduction order
+can vary with batch size in D0 and differ from the reference in both paths.
 Low score bits and close ties can change. Exact NaN ordering is unspecified.
 See the [precision tests](../../test/registered/kernels/ops/sampling/test_mega_beam_reduction.py)
 and [trie replay and KV tests](../../test/registered/kernels/ops/sampling/test_mega_beam_trie.py).
@@ -119,7 +126,7 @@ device pointers. Its beam width is independent of the record count.
 
 ## How K2 assigns CTAs
 
-D0 uses a fixed CTA team per request.
+D0 and full-vocabulary selection use a fixed CTA team per request.
 Only Trie decode with a device table appends group boundaries to the records.
 The [launcher](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) puts
 `min(num_requests, gridDim.x) + 1` int64 offsets at the end of the table.

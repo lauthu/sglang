@@ -828,7 +828,7 @@ class Envs:
     SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
     # Replay original trie selection per request, including Mega fallbacks.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
-    # Enable MegaBeamSelection for trie beams, including
+    # Enable MegaBeamSelection for trie and full-vocabulary beams, including
     # segmented cooperative selection on SM90, SM100 and SM120.
     SGLANG_ENABLE_BEAM_MEGA_SELECTION = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.

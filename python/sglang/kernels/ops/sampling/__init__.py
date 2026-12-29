@@ -208,13 +208,15 @@ for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
 del _op
 
-# Cooperative trie prefill and decode can decline before launch.
-register_op(
-    "sampling.try_select_single_trie",
-    KernelBackend.JIT,
-    frozenset(
-        CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
-        for sm in ((9, 0), (10, 0), (12, 0))
-    ),
-    target="sglang.kernels.ops.sampling.beam.mega.trie:try_select_trie",
-)
+# Cooperative prefill and decode selectors can decline before launch.
+for _kind in ("trie", "vocab"):
+    register_op(
+        f"sampling.try_select_single_{_kind}",
+        KernelBackend.JIT,
+        frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+            for sm in ((9, 0), (10, 0), (12, 0))
+        ),
+        target=f"sglang.kernels.ops.sampling.beam.mega.{_kind}:try_select_{_kind}",
+    )
+del _kind

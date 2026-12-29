@@ -86,9 +86,12 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
+    from typing import Union
+
     from sglang.srt.beam_search.mega_selection import (
         MegaBeamSelector,
         MegaGroupResult,
+        MegaVocabBeamSelector,
     )
     from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
     from sglang.srt.configs.model_config import ModelConfig
@@ -148,19 +151,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
     # Read from SGLANG_USE_BEAM_FAST_VOCAB_SELECTION in __post_init__.
     _use_fast_vocab_selection: bool = False
-    _mega_selector: Optional[MegaBeamSelector] = None
+    _mega_selector: Optional[Union[MegaBeamSelector, MegaVocabBeamSelector]] = None
 
     def __post_init__(self) -> None:
         self._use_fast_vocab_selection = envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        use_mega = (
+            mega_selection_enabled()
+            and torch.device(self.req_to_token_pool.device).type == "cuda"
+        )
         config = get_beam_trie_config(self.model_config)
         if config is not None:
             self.trie_constraint = BeamTrieConstraint.load(
                 config, self.req_to_token_pool.device
             )
-            if (
-                mega_selection_enabled()
-                and torch.device(self.req_to_token_pool.device).type == "cuda"
-            ):
+            if use_mega:
                 from sglang.srt.beam_search.mega_selection import MegaBeamSelector
 
                 self._mega_selector = MegaBeamSelector(
@@ -172,6 +176,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
 
                 self._trie_selection_graph_cache = TrieSelectionGraphCache()
+        elif (
+            use_mega
+            and self._use_fast_vocab_selection
+            and self.model_config.vocab_size > 0
+        ):
+            from sglang.srt.beam_search.mega_selection import MegaVocabBeamSelector
+
+            self._mega_selector = MegaVocabBeamSelector(self.model_config.vocab_size)
 
     def _storage(self):
         """Where member rows and their token ids are taken and given back."""

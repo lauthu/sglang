@@ -10,6 +10,12 @@
 
 namespace sglang::device::beam::ptx {
 
+// The native normalizer preserves subnormals. K1 tile pairs use FTZ.
+SGL_DEVICE float ex2(float x) {
+  float y;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
 SGL_DEVICE float max_nan(float a, float b) {
   float y;
   asm("max.NaN.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));

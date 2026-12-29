@@ -11,6 +11,12 @@ namespace sglang::beam {
 constexpr int THREADS_PER_CTA = 256;
 constexpr int WARPS_PER_CTA = THREADS_PER_CTA / 32;
 
+// Logits per thread, per reduction step and per vocabulary tile.
+constexpr int NATIVE_ITEMS = 64;
+constexpr int NATIVE_STEP = THREADS_PER_CTA * NATIVE_ITEMS;
+constexpr int VOCAB_TILE = 128;
+constexpr int TILES_PER_STEP = NATIVE_STEP / VOCAB_TILE;
+
 // Each 32-bit half of a packed key consumes three radix digits (11, 11, 10 bits).
 constexpr int RADIX_PASSES_PER_WORD = 3;
 constexpr int RADIX_PASSES_PER_KEY = 2 * RADIX_PASSES_PER_WORD;
@@ -18,11 +24,13 @@ constexpr int RADIX_DIGIT_BITS = (32 + RADIX_PASSES_PER_WORD - 1) / RADIX_PASSES
 constexpr int RADIX_BINS = 1 << RADIX_DIGIT_BITS;
 constexpr int MAX_WINNERS = RADIX_BINS;  // The parent tie-break pass needs one bin per parent.
 
-// CTA-local int32 scratch starts with one sum per warp.
+// CTA-local int32 scratch starts with one sum per warp. After selection,
+// stop routing reuses the warp sums and the first scalar for the finished count.
 constexpr int AUX_CUTOFF_DIGIT = WARPS_PER_CTA;
 constexpr int AUX_REMAINING_NEED = AUX_CUTOFF_DIGIT + 1;
 constexpr int AUX_CUTOFF_COUNT = AUX_REMAINING_NEED + 1;
 constexpr int CTA_AUX_INTS = AUX_CUTOFF_COUNT + 1;
+constexpr int AUX_FINISHED_COUNT = AUX_CUTOFF_DIGIT;
 
 // Global state for one request and selection round, in int32 elements.
 // | candidates | winners | histograms[passes][bins] | queue | arrivals |
@@ -96,6 +104,68 @@ struct TrieWorkspaceLayout {
   }
 };
 
+// Vocab partitions the launch by request. Python stores the start of each
+// slice in scratch_offset. Each CTA computes the same layout for its request.
+//
+// | keys | winners | norms | tile_state | token_state | raw | raw_winners |
+// Each slice starts with K = max(tile_count, tile_target * VOCAB_TILE)
+// candidate slots, M = MAX_WINNERS winner slots and tasks float2 pairs.
+// Prefill has one parent and one task per NATIVE_STEP logits (round up).
+// Decode has width parents and one task per parent. tile_count is the
+// number of tiles across parents, tile_target = min(tile_count, target).
+// target is width, doubled for this request when stop_count is nonzero.
+// The two uint32 regions exist only on decode and share one final rounding.
+// Tile selection publishes winners before expansion overwrites the tile keys.
+// Token selection reuses winners after the request barrier. Separate
+// states keep the second histogram independent of the first round's barriers.
+struct VocabWorkspaceView {
+  uint64_t* keys;         // [K] tile keys, expanded token keys, then sorted keys for stop routing
+  uint64_t* winners;      // [M] packed winners from the current round
+  float2* norms;          // [tasks] prefill step pairs or one (peak, log mass) per decode parent
+  int32_t* tile_state;    // [RADIX_STATE_INTS] tile round, both rows [2, RADIX_STATE_INTS] during clear
+  uint32_t* raw;          // [K] sortable raw logits on decode, else null
+  uint32_t* raw_winners;  // [M] raw winner keys on decode, else null
+
+  // [RADIX_STATE_INTS] second row. Compute its address when token selection
+  // starts so the pointer need not stay live across the tile round.
+  SGL_DEVICE_HOST int32_t* token_state() const {
+    return tile_state + RADIX_STATE_INTS;
+  }
+};
+
+struct VocabWorkspaceLayout {
+  bool prefill;
+  int32_t tiles, tasks, tile_count, tile_target, candidate_slots;
+  int32_t winners_offset, norms_offset, tile_state_offset, token_state_offset, raw_offset, total_words;
+
+  SGL_DEVICE_HOST constexpr VocabWorkspaceLayout(int32_t vocab, int32_t width, int32_t target, bool first)
+      : prefill(first),
+        tiles((vocab + VOCAB_TILE - 1) / VOCAB_TILE),
+        tasks(first ? (vocab + NATIVE_STEP - 1) / NATIVE_STEP : width),
+        tile_count(first ? tiles : width * tiles),
+        tile_target(target < tile_count ? target : tile_count),
+        candidate_slots(tile_count > tile_target * VOCAB_TILE ? tile_count : tile_target * VOCAB_TILE),
+        winners_offset(candidate_slots),
+        norms_offset(winners_offset + MAX_WINNERS),
+        tile_state_offset(norms_offset + tasks),
+        token_state_offset(tile_state_offset + RADIX_STATE_WORDS),
+        raw_offset(token_state_offset + RADIX_STATE_WORDS),
+        total_words(raw_offset + (first ? 0 : (candidate_slots + MAX_WINNERS + 1) / 2)) {}
+
+  // base [total_words] starts at this request's scratch_offset. On prefill
+  // raw_offset is the end of the slice and neither raw array is present.
+  SGL_DEVICE_HOST VocabWorkspaceView view(uint64_t* base) const {
+    VocabWorkspaceView ws;
+    ws.keys = base;
+    ws.winners = base + winners_offset;
+    ws.norms = reinterpret_cast<float2*>(base + norms_offset);
+    ws.tile_state = reinterpret_cast<int32_t*>(base + tile_state_offset);
+    ws.raw = prefill ? nullptr : reinterpret_cast<uint32_t*>(base + raw_offset);
+    ws.raw_winners = prefill ? nullptr : ws.raw + candidate_slots;
+    return ws;
+  }
+};
+
 // Static shared memory per Trie CTA, in declaration order. The union occupies
 // max(sizeof(hist), sizeof(order)) bytes. The tail adds 2 * WARPS_PER_CTA floats
 // and CTA_AUX_INTS + 1 int32s.
@@ -113,6 +183,27 @@ struct TrieSharedStorage {
   float warp[2 * WARPS_PER_CTA];  // [WARPS_PER_CTA, 2] decode pairs, D0 uses the first WARPS_PER_CTA scalars
   int32_t aux[CTA_AUX_INTS];      // [CTA_AUX_INTS] warp sums and cutoff fields
   int32_t base;                   // D0 padding code or decode candidate reservation
+};
+
+// Static shared memory per Vocab CTA. vocab_kernel declares each array
+// separately so the compiler can place them independently. Packing these
+// arrays into a single object changes register allocation on SM90/100/120.
+// There are no fixed offsets between arrays. All indices count 4-byte elements.
+//
+// | hist | aux | warp | + scalar loads only | partial |
+// Common size = RADIX_BINS + CTA_AUX_INTS + WARPS_PER_CTA elements.
+// Both rounds reuse hist after reset and aux after the scan. After ranking,
+// the routing CTA reuses aux for survivor counts. The step reduction
+// releases warp and partial before the next step can overwrite them.
+struct VocabSharedStorage {
+  using Histogram = int32_t[RADIX_BINS];  // Per-pass counts by radix digit.
+  using Aux = int32_t[CTA_AUX_INTS];      // Scan/cutoff or EOS routing.
+  using Warp = float[WARPS_PER_CTA];      // One normalization partial per warp.
+
+  // Scalar loads use [NATIVE_ITEMS, WARPS_PER_CTA] tile maxima. The unused
+  // one-element placeholder on vector paths is eliminated by the compiler.
+  template <int Vec>
+  using Partial = uint32_t[Vec == 1 ? NATIVE_ITEMS * WARPS_PER_CTA : 1];
 };
 
 }  // namespace sglang::beam

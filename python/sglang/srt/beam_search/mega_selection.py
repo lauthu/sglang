@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Batched beam prefill and decode for trie selection."""
+"""Batched beam prefill and decode for trie and full-vocabulary selection."""
 
 from __future__ import annotations
 
@@ -26,11 +26,13 @@ from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
     MAX_BEAM_WIDTH,
     MAX_DECODE_CODES,
+    MAX_KV_REMAP_LEN,
     MAX_ROOT_CODES,
     SMALL_TOPK_LIMIT,
     TRIE_DECODE_STEPS,
     BeamProjection,
     CuteTrieSelection,
+    CuteVocabSelection,
     valid,
 )
 from sglang.srt.beam_search.beam_group import BeamGroup
@@ -125,12 +127,13 @@ class _SegmentedSelector:
         # A selector is bound to one device and one candidate policy. The
         # immutable zero slots may be shared by outstanding scheduler ticks.
         if width not in self._no_finish:
-            ids = tokens.new_zeros(width)
+            capacity = width if isinstance(self, MegaBeamSelector) else 2 * width
+            ids = tokens.new_zeros(capacity)
             self._no_finish[width] = (
                 tokens.new_full((), width),
                 ids,
                 ids,
-                tokens.new_zeros(width, dtype=torch.float32),
+                tokens.new_zeros(capacity, dtype=torch.float32),
                 tokens.new_zeros(()),
             )
         return self._no_finish[width]
@@ -139,7 +142,7 @@ class _SegmentedSelector:
         self,
         step: MegaSelectStep,
         widths: list[int],
-        selected: CuteTrieSelection,
+        selected: CuteVocabSelection | CuteTrieSelection,
     ) -> tuple[list[MegaGroupResult], torch.Tensor]:
         # Split a whole field in one call. A singleton already owns its full view.
         def split(field):
@@ -153,14 +156,25 @@ class _SegmentedSelector:
             results = [MegaGroupResult(FinalSelect(*row)) for row in rows]
             return results, selected.tokens
 
-        prefixes = split(selected.prefix_codes)
+        trie = isinstance(self, MegaBeamSelector)
+        prefixes = split(selected.prefix_codes) if trie else None
         remap = selected.old_kv is not None
         if remap:
             old, new = split(selected.old_kv), split(selected.new_kv)
         results = []
         for i, row in enumerate(rows):
-            finish = self._empty_finish(row[0], widths[i])
-            prefix = prefixes[i]
+            if trie or selected.num_survivors is None:
+                finish = self._empty_finish(row[0], widths[i])
+            else:
+                candidates = slice(*selected.cand_2w_offsets[i : i + 2])
+                finish = (
+                    selected.num_survivors[i],
+                    selected.fin_tokens[candidates],
+                    selected.fin_parent_idx[candidates],
+                    selected.fin_cum_logprobs[candidates],
+                    selected.num_finished[i],
+                )
+            prefix = prefixes[i] if trie else None
             orphans = (old[i], new[i]) if remap else None
             selection = SelectResult(*row, *finish)
             results.append(MegaGroupResult(selection, prefix, orphans))
@@ -172,8 +186,14 @@ class _SegmentedSelector:
         if not depth:
             return MegaSelectStep(0, final, 0)
         kv_len = 0 if final else group.leader.kv.kv_committed_len - group.prompt_len
-        if (depth, final, kv_len) not in TRIE_DECODE_STEPS:
-            return None
+        if isinstance(self, MegaBeamSelector):
+            if (depth, final, kv_len) not in TRIE_DECODE_STEPS:
+                return None
+        else:
+            # Vocabulary decode shares a kernel across depths for the same KV length.
+            depth = 1
+            if not 0 <= kv_len <= MAX_KV_REMAP_LEN:
+                return None
         return MegaSelectStep(depth, final, kv_len)
 
     def select_segments(
@@ -300,6 +320,67 @@ class MegaBeamSelector(_SegmentedSelector):
         )
 
 
+class MegaVocabBeamSelector(_SegmentedSelector):
+    """Serve W=33..2048 for prefill and decode, with W*V < 2**31.
+
+    Nonfinal steps with stop tokens need space for 2W candidates.
+    """
+
+    def __init__(self, vocab_size: int) -> None:
+        super().__init__(int(vocab_size))
+        self._native_dtypes: set[torch.dtype] = set()
+        self._prefill_ready = False
+        # Token IDs encode parent * vocab_size + token in int32.
+        self._width_limit = min(MAX_BEAM_WIDTH, (2**31 - 1) // vocab_size)
+        if (
+            not mega_selection_enabled()
+            or not envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        ):
+            return
+        from sglang.kernels.ops.sampling.beam.mega import vocab
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        self._prefill_ready = vocab.prepare_vocab_prefill(
+            device, torch.float32, self._vocab_size
+        )
+        width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
+        if width is not None and not SMALL_TOPK_LIMIT < width <= self._width_limit:
+            return
+        # A batch may decline shared context, in which case logits are FP32.
+        shared = envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
+        dtypes = (torch.float32, torch.bfloat16) if shared else (torch.float32,)
+        for dtype in dtypes:
+            if vocab.prepare_native_decode(device, dtype, self._vocab_size):
+                self._native_dtypes.add(dtype)
+
+    def can_select(self, group: BeamGroup) -> bool:
+        width = group.beam_width
+        if not SMALL_TOPK_LIMIT < width <= self._width_limit:
+            return False
+        # Reject oversized 2W requests before grouping them with eligible rows.
+        if (
+            width > MAX_BEAM_WIDTH // 2
+            and group.stop_token_ids.numel()
+            and not group.next_step_is_final()
+        ):
+            return False
+        if group.num_generated:
+            return bool(self._native_dtypes)
+        return 2 * width <= self._vocab_size
+
+    def can_fuse_prefill(self, group: BeamGroup) -> bool:
+        return self._prefill_ready and self.can_select(group)
+
+    def try_select(self, step, groups, **inputs) -> CuteVocabSelection | None:
+        from sglang.kernels.ops.sampling.beam.mega.vocab import _select_vocab
+
+        return _select_vocab(
+            **inputs,
+            first_step=step.depth == 0,
+            stop_token_ids=None if step.final else [g.stop_token_ids for g in groups],
+        )
+
+
 def launch_mega_segments(entries_by_step, select):
     """Pre-launch rejection leaves KV untouched. Bisect only rejected ranges,
     preserving scheduler order and leaving declined singletons for fallback.
@@ -333,6 +414,11 @@ def try_mega_prefill(selector, leaders, capture: BeamLogitsCapture):
     )
     if projection is None:
         return {}
+    if isinstance(selector, MegaVocabBeamSelector):
+        from sglang.kernels.ops.sampling.beam.mega.vocab import native_layout_ready
+
+        if not native_layout_ready(projection.logits, first=True):
+            return {}
     entries = ((pos, req.beam_group, None) for req, pos in leaders)
     return {
         pos: result
@@ -342,7 +428,7 @@ def try_mega_prefill(selector, leaders, capture: BeamLogitsCapture):
 
 
 def decode_projection(
-    selector: MegaBeamSelector | None,
+    selector: MegaBeamSelector | MegaVocabBeamSelector | None,
     capture: BeamLogitsCapture,
 ) -> BeamProjection | None:
     """Validate and rejoin K1 views once, before splitting groups or writing KV."""
@@ -353,6 +439,20 @@ def decode_projection(
     vocab = selector._vocab_size
     if vocab is None or leader.ndim != 2 or tail.ndim != 2:
         return None
+    if isinstance(selector, MegaVocabBeamSelector):
+        from sglang.kernels.ops.sampling.beam.mega.vocab import native_layout_ready
+
+        if (
+            stats is not None
+            or capture.leader_normalizer is not None
+            or leader.dtype not in selector._native_dtypes
+            or not native_layout_ready(leader)
+        ):
+            return None
+        return BeamProjection.from_views(
+            leader, tail, vocab, leader.dtype, allow_padded=True
+        )
+
     if not valid(
         stats,
         leader.device,
