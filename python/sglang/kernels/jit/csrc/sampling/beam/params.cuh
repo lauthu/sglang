@@ -29,8 +29,19 @@ struct TriePrefillRequest {
   int64_t leader, width, offset;
 };
 
+struct VocabRequest {
+  int64_t width, leader, tail, stop_count;
+  const int64_t* stops;    // [stop_count] sorted token IDs, null when empty
+  const float* prior;      // [1] on prefill, [width] on decode
+  const int64_t* kv_rows;  // [width] row IDs in table, null when kv_len == 0
+  int32_t*
+      table;  // [num_req_slots, kv_len] from the first remapped column, stride kv_pitch int32s, null if kv_len == 0
+  int64_t scratch_offset;  // First 64-bit word of this request's VocabWorkspaceLayout.
+  int64_t offset;
+};
 static_assert(sizeof(TrieDecodeRequest) == 8 * sizeof(int64_t));
 static_assert(sizeof(TriePrefillRequest) == 4 * sizeof(int64_t));
+static_assert(sizeof(VocabRequest) == 10 * sizeof(int64_t));
 
 // The kernel arguments hold up to MAX_INLINE_REQUESTS (8) records by value.
 // A non-null request_table selects a contiguous device array of num_requests
@@ -50,11 +61,13 @@ struct Requests {
   }
 };
 
-// Parallel arrays in rank order, with total_width slots in each array.
+// Parallel arrays in rank order. output_slots = total_width without stop
+// routing or 3 * total_width with it. Survivors start at offset. Finished
+// candidates occupy 2 * width slots at total_width + 2 * offset.
 struct Output {
-  int64_t* tokens;   // [total_width] vocabulary IDs
-  int64_t* parents;  // [total_width] request-local input beam indices
-  float* scores;     // [total_width] cumulative log probabilities
+  int64_t* tokens;   // [output_slots] vocabulary IDs
+  int64_t* parents;  // [output_slots] request-local input beam indices
+  float* scores;     // [output_slots] cumulative log probabilities
 };
 
 // Per-launch bindings copied from the host. The three workspace pointers
@@ -92,6 +105,18 @@ struct TriePrefillParams : Requests<TriePrefillRequest>, TrieOutput {
   const uint8_t* mask;  // [1, C] root membership, indexed by code
   float* partial;       // [num_requests, 2, THREADS_PER_CTA] maxima then shifted sums
   int32_t vocab_size, max_degree;
+};
+
+// Per-launch native vocabulary bindings. KV snapshots, outputs and scratch
+// are separate allocations. kv_len == 0 disables both KV buffers.
+struct VocabParams : Requests<VocabRequest>, Output {
+  const void* logits;             // T[num_rows, vocab_size], physical row stride logit_pitch elements of T
+  uint64_t* scratch;              // [sum(request.total_words)] concatenated VocabWorkspaceLayout slices
+  int32_t* old_kv;                // [total_width, kv_len] snapshot, null if disabled
+  int32_t* new_kv;                // [total_width, kv_len] remap, null if disabled
+  int64_t* counts;                // [2 * num_requests] survivor then finished counts, null without stop routing
+  int64_t kv_pitch, logit_pitch;  // Physical row strides in elements of the respective tensors.
+  int32_t vocab_size, kv_len, total_width;
 };
 
 }  // namespace sglang::beam
