@@ -668,3 +668,12 @@ del _dtype
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn
+
+for _fn in ("fused_trie_head_project", "merge_tile_stats"):
+    register_op(
+        f"gemm.{_fn}",
+        KernelBackend.JIT if _fn == "merge_tile_stats" else KernelBackend.CUTE_DSL,
+        spec.CUDA_SM90_ONLY | spec.CUDA_SM10X | _SM120,
+        module="beam.trie_head_projection",
+    )
+del _fn
