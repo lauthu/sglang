@@ -26,14 +26,14 @@ struct Cooperative {
       CHECK_CUDA(cudaDeviceGetAttribute(&supported, cudaDevAttrCooperativeLaunch, device));
       if (!supported) return 0;
       return static_cast<int32_t>(
-          host::runtime::get_blocks_per_sm(Kernel, BLOCK) * host::runtime::get_sm_count(device));
+          host::runtime::get_blocks_per_sm(Kernel, THREADS_PER_CTA) * host::runtime::get_sm_count(device));
     });
   }
 
   template <class Params>
-  static void launch(const Params& p, DLDevice device, int32_t blocks, int32_t teams) {
-    CHECK_HOST(blocks > 0 && teams > 0 && int64_t{blocks} * teams <= capacity(device.device_id));
-    host::LaunchKernel(dim3(blocks, teams), BLOCK, device, 0).enable_cooperative(true)(Kernel, p);
+  static void launch(const Params& p, DLDevice device, int32_t blocks, int32_t grid_rows) {
+    CHECK_HOST(blocks > 0 && grid_rows > 0 && int64_t{blocks} * grid_rows <= capacity(device.device_id));
+    host::LaunchKernel(dim3(blocks, grid_rows), THREADS_PER_CTA, device, 0).enable_cooperative(true)(Kernel, p);
   }
 };
 
@@ -42,32 +42,34 @@ inline T* optional_ptr(const OptionalTensor& t) {
   return t.has_value() ? static_cast<T*>(t.value().data_ptr()) : nullptr;
 }
 
-template <typename Group, bool Table>
+// The device table may include trailing int64 CTA boundaries. Inline
+// records are copied into the launch parameters in the same field order.
+template <typename Request, bool Table>
 inline void requests(
-    Requests<Group, Table>& p,
-    int32_t groups,
+    Requests<Request, Table>& p,
+    int32_t num_requests,
     const Words& words,
     const OptionalTensor& table,
     int32_t boundaries = 0) {
-  constexpr int stride = sizeof(Group) / sizeof(int64_t);
-  static_assert(std::is_trivially_copyable_v<Group>);
-  CHECK_HOST(groups > 0 && groups <= INT32_MAX / STATE_SIZE);
-  p.groups = groups;
+  constexpr int stride = sizeof(Request) / sizeof(int64_t);
+  static_assert(std::is_trivially_copyable_v<Request>);
+  CHECK_HOST(num_requests > 0 && num_requests <= INT32_MAX / RADIX_STATE_INTS);
+  p.num_requests = num_requests;
   if constexpr (Table) {
     CHECK_HOST(table.has_value());
     auto records = table.value();
-    host::TensorMatcher({int64_t{groups} * stride + boundaries})  //
+    host::TensorMatcher({int64_t{num_requests} * stride + boundaries})  //
         .with_device<kDLCUDA>()
         .with_dtype<int64_t>()
         .verify(records);
-    p.records = static_cast<const Group*>(records.data_ptr());
+    p.records = static_cast<const Request*>(records.data_ptr());
   } else {
-    CHECK_HOST(groups <= INLINE_GROUPS && words.size() == groups * stride);
-    for (int i = 0; i < groups; i++) {
+    CHECK_HOST(num_requests <= MAX_INLINE_REQUESTS && words.size() == num_requests * stride);
+    for (int i = 0; i < num_requests; i++) {
       int64_t record[stride];
       for (int j = 0; j < stride; j++)
         record[j] = words[i * stride + j];
-      std::memcpy(&p.records[i], record, sizeof(Group));
+      std::memcpy(&p.records[i], record, sizeof(Request));
     }
   }
 }

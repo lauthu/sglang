@@ -6,6 +6,8 @@
 #include <algorithm>
 
 namespace sglang::beam {
+// Bind a logits layout to its cooperative kernels. Vec counts elements per
+// load, Partial handles a short final vector and Table selects device records.
 template <class T, bool First, int Vec, bool Partial, bool Table>
 struct Vocab {
   template <bool ParallelKV>
@@ -18,7 +20,7 @@ struct Vocab {
     return blocks;
   }
 
-  // Python admits 8192 < V < 2^30 and at most BINS candidates (2W with active stops).
+  // Python admits 8192 < V < 2^30 and at most MAX_WINNERS candidates (2W with active stops).
   // Decode requires W * V < 2^31 for flat IDs, even with a padded pitch.
   static void
   run(Tensor logits,
@@ -30,7 +32,7 @@ struct Vocab {
       OptionalTensor new_kv,
       Tensor scratch,
       int64_t kv_pitch,
-      int32_t groups,
+      int32_t num_requests,
       int32_t blocks,
       Words words,
       OptionalTensor table) {
@@ -45,7 +47,7 @@ struct Vocab {
     TensorMatcher({-1}).with_device<kDLCUDA>(dev).with_dtype<int64_t>().verify(scratch);
     CHECK_HOST((Partial || logits.size(1) % Vec == 0) && logits.size(1) < (1 << 30));
     VocabParams<Table> p{};
-    requests(p, groups, words, table);
+    requests(p, num_requests, words, table);
     p.logits = logits.data_ptr();
     p.scratch = static_cast<uint64_t*>(scratch.data_ptr());
     p.logit_pitch = logits.stride(0);
@@ -62,10 +64,10 @@ struct Vocab {
     // Keep the serial stop router from copying a full warp or more of KV per survivor.
     if constexpr (!First) {
       if (p.counts && p.kv_len >= static_cast<int32_t>(device::kWarpSize)) {
-        return Launcher<true>::launch(p, logits.device(), blocks, groups);
+        return Launcher<true>::launch(p, logits.device(), blocks, num_requests);
       }
     }
-    Launcher<false>::launch(p, logits.device(), blocks, groups);
+    Launcher<false>::launch(p, logits.device(), blocks, num_requests);
   }
 };
 }  // namespace sglang::beam

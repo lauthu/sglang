@@ -406,7 +406,7 @@ class TestMegaBeamTrie(CustomTestCase):
         )
         if len(widths) > 1:
             # Reject an out-of-range member of an otherwise valid bucket
-            # before any group has written back its KV remap.
+            # before any request has written back its KV remap.
             invalid = [*tail_starts[:-1], physical]
             self.assertIsNone(try_select_trie(**dict(candidate, tail_starts=invalid)))
         self.assertTrue(torch.equal(table, ref_table))
@@ -450,7 +450,7 @@ class TestMegaBeamTrie(CustomTestCase):
         replay()
 
         if len(widths) > 1:
-            # Only the first group needs to refine tied scores into the
+            # Only the first request needs to refine tied scores into the
             # physical index. Independent barriers must tolerate extra passes.
             prior[: widths[0]].zero_()
             for rs in (slice(0, 1), slice(leaders, leaders + widths[0] - 1)):
@@ -571,25 +571,25 @@ class TestMegaBeamTrie(CustomTestCase):
             with self.subTest(widths=widths):
                 self._check(1, widths, 8192, wide_parent=True)
 
-    def test_persistent_decode_more_than_eight_groups(self):
+    def test_persistent_decode_more_than_eight_requests(self):
         widths = [64, 37, 51, 129, 255, 256, 257, 67, 65, 128, 513]
         self._check(1, widths, 256, subset=True)
         self._check(2, widths, 8192, sparse=True, subset=True)
 
-    def test_persistent_team_boundaries(self):
-        # Missing even one CTA from the final team would deadlock its barrier.
+    def test_persistent_cta_group_boundaries(self):
+        # Missing even one CTA from the final CTA group would deadlock its barrier.
         for n in (4, 9, 32):
             widths = ([512, 1024, 2000] * 11)[:n]
             for capacity in (1, 3, 9, 37, 528, 592):
-                starts = mega_trie._team_offsets(widths, capacity)
+                starts = mega_trie._cta_group_offsets(widths, capacity)
                 self.assertEqual(len(starts), min(capacity, n) + 1)
                 self.assertEqual((starts[0], starts[-1]), (0, capacity))
                 self.assertTrue(
                     all(a < b for a, b in zip(starts[:-1], starts[1:], strict=True))
                 )
-        # After reserving one CTA per team, distribute seven in a 1:2:4 ratio.
+        # After reserving one CTA per group, distribute seven in a 1:2:4 ratio.
         self.assertEqual(
-            list(mega_trie._team_offsets([512, 1024, 2048], 10)), [0, 2, 5, 10]
+            list(mega_trie._cta_group_offsets([512, 1024, 2048], 10)), [0, 2, 5, 10]
         )
 
     def test_persistent_reuses_resident_ctas(self):

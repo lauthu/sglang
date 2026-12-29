@@ -13,10 +13,13 @@ import torch
 from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.sampling.beam import common
 from sglang.kernels.ops.sampling.beam.common import (
-    BINS,
-    BLOCK,
-    INLINE_GROUPS,
-    STATE_SIZE,
+    MAX_INLINE_REQUESTS,
+    MAX_WINNERS,
+    RADIX_BINS,
+    RADIX_PASSES_PER_KEY,
+    RADIX_STATE_INTS,
+    RADIX_STATE_WORDS,
+    THREADS_PER_CTA,
     BeamProjection,
     native_steps,
     supported_arch,
@@ -38,12 +41,12 @@ register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 class TestVocabLaunchArguments(CustomTestCase):
     def test_table_rejects_before_launch(self):
-        groups = INLINE_GROUPS + 1
+        num_requests = MAX_INLINE_REQUESTS + 1
         args = dict(
-            projection=BeamProjection(torch.empty(groups, 137), groups),
-            cum_logprobs=torch.zeros(groups),
-            beam_widths=[37] * groups,
-            leader_rows=range(groups),
+            projection=BeamProjection(torch.empty(num_requests, 137), num_requests),
+            cum_logprobs=torch.zeros(num_requests),
+            beam_widths=[37] * num_requests,
+            leader_rows=range(num_requests),
             first_step=True,
         )
         with (
@@ -53,10 +56,10 @@ class TestVocabLaunchArguments(CustomTestCase):
             ) as upload,
         ):
             module = lookup.return_value
-            module.capacity = groups - 1
+            module.capacity = num_requests - 1
             self.assertIsNone(mega_vocab._select_vocab(**args))
             upload.assert_not_called()
-            module.capacity = groups
+            module.capacity = num_requests
             self.assertIsNone(mega_vocab._select_vocab(**args))
             upload.assert_called_once()
             module.launch.assert_not_called()
@@ -144,24 +147,24 @@ class TestVocabLaunchArguments(CustomTestCase):
     def test_inline_and_table_addresses(self):
         # Tensor slices give the expected byte addresses even though request
         # offsets are specified in elements. Both modes use the same records.
-        for groups in (1, INLINE_GROUPS, INLINE_GROUPS + 1):
+        for num_requests in (1, MAX_INLINE_REQUESTS, MAX_INLINE_REQUESTS + 1):
             width, vocab, pitch = 37, 137, 144
-            total = groups * width
+            total = num_requests * width
             logits = torch.empty(total, pitch)[:, :vocab]
             table = torch.empty(total, 19, dtype=torch.int32)
-            cum = torch.empty(groups, width)
-            rows = torch.empty(groups, width, dtype=torch.int64)
+            cum = torch.empty(num_requests, width)
+            rows = torch.empty(num_requests, width, dtype=torch.int64)
             stops = [
                 torch.empty(0 if i % 2 else i + 1, dtype=torch.int64)
-                for i in range(groups)
+                for i in range(num_requests)
             ]
-            # V=137 requires two tiles per parent. EOS groups request twice
+            # V=137 requires two tiles per parent. Requests with EOS need twice
             # as many candidates. Scratch offsets must follow both layouts.
             sizes = []
             for stop in stops:
                 capacity = 128 * width * (2 if stop.numel() else 1)
-                keys = capacity + BINS
-                sizes.append(keys + width + STATE_SIZE + (keys + 1) // 2)
+                keys = capacity + MAX_WINNERS
+                sizes.append(keys + width + 2 * RADIX_STATE_WORDS + (keys + 1) // 2)
 
             with (
                 patch.object(mega_vocab, "_prepared_kernel") as lookup,
@@ -170,15 +173,15 @@ class TestVocabLaunchArguments(CustomTestCase):
                 module = lookup.return_value
                 module.capacity = 1024
                 out = mega_vocab._select_vocab(
-                    projection=BeamProjection(logits, groups),
+                    projection=BeamProjection(logits, num_requests),
                     cum_logprobs=tuple(cum),
-                    beam_widths=[width] * groups,
-                    leader_rows=range(groups),
-                    tail_starts=[i * (width - 1) for i in range(groups)],
+                    beam_widths=[width] * num_requests,
+                    leader_rows=range(num_requests),
+                    tail_starts=[i * (width - 1) for i in range(num_requests)],
                     stop_token_ids=stops,
                     req_to_token=table,
                     kv_rows=tuple(rows),
-                    kv_starts=list(range(2, groups + 2)),
+                    kv_starts=list(range(2, num_requests + 2)),
                     kv_len=5,
                 )
             self.assertIsNotNone(out)
@@ -186,12 +189,12 @@ class TestVocabLaunchArguments(CustomTestCase):
             self.assertEqual(scratch.shape, (sum(sizes),))
             self.assertEqual(scratch.dtype, torch.int64)
             expected = []
-            for i in range(groups):
+            for i in range(num_requests):
                 expected.extend(
                     (
                         width,
                         i,
-                        groups + i * (width - 1),
+                        num_requests + i * (width - 1),
                         0 if i % 2 else stops[i].numel(),
                         0 if i % 2 else stops[i].data_ptr(),
                         cum[i].data_ptr(),
@@ -201,7 +204,7 @@ class TestVocabLaunchArguments(CustomTestCase):
                         i * width,
                     )
                 )
-            if groups > INLINE_GROUPS:
+            if num_requests > MAX_INLINE_REQUESTS:
                 upload.assert_called_once_with(expected, logits.device)
                 words, records = [], upload.return_value
             else:
@@ -217,7 +220,7 @@ class TestVocabLaunchArguments(CustomTestCase):
                 out.new_kv,
                 scratch,
                 table.shape[1],
-                groups,
+                num_requests,
                 width,
                 words,
                 records,
@@ -246,7 +249,16 @@ class TestMegaBeamVocab(CustomTestCase):
                 ("vocab", "beam::vocab_words"),
             ],
         )
-        self.assertTrue(layout.records(INLINE_GROUPS, BLOCK, BINS, STATE_SIZE))
+        self.assertTrue(
+            layout.records(
+                MAX_INLINE_REQUESTS,
+                THREADS_PER_CTA,
+                RADIX_PASSES_PER_KEY,
+                RADIX_BINS,
+                MAX_WINNERS,
+                RADIX_STATE_INTS,
+            )
+        )
         for args in (
             (9, 171, 8192, 31, True),
             (1, 37, 256, 37, False),
@@ -316,7 +328,7 @@ class TestMegaBeamVocab(CustomTestCase):
             logits = backing.as_strided(logits.shape, (pitch, 1)).copy_(logits)
             logits[-1, -1] = 16
         if tied:
-            # Only the first group's cutoff forces extra radix passes.
+            # Only the first request's cutoff forces extra radix passes.
             logits[0].zero_()
             logits[leaders : leaders + widths[0] - 1].zero_()
             cum[: widths[0]].zero_()
@@ -550,7 +562,7 @@ class TestMegaBeamVocab(CustomTestCase):
                 )
 
     def test_native_mixed_width_graph_and_kv(self):
-        # Only the first group has tied logits. The second finishes EOS.
+        # Only the first request has tied logits. The second finishes EOS.
         for widths in ([33, 64], [33, 64, 40, 56, 35, 36, 37, 38]):
             with self.subTest(widths=widths):
                 stops = [[] for _ in widths]
@@ -587,7 +599,7 @@ class TestMegaBeamVocab(CustomTestCase):
                     final=final,
                 )
             self.assertIsNotNone(got)
-            # Swap the group overflowing the histogram on each replay.
+            # Swap the request overflowing the histogram on each replay.
             for deep in (0, 1, 0, 1):
                 x[:2].zero_()
                 x[1 - deep, -w:] = torch.linspace(0.25, 0.5, w, device=x.device)
@@ -640,8 +652,8 @@ class TestMegaBeamVocab(CustomTestCase):
             )
 
     def test_decode_full_candidate_capacity(self):
-        # Each group needs 2048 candidates. Only the first doubles its width
-        # for EOS, even though both groups share the same output buffers.
+        # Each request needs 2048 candidates. Only the first doubles its width
+        # for EOS, even though both requests share the same output buffers.
         self._check_decode_graph([1024, 2048], [[7], []], vocab=16384)
         # The final step ignores stops even when 2W would overflow.
         self._check_decode_graph(

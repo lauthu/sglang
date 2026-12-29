@@ -9,20 +9,20 @@ import torch
 
 from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
-    BINS,
-    BLOCK,
-    INLINE_GROUPS,
     MAX_BEAM_WIDTH,
     MAX_DECODE_CODES,
+    MAX_INLINE_REQUESTS,
     MAX_ROOT_CODES,
-    STATE_SIZE,
+    MAX_WINNERS,
+    RADIX_STATE_INTS,
+    THREADS_PER_CTA,
     TRIE_DECODE_STEPS,
     BeamProjection,
     CuteTrieSelection,
     KernelVariants,
     current_device,
-    group_tensors,
     projection_pair,
+    request_tensors,
     trie_workspace_words,
     valid,
 )
@@ -77,8 +77,12 @@ def prepare_trie_selector(
     )
 
 
-def _team_offsets(widths: Sequence[int], capacity: int) -> Sequence[int]:
-    """Reserve one CTA per team. Divide the rest by estimated work."""
+def _cta_group_offsets(widths: Sequence[int], capacity: int) -> Sequence[int]:
+    """Partition the grid by beam width, with at least one CTA per group.
+
+    Above capacity each CTA processes one request at a time and claims
+    further requests from the shared queue.
+    """
     if len(widths) >= capacity:
         return range(capacity + 1)
     total = sum(widths)
@@ -98,15 +102,15 @@ def _launch_trie(
     metadata,
     token_start,
     final,
-    team_offsets=None,
+    cta_group_offsets=None,
     *,
     stats=None,
     kv=None,
 ):
     """Allocate the output views and private scratch for one cooperative launch."""
-    w, groups = packed.offsets[-1], len(packed.offsets) - 1
+    w, num_requests = packed.offsets[-1], len(packed.offsets) - 1
     depth, c = metadata.depth, metadata.codebook_size
-    words = trie_workspace_words(groups, w, c, metadata.max_degree, depth == 0)
+    words = trie_workspace_words(num_requests, w, c, metadata.max_degree, depth == 0)
     try:
         out = packed.outputs(prefix_width=0 if final else depth + 1)
         scratch = out.tokens.new_empty((words,))
@@ -132,7 +136,7 @@ def _launch_trie(
         c,
         metadata.max_degree,
         token_start,
-        teams=team_offsets,
+        cta_group_offsets=cta_group_offsets,
     )
     return out if launched else None
 
@@ -141,7 +145,7 @@ def _try_select_prefill(metadata, packed, token_start, final):
     logits = packed.logits
     device = logits.device
     c = metadata.codebook_size
-    groups = len(packed.offsets) - 1
+    num_requests = len(packed.offsets) - 1
     rows, vocab_size = logits.shape
     if (
         not valid(metadata.source, device, torch.bool, (1, c))
@@ -154,17 +158,21 @@ def _try_select_prefill(metadata, packed, token_start, final):
     ):
         return None
     module = _trie_module(
-        device, 0, False, indirect=groups > INLINE_GROUPS, prepared_only=True
+        device,
+        0,
+        False,
+        indirect=num_requests > MAX_INLINE_REQUESTS,
+        prepared_only=True,
     )
     # Cover every root winner even if the vocabulary reduction needs fewer CTAs.
-    per_cta = BLOCK // 8  # rank_root assigns eight lanes per winner.
-    needed = (min(c, BINS) + per_cta - 1) // per_cta
-    if module is None or needed * groups > module.capacity:
+    per_cta = THREADS_PER_CTA // 8  # rank_root assigns eight lanes per winner.
+    needed = (min(c, MAX_WINNERS) + per_cta - 1) // per_cta
+    if module is None or needed * num_requests > module.capacity:
         return None
     # Keep the reference FP32 partitioning at eight logits per thread.
-    step = 8 * BLOCK
-    target = min(BINS // per_cta, (vocab_size + step - 1) // step)
-    blocks = max(needed, min(target, module.capacity // groups))
+    step = 8 * THREADS_PER_CTA
+    target = min(MAX_WINNERS // per_cta, (vocab_size + step - 1) // step)
+    blocks = max(needed, min(target, module.capacity // num_requests))
 
     return _launch_trie(module, blocks, packed, metadata, token_start, final)
 
@@ -271,9 +279,9 @@ def _select_trie(
     logits = projection.logits
     device = logits.device
     c, depth = metadata.codebook_size, metadata.depth
-    groups = len(beam_widths)
-    # The launch views can address at most INT32_MAX state words.
-    if groups * STATE_SIZE >= 2**31:
+    num_requests = len(beam_widths)
+    # The launch views can address at most INT32_MAX int32 state elements.
+    if num_requests * RADIX_STATE_INTS >= 2**31:
         return None
     if metadata.source.device != device or not 0 <= token_start <= 2**31 - 1 - c:
         return None
@@ -285,7 +293,7 @@ def _select_trie(
         return None
     prefixes = None
     if depth:
-        prefixes = group_tensors(
+        prefixes = request_tensors(
             prefix_codes, beam_widths, device, torch.int64, tail=(depth,)
         )
         if prefixes is None:
@@ -309,26 +317,27 @@ def _select_trie(
         or logits.size(0) * max(c, tiles_per_row) >= 2**31
     ):
         return None
-    # Only equal-width teams fit a rectangular inline grid.
-    indirect = groups > INLINE_GROUPS or (
-        groups > 1 and min(beam_widths) != max(beam_widths)
+    # Use a rectangular grid for small, uniform batches. Indirect decode also
+    # supports uneven CTA groups and more requests than resident CTAs.
+    indirect = num_requests > MAX_INLINE_REQUESTS or (
+        num_requests > 1 and min(beam_widths) != max(beam_widths)
     )
     spec = device, depth, metadata.csr is not None
     module = _trie_module(*spec, prepared_only=prepared_only, indirect=indirect)
-    if not indirect and (module is None or module.capacity < groups):
+    if not indirect and (module is None or module.capacity < num_requests):
         indirect = True
         module = _trie_module(*spec, prepared_only=prepared_only, indirect=True)
     if module is None:
         return None
 
     blocks = module.capacity
-    teams = None
+    cta_group_offsets = None
     if indirect:
-        teams = _team_offsets(beam_widths, blocks)
+        cta_group_offsets = _cta_group_offsets(beam_widths, blocks)
     else:
         # Surplus CTAs mostly wait at barriers unless a parent has many children.
-        blocks //= groups
-        if metadata.max_degree <= BINS:
+        blocks //= num_requests
+        if metadata.max_degree <= MAX_WINNERS:
             blocks = min(blocks, max(_MIN_DECODE_CTAS, beam_widths[0]))
     return _launch_trie(
         module,
@@ -337,7 +346,7 @@ def _select_trie(
         metadata,
         token_start,
         final,
-        teams,
+        cta_group_offsets,
         stats=stats,
         kv=inputs.get("req_to_token"),
     )

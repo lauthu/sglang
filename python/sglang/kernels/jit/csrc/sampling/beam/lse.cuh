@@ -33,6 +33,8 @@ SGL_DEVICE float log_fast(float x) {
   return __fmul_rn(device::ptx::lg2_approx_ftz(x), device::math::loge2);
 }
 
+// All threads participate. The first barrier publishes one float per warp,
+// and the last lets the caller reuse shared storage immediately.
 template <bool Add>
 SGL_DEVICE float block_reduce(float x, float* warp) {
   const int t = threadIdx.x;
@@ -53,6 +55,8 @@ SGL_DEVICE float block_reduce(float x, float* warp) {
   return x;
 }
 
+// Each K1 pair holds (peak, sum(exp(logit - peak))). Rescale both sums
+// to the higher peak before combining them in the reference operand order.
 SGL_DEVICE float2 merge_pair(float2 a, float2 b) {
   const float m = fmaxf(a.x, b.x);
   const float scale = m == -CUDART_INF_F ? 0.f : m;
@@ -71,15 +75,17 @@ SGL_DEVICE float2 butterfly(float2 v) {
 }
 
 // Keep the 256-thread tile assignment and warp butterfly identical for
-// standalone merge, single-row decode and grouped decode.
+// standalone merge, single-row decode and multi-row decode.
 SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ stats, int tiles) {
   float2 v{-CUDART_INF_F, 0.f};
-  for (int i = threadIdx.x; i < tiles; i += BLOCK)
+  for (int i = threadIdx.x; i < tiles; i += THREADS_PER_CTA)
     v = merge_pair(v, stats[i]);
   return butterfly<32>(v);
 }
 
 // Both the standalone merge and D1/D2 consume the same packed K1 partials.
+// Warp zero merges the warp leaders' pairs and broadcasts (peak, log mass)
+// through shared memory. All threads must read it before the next row.
 SGL_DEVICE float2 reduce_row(const float2* __restrict__ stats, int tiles, float* warp) {
   const int t = threadIdx.x;
   float2 v = row_warp_partial(stats, tiles);

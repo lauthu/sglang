@@ -12,24 +12,27 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_N, num_tiles
 
-# Maximum records passed by value. Device tables can hold more requests.
-INLINE_GROUPS = 8
-BLOCK = 256
-BINS = 1 << 11
-# Two counters, six digit histograms, a request queue and a team barrier.
-STATE_SIZE = 6 * BINS + 4
+# Match params.cuh. Each radix state holds two counters, one histogram per
+# radix pass, a queue slot and a barrier counter, all in int32 elements.
+MAX_INLINE_REQUESTS = 8
+THREADS_PER_CTA = 256
+RADIX_PASSES_PER_KEY = 6
+RADIX_BINS = 1 << 11
+MAX_WINNERS = RADIX_BINS
+RADIX_STATE_INTS = 2 + RADIX_PASSES_PER_KEY * RADIX_BINS + 2
+RADIX_STATE_WORDS = RADIX_STATE_INTS // 2
 
 # Serving preserves CUDA topk tie order for small widths. Direct prefill
 # and trie callers can still select widths down to two.
 SMALL_TOPK_LIMIT = 32
-MAX_BEAM_WIDTH = BINS
+MAX_BEAM_WIDTH = MAX_WINNERS
 MAX_ROOT_CODES = 16384
 MAX_DECODE_CODES = 8192
 MAX_KV_REMAP_LEN = 256
 TRIE_DECODE_STEPS = ((1, False, 1), (2, True, 0))  # depth, final, KV length
 
 # Match the FP32 reduction tree and vector loads in native_row_norm.cuh.
-NATIVE_STEP = 64 * BLOCK
+NATIVE_STEP = 64 * THREADS_PER_CTA
 VECTOR_BYTES = 16
 
 
@@ -39,28 +42,28 @@ def native_steps(vocab: int) -> int:
 
 # Allocation sizes count int64 words. The JIT layout test compares these
 # host calculations to the last offset of each C++ workspace.
-def trie_workspace_words(groups, width, codes, max_degree, first):
-    state_and_winners = groups * (STATE_SIZE // 2 + BINS)
+def trie_workspace_words(num_requests, total_width, codes, max_degree, first):
+    state_and_winners = num_requests * (RADIX_STATE_WORDS + MAX_WINNERS)
     if first:
-        # One partial (max, sum) pair per CTA.
-        return state_and_winners + groups * (codes + BLOCK)
-    # Compact parent lists may need fewer than 2 * width padding keys.
+        # Reserve one FP32 max and one FP32 sum per possible CTA.
+        return state_and_winners + num_requests * (codes + THREADS_PER_CTA)
+    # Compact rows need at most two extra padding keys per beam on average.
     # Each candidate and winner also retains one 32-bit raw logit.
-    keys = width * min(codes, max_degree + 2)
-    return state_and_winners + keys + (keys + groups * BINS + 1) // 2
+    keys = total_width * min(codes, max_degree + 2)
+    return state_and_winners + keys + (keys + num_requests * MAX_WINNERS + 1) // 2
 
 
 def vocab_workspace_words(tiles, steps, parents, target):
     # Tile and token rounds share keys and winners, with two int32 states.
     count = parents * tiles
-    keys = max(count, LM_HEAD_TILE_N * min(count, target)) + BINS
+    keys = max(count, LM_HEAD_TILE_N * min(count, target)) + MAX_WINNERS
     if steps:
-        return keys + steps + STATE_SIZE
-    return keys + parents + STATE_SIZE + (keys + 1) // 2
+        return keys + steps + 2 * RADIX_STATE_WORDS
+    return keys + parents + 2 * RADIX_STATE_WORDS + (keys + 1) // 2
 
 
 class CuteTrieSelection(msgspec.Struct):
-    """Batched trie selection outputs across groups."""
+    """Batched trie selection outputs across requests."""
 
     tokens: torch.Tensor
     parent_idx: torch.Tensor
@@ -73,7 +76,7 @@ class CuteTrieSelection(msgspec.Struct):
 
 
 class CuteVocabSelection(msgspec.Struct):
-    """Batched unconstrained vocabulary beam selection outputs across groups."""
+    """Batched unconstrained vocabulary beam selection outputs across requests."""
 
     tokens: torch.Tensor
     parent_idx: torch.Tensor
@@ -115,14 +118,14 @@ def valid(tensor, device, dtype, shape) -> bool:
     )
 
 
-class GroupTensors(msgspec.Struct, frozen=True):
+class RequestTensors(msgspec.Struct, frozen=True):
     """Addresses for the device records and owners that keep their storage alive."""
 
     owners: tuple[torch.Tensor, ...]
     addresses: list[int]
 
 
-def group_tensors(value, widths, device, dtype, tail=()):
+def request_tensors(value, widths, device, dtype, tail=()):
     """Keep a packed tensor intact instead of creating one view per request."""
     if isinstance(value, torch.Tensor):
         if not valid(value, device, dtype, (sum(widths), *tail)):
@@ -134,14 +137,14 @@ def group_tensors(value, widths, device, dtype, tail=()):
             for width in widths[:-1]:
                 ptr += width * stride
                 addresses.append(ptr)
-        return GroupTensors((value,), addresses)
+        return RequestTensors((value,), addresses)
     if value is None or len(value) != len(widths):
         return None
     value = tuple(value)
     for t, w in zip(value, widths, strict=True):
         if not valid(t, device, dtype, (w, *tail)):
             return None
-    return GroupTensors(value, [t.data_ptr() for t in value])
+    return RequestTensors(value, [t.data_ptr() for t in value])
 
 
 def kv_remap_rows(table, rows, starts, length, widths, device):
@@ -158,7 +161,7 @@ def kv_remap_rows(table, rows, starts, length, widths, device):
         )
     ):
         return None
-    return group_tensors(rows, widths, device, torch.int64)
+    return request_tensors(rows, widths, device, torch.int64)
 
 
 def upload_records(params, device):
@@ -189,8 +192,8 @@ class BeamSegment(msgspec.Struct, frozen=True):
     records: list[int]
     offsets: list[int]
     row_offsets: list[int]
-    priors: GroupTensors
-    kv_rows: GroupTensors | None
+    priors: RequestTensors
+    kv_rows: RequestTensors | None
     kv_len: int
     vocab_words: int
     has_stops: bool
@@ -198,7 +201,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
     def outputs(self, *, prefix_width=None, stops=False):
         """Reserve output and KV spans before launch. Only vocabulary EOS needs 2W extra slots."""
         offsets, rows = self.offsets, self.row_offsets
-        w, groups = offsets[-1], len(offsets) - 1
+        w, num_requests = offsets[-1], len(offsets) - 1
         n = 3 * w if stops else w
         old = new = None
         if self.kv_len:
@@ -214,16 +217,16 @@ class BeamSegment(msgspec.Struct, frozen=True):
                 tokens, parents, scores, prefix, old, new, offsets, rows
             )
 
-        counts = tokens.new_empty((2 * groups,)) if stops else None
+        counts = tokens.new_empty((2 * num_requests,)) if stops else None
         return CuteVocabSelection(
             tokens=tokens[:w] if stops else tokens,
             parent_idx=parents[:w] if stops else parents,
             cum_logprobs=scores[:w] if stops else scores,
-            num_survivors=counts[:groups] if stops else None,
+            num_survivors=counts[:num_requests] if stops else None,
             fin_tokens=tokens[w:] if stops else None,
             fin_parent_idx=parents[w:] if stops else None,
             fin_cum_logprobs=scores[w:] if stops else None,
-            num_finished=counts[groups:] if stops else None,
+            num_finished=counts[num_requests:] if stops else None,
             old_kv=old,
             new_kv=new,
             offsets=offsets,
@@ -231,20 +234,20 @@ class BeamSegment(msgspec.Struct, frozen=True):
             row_offsets=rows,
         )
 
-    def launch(self, module, blocks, *args, teams=None):
+    def launch(self, module, blocks, *args, cta_group_offsets=None):
         """Only allocation and upload failures can decline a launch."""
-        groups = len(self.offsets) - 1
+        num_requests = len(self.offsets) - 1
         records, table = self.records, None
-        if teams is not None or groups > INLINE_GROUPS:
-            if teams is not None:
-                records.extend(teams)
+        if cta_group_offsets is not None or num_requests > MAX_INLINE_REQUESTS:
+            if cta_group_offsets is not None:
+                records.extend(cta_group_offsets)
             try:
                 table = upload_records(records, self.logits.device)
             except torch.cuda.OutOfMemoryError:
                 return False
             records = []
         # A failed launch may already have modified KV. Propagate every error.
-        module.launch(self.logits, *args, groups, blocks, records, table)
+        module.launch(self.logits, *args, num_requests, blocks, records, table)
         return True
 
 
@@ -269,26 +272,26 @@ class BeamProjection(msgspec.Struct, frozen=True):
         first: bool,
         limits: tuple[int, int],
         native: bool = False,
-        prefixes: GroupTensors | None = None,
+        prefixes: RequestTensors | None = None,
         stop_token_ids: tuple[torch.Tensor, ...] | None = None,
     ) -> BeamSegment | None:
-        """Preserve physical inputs and pack group-local output offsets."""
-        groups, device = len(widths), self.logits.device
-        if not 1 <= groups <= self.leaders or len(leader_rows) != groups:
+        """Preserve physical inputs and pack request-local output offsets."""
+        num_requests, device = len(widths), self.logits.device
+        if not 1 <= num_requests <= self.leaders or len(leader_rows) != num_requests:
             return None
         low, high = limits
         if min(widths) < low or max(widths) > high:
             return None
         if not first:
             rows = self.logits.size(0)
-            if tail_starts is None or len(tail_starts) != groups:
+            if tail_starts is None or len(tail_starts) != num_requests:
                 return None
             if not sum(widths) <= rows < 2**31:
                 return None
         elif not native and tail_starts is not None:
             return None
-        priors = group_tensors(
-            cum_logprobs, [1] * groups if first else widths, device, torch.float32
+        priors = request_tensors(
+            cum_logprobs, [1] * num_requests if first else widths, device, torch.float32
         )
         if priors is None:
             return None
@@ -341,7 +344,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
                         has_stops = True
                 parents = 1 if first else width
                 target = width * 2 if stop_count else width
-                if not target <= parents * vocab < 2**31 or target > BINS:
+                if not target <= parents * vocab < 2**31 or target > MAX_WINNERS:
                     return None
                 kv = table + slot_bytes * kv_starts[i] if indices else 0
                 records.extend(
@@ -368,7 +371,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
                     (prefix, prior, rows_ptr, width, leader, tail, start, offsets[-1])
                 )
             offsets.append(offsets[-1] + width)
-        row_offsets = list(range(groups + 1)) if first else offsets
+        row_offsets = list(range(num_requests + 1)) if first else offsets
         return BeamSegment(
             self.logits,
             records,

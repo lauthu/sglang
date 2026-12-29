@@ -8,8 +8,8 @@ from collections.abc import Sequence
 import torch
 
 from sglang.kernels.ops.sampling.beam.common import (
-    INLINE_GROUPS,
     MAX_BEAM_WIDTH,
+    MAX_INLINE_REQUESTS,
     MAX_KV_REMAP_LEN,
     NATIVE_STEP,
     SMALL_TOPK_LIMIT,
@@ -115,11 +115,11 @@ def _select_vocab(
 ) -> CuteVocabSelection | None:
     """Use the shapes in try_select_vocab and sorted device stop lists."""
     logits = projection.logits
-    groups = len(beam_widths)
-    module = _prepared_kernel(logits, first_step, groups > INLINE_GROUPS)
+    num_requests = len(beam_widths)
+    module = _prepared_kernel(logits, first_step, num_requests > MAX_INLINE_REQUESTS)
     if (
         module is None
-        or not 1 <= groups <= module.capacity
+        or not 1 <= num_requests <= module.capacity
         or projection.leaders >= 2**31
         or (first_step and kv_len)
         or (not final and not 0 <= kv_len <= MAX_KV_REMAP_LEN)
@@ -128,7 +128,7 @@ def _select_vocab(
     if final:
         stop_token_ids = None
     if stop_token_ids is not None:
-        if len(stop_token_ids) != groups:
+        if len(stop_token_ids) != num_requests:
             return None
         stop_token_ids = tuple(stop_token_ids)
     packed = projection.segment_args(
@@ -142,7 +142,7 @@ def _select_vocab(
     )
     if packed is None:
         return None
-    blocks = min(module.capacity // groups, max(_MIN_CTAS, max(beam_widths)))
+    blocks = min(module.capacity // num_requests, max(_MIN_CTAS, max(beam_widths)))
     try:
         scratch = logits.new_empty((packed.vocab_words,), dtype=torch.int64)
         out = packed.outputs(stops=packed.has_stops)

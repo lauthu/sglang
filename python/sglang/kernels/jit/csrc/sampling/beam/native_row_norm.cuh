@@ -10,8 +10,9 @@
 
 namespace sglang::beam {
 
+// Logits per thread, per CTA reduction step and per selection tile.
 constexpr int NATIVE_ITEMS = 64;
-constexpr int NATIVE_STEP = BLOCK * NATIVE_ITEMS;
+constexpr int NATIVE_STEP = THREADS_PER_CTA * NATIVE_ITEMS;
 constexpr int VOCAB_TILE = 128;
 constexpr int TILES_PER_STEP = NATIVE_STEP / VOCAB_TILE;
 
@@ -47,10 +48,13 @@ SGL_DEVICE void finish_prefill_norm(float2* norms, int32_t tasks) {
   norms[0] = finish_norm(acc);
 }
 
+// A full CTA reduces one step starting at column base to (peak, shifted sum).
+// The same loads produce a maximum in the high 32 bits of each tile key.
+// Scalar loads use shared partial[item][warp] to combine warps across a tile.
 template <typename T, int Vec, bool Partial>
 SGL_DEVICE float2
 native_step(const T* __restrict__ row, int32_t vocab, int32_t base, float* warp, uint32_t* partial, uint64_t* maxima) {
-  static_assert(BLOCK == 256 && NATIVE_ITEMS == 64 && VOCAB_TILE == 128);
+  static_assert(THREADS_PER_CTA == 256 && NATIVE_ITEMS == 64 && VOCAB_TILE == 128);
   static_assert(Vec == 1 || Vec * sizeof(T) == 16);
   constexpr int chunks = NATIVE_ITEMS / Vec;
   const int32_t t = threadIdx.x;
@@ -58,7 +62,7 @@ native_step(const T* __restrict__ row, int32_t vocab, int32_t base, float* warp,
   float mine = -CUDART_INF_F;
 #pragma unroll
   for (int i = 0; i < chunks; ++i) {
-    const int32_t col = base + (i * BLOCK + t) * Vec;
+    const int32_t col = base + (i * THREADS_PER_CTA + t) * Vec;
     if (col + (Partial ? Vec - 1 : 0) < vocab) {
       x[i].load(row + col);
     } else {
@@ -72,7 +76,7 @@ native_step(const T* __restrict__ row, int32_t vocab, int32_t base, float* warp,
 
 #pragma unroll
   for (int i = 0; i < chunks; ++i) {
-    const int32_t col = base + (i * BLOCK + t) * Vec;
+    const int32_t col = base + (i * THREADS_PER_CTA + t) * Vec;
     float part = -CUDART_INF_F;
 #pragma unroll
     for (int j = 0; j < Vec; ++j) {
@@ -129,6 +133,8 @@ native_step(const T* __restrict__ row, int32_t vocab, int32_t base, float* warp,
   return {peak, block_reduce<true>(subtotal, warp)};
 }
 
+// Prefill splits one row across CTAs and merges step pairs after grid sync.
+// Decode assigns a full parent row to one CTA and returns (peak, log mass).
 template <typename T, bool First, int Vec, bool Partial>
 SGL_DEVICE float2
 native_norm(const T* row, int32_t vocab, int32_t task, float* warp, uint32_t* partial, uint64_t* maxima) {
