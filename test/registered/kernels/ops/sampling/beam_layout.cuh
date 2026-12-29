@@ -127,7 +127,7 @@ inline int64_t vocab_words(tvm::ffi::TensorView scratch, int vocab, int width,
   regions.expect(view.winners, MAX_WINNERS);
   regions.expect(view.norms, tasks);
   regions.expect(view.tile_state, RADIX_STATE_INTS);
-  regions.expect(view.token_state, RADIX_STATE_INTS);
+  regions.expect(view.token_state(), RADIX_STATE_INTS);
   if (first) {
     CHECK_HOST(!view.raw && !view.raw_winners);
   } else {

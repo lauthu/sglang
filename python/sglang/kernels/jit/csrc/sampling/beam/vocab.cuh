@@ -208,9 +208,10 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
     }
   }
 
+  auto* token_state = ws.token_state();  // [RADIX_STATE_INTS] for this request
   phase = 1;
   const int32_t ntokens = select_topk<!First>(
-      ws.token_state,
+      token_state,
       ws.winners,
       ws.keys,
       ws.raw,
@@ -244,11 +245,11 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 2) void vocab_kernel(const __grid_
     }
   }
   if (ParallelKV || p.counts) {
-    phase = segment_sync(ws.token_state, phase);
+    phase = segment_sync(token_state, phase);
     if (block == 0) route_stops<ParallelKV>(p, req, ws.keys, aux, target);
     if constexpr (ParallelKV) {
       // Publish all W parent IDs, including the padded slots that inherit row zero.
-      segment_sync(ws.token_state, phase);
+      segment_sync(token_state, phase);
       for (int32_t i = first / device::kWarpSize; i < width; i += stride / device::kWarpSize) {
         copy_vocab_kv<device::kWarpSize>(p, req, i, static_cast<int32_t>(p.parents[req.offset + i]), lane);
       }

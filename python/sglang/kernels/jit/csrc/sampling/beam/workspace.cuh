@@ -93,14 +93,14 @@ struct TrieWorkspaceLayout {
 
   // base [total_words] spans the entire launch. Only bind the active tail.
   TrieWorkspaceView view(uint64_t* base) const {
-    auto* raw = raw_offset ? reinterpret_cast<uint32_t*>(base + raw_offset) : nullptr;  // [candidate_slots] on decode
-    return {
-        reinterpret_cast<int32_t*>(base),
-        base + winners_offset,
-        base + keys_offset,
-        partial_offset ? reinterpret_cast<float*>(base + partial_offset) : nullptr,
-        raw,
-        raw ? raw + candidate_slots : nullptr};
+    TrieWorkspaceView ws;
+    ws.state = reinterpret_cast<int32_t*>(base);
+    ws.winners = base + winners_offset;
+    ws.keys = base + keys_offset;
+    ws.partial = partial_offset ? reinterpret_cast<float*>(base + partial_offset) : nullptr;
+    ws.raw = raw_offset ? reinterpret_cast<uint32_t*>(base + raw_offset) : nullptr;
+    ws.raw_winners = ws.raw ? ws.raw + candidate_slots : nullptr;
+    return ws;
   }
 };
 
@@ -123,9 +123,14 @@ struct VocabWorkspaceView {
   uint64_t* winners;      // [M] packed winners from the current round
   float2* norms;          // [tasks] prefill step pairs or one (peak, log mass) per decode parent
   int32_t* tile_state;    // [RADIX_STATE_INTS] tile round, both rows [2, RADIX_STATE_INTS] during clear
-  int32_t* token_state;   // [RADIX_STATE_INTS] second row
   uint32_t* raw;          // [K] sortable raw logits on decode, else null
   uint32_t* raw_winners;  // [M] raw winner keys on decode, else null
+
+  // [RADIX_STATE_INTS] second row. Compute its address when token selection
+  // starts so the pointer need not stay live across the tile round.
+  SGL_DEVICE_HOST int32_t* token_state() const {
+    return tile_state + RADIX_STATE_INTS;
+  }
 };
 
 struct VocabWorkspaceLayout {
@@ -150,18 +155,14 @@ struct VocabWorkspaceLayout {
   // base [total_words] starts at this request's scratch_offset. On prefill
   // raw_offset is the end of the slice and neither raw array is present.
   SGL_DEVICE_HOST VocabWorkspaceView view(uint64_t* base) const {
-    // [candidate_slots] uint32 elements on decode, null on prefill.
-    auto* raw = prefill ? nullptr : reinterpret_cast<uint32_t*>(base + raw_offset);
-    // [2, RADIX_STATE_INTS] adjacent rows during initialization.
-    auto* tile_state = reinterpret_cast<int32_t*>(base + tile_state_offset);
-    return {
-        base,
-        base + winners_offset,
-        reinterpret_cast<float2*>(base + norms_offset),
-        tile_state,
-        tile_state + RADIX_STATE_INTS,
-        raw,
-        prefill ? nullptr : raw + candidate_slots};
+    VocabWorkspaceView ws;
+    ws.keys = base;
+    ws.winners = base + winners_offset;
+    ws.norms = reinterpret_cast<float2*>(base + norms_offset);
+    ws.tile_state = reinterpret_cast<int32_t*>(base + tile_state_offset);
+    ws.raw = prefill ? nullptr : reinterpret_cast<uint32_t*>(base + raw_offset);
+    ws.raw_winners = prefill ? nullptr : ws.raw + candidate_slots;
+    return ws;
   }
 };
 
