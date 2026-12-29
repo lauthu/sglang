@@ -126,7 +126,7 @@ struct TrieDecodeParams : Requests<TrieDecodeRequest, Table>, TrieOutput {
   const int32_t* ptr;
   const int32_t* rank;  // Sparse D2 only, one (base rank, bitmap) per 32 prefixes.
   int32_t* req_to_token;
-  int32_t* old_kv;  // D1 snapshots and remapped slots both have shape [total_width].
+  int32_t* old_kv;  // D1 indexes both [total_width, 1] buffers as flat arrays.
   int32_t* new_kv;
   uint32_t* raw;
   uint32_t* raw_winners;
@@ -137,7 +137,7 @@ struct TrieDecodeParams : Requests<TrieDecodeRequest, Table>, TrieOutput {
 // D0 children list valid root codes first, followed by masked codes for padding.
 template <bool Table>
 struct TriePrefillParams : Requests<TriePrefillRequest, Table>, TrieOutput {
-  const uint8_t* mask;  // [codebook_size] root membership.
+  const uint8_t* mask;  // [1, codebook_size] root membership, indexed by code.
   float* partial;       // [num_requests, 2, THREADS_PER_CTA] maxima then shifted sums.
   int32_t vocab_size, max_degree;
 };
@@ -150,7 +150,7 @@ struct VocabParams : Requests<VocabRequest, Table>, Output {
   uint64_t* scratch;
   int32_t* old_kv;  // Both KV buffers are contiguous [total_width, kv_len].
   int32_t* new_kv;
-  int64_t* counts;                // Optional [2, num_requests] survivor and finished counts.
+  int64_t* counts;                // Optional flat buffer of survivor counts followed by finished counts.
   int64_t kv_pitch, logit_pitch;  // Physical row strides in elements of the respective tensors.
   int32_t vocab_size, kv_len, total_width;
 };

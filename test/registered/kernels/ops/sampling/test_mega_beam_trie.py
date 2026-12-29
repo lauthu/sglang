@@ -210,7 +210,7 @@ class TestMegaBeamTrie(CustomTestCase):
         self.assertTrue(torch.equal(state, torch.cuda.get_rng_state(device)))
 
     def test_prefill_table_residency(self):
-        # D0 reduces one FP32 partial per CTA. A smaller table grid can change
+        # D0 merges one FP32 pair per CTA. A smaller table grid can change
         # the addition order, or reject a batch of wide requests outright.
         device = torch.device("cuda", torch.cuda.current_device())
         self.assertTrue(mega_trie.prepare_trie_selector(device, _FIXTURE_VOCAB))

@@ -19,8 +19,8 @@ struct Trie {
   static int32_t capacity(int32_t device) {
     const int resident = Launcher::capacity(device);
     if constexpr (Depth == 0) {
-      // D0 emits one FP32 partial per CTA. Cap residency at the reference grid
-      // to preserve summation order even when the compiler fits more CTAs.
+      // D0 emits a maximum and a shifted sum per CTA. Cap the grid to
+      // preserve FP32 summation order even when more CTAs could fit.
       const int reference_per_sm = Table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
       return std::min(resident, reference_per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
     }
