@@ -9,6 +9,7 @@ from typing import Callable, NamedTuple
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.ops.sampling.beam.common import VECTOR_BYTES
 
 
 class Kernel(NamedTuple):
@@ -29,32 +30,54 @@ def _load_module(*args, **kwargs):
 
 
 @cache_once
-def _jit_selector():
-    # Amortize nvcc and TVM-FFI startup over all trie layouts.
-    specs = [(0, False), (1, False), (2, False), (2, True)]
+def _jit_selector(kind, dtype):
+    # Amortize nvcc and TVM-FFI startup over the layouts of one selector.
+    # A single binary serves every vocabulary size, pitch and beam width.
+    if kind == "Trie":
+        specs = [(0, False), (1, False), (2, False), (2, True)]
+    else:
+        specs = [
+            (dtype, first, vec, partial)
+            for first in (True, False)
+            if first or dtype != torch.float16
+            for vec in (1, VECTOR_BYTES // dtype.itemsize)
+            for partial in ((False, True) if vec > 1 and not first else (False,))
+        ]
     wrappers = []
     for spec in specs:
         args = make_cpp_args(*spec)
-        kernel = f"beam::Trie<{args}>"
+        kernel = f"beam::{kind}<{args}>"
         for name in ("capacity", "run"):
             wrappers.append(("_".join([name, *args]), f"{kernel}::{name}"))
     return _load_module(
         "sampling_beam",
-        "Trie",
-        *make_cpp_args(torch.float32),
-        cuda_files=["sampling/beam/trie_jit.cuh"],
+        kind,
+        *make_cpp_args(dtype),
+        cuda_files=[f"sampling/beam/{kind.lower()}_jit.cuh"],
         cuda_wrappers=wrappers,
     )
 
 
-def trie_kernel(device, depth, sparse, use_request_table):
-    mod = _jit_selector()
+def _kernel(device, use_request_table, kind, *spec):
+    dtype = torch.float32 if kind == "Trie" else spec[0]
+    mod = _jit_selector(kind, dtype)
     if mod is None:
         return None
     # Both layouts share run, but Trie can budget different CTA counts.
-    suffix = "_".join(make_cpp_args(depth, sparse))
+    suffix = "_".join(make_cpp_args(*spec))
     capacity = getattr(mod, f"capacity_{suffix}")(device.index, use_request_table)
     return Kernel(capacity, getattr(mod, f"run_{suffix}")) if capacity else None
+
+
+def trie_kernel(device, depth, sparse, use_request_table):
+    return _kernel(device, use_request_table, "Trie", depth, sparse)
+
+
+def vocab_kernel(device, dtype, vocab, aligned, first, use_request_table):
+    vec = VECTOR_BYTES // dtype.itemsize if aligned else 1
+    return _kernel(
+        device, use_request_table, "Vocab", dtype, first, vec, vocab % vec != 0
+    )
 
 
 @cache_once

@@ -10,6 +10,7 @@ import msgspec
 import torch
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.beam.tiles import LM_HEAD_TILE_N, num_tiles
 
 # Match params.cuh and workspace.cuh. Each state has two counters, one histogram per
 # radix pass, a queue slot and a barrier counter, all in int32 elements.
@@ -21,13 +22,22 @@ MAX_WINNERS = RADIX_BINS
 RADIX_STATE_INTS = 2 + RADIX_PASSES_PER_KEY * RADIX_BINS + 2
 RADIX_STATE_WORDS = RADIX_STATE_INTS // 2
 
-# Serving preserves CUDA topk tie order for small widths. Direct trie
-# callers can still select widths down to two.
+# Serving preserves CUDA topk tie order for small widths. Direct prefill
+# and trie callers can still select widths down to two.
 SMALL_TOPK_LIMIT = 32
 MAX_BEAM_WIDTH = MAX_WINNERS
 MAX_ROOT_CODES = 16384
 MAX_DECODE_CODES = 8192
+MAX_KV_REMAP_LEN = 256
 TRIE_DECODE_STEPS = ((1, False, 1), (2, True, 0))  # depth, final, KV length
+
+# Match the FP32 reduction tree and vector loads in native_row_norm.cuh.
+NATIVE_STEP = 64 * THREADS_PER_CTA
+VECTOR_BYTES = 16
+
+
+def native_steps(vocab: int) -> int:
+    return (vocab + NATIVE_STEP - 1) // NATIVE_STEP
 
 
 # Mirror workspace.cuh in 64-bit words. test_jit_workspace_layout checks
@@ -46,6 +56,18 @@ def trie_workspace_words(num_requests, total_width, codes, max_degree, first):
     return state_and_winners + candidate_slots + raw_words
 
 
+def vocab_workspace_words(tiles, steps, parents, target):
+    """VocabWorkspaceLayout.total_words for one request. Only prefill has steps."""
+    tile_count = parents * tiles
+    tile_target = min(tile_count, target)
+    candidate_slots = max(tile_count, LM_HEAD_TILE_N * tile_target)
+    keys_and_winners = candidate_slots + MAX_WINNERS
+    # One float2 per task and independent tile and token radix states.
+    tasks = steps or parents
+    raw_words = 0 if steps else (keys_and_winners + 1) // 2
+    return keys_and_winners + tasks + 2 * RADIX_STATE_WORDS + raw_words
+
+
 class CuteTrieSelection(msgspec.Struct):
     """Batched trie selection outputs across requests."""
 
@@ -56,6 +78,24 @@ class CuteTrieSelection(msgspec.Struct):
     old_kv: torch.Tensor | None
     new_kv: torch.Tensor | None
     offsets: list[int]
+    row_offsets: list[int]
+
+
+class CuteVocabSelection(msgspec.Struct):
+    """Batched unconstrained vocabulary beam selection outputs across requests."""
+
+    tokens: torch.Tensor
+    parent_idx: torch.Tensor
+    cum_logprobs: torch.Tensor
+    num_survivors: torch.Tensor | None
+    fin_tokens: torch.Tensor | None
+    fin_parent_idx: torch.Tensor | None
+    fin_cum_logprobs: torch.Tensor | None
+    num_finished: torch.Tensor | None
+    old_kv: torch.Tensor | None
+    new_kv: torch.Tensor | None
+    offsets: list[int]
+    cand_2w_offsets: list[int]
     row_offsets: list[int]
 
 
@@ -158,7 +198,8 @@ class BeamSegment(msgspec.Struct, frozen=True):
     """Validated launch arguments for a subset of the physical projection.
 
     offsets and row_offsets are [num_requests + 1] prefix sums in output
-    beams and logical input rows, respectively.
+    beams and logical input rows, respectively. vocab_words sums all request
+    slices in 64-bit words and is zero for Trie.
 
     The ABI stores raw addresses. Retain the views, even for lazy sequences
     that create new CUDA tensors on each access, until the launch returns.
@@ -171,21 +212,43 @@ class BeamSegment(msgspec.Struct, frozen=True):
     priors: RequestTensors
     kv_rows: RequestTensors | None
     kv_len: int
+    vocab_words: int
+    has_stops: bool
 
-    def outputs(self, *, prefix_width):
-        """Reserve output and KV spans before launch."""
+    def outputs(self, *, prefix_width=None, stops=False):
+        """Reserve output and KV spans before launch. Only vocabulary EOS needs 2W extra slots."""
         offsets, rows = self.offsets, self.row_offsets
-        w = offsets[-1]
+        w, num_requests = offsets[-1], len(offsets) - 1
+        n = 3 * w if stops else w
         old = new = None
         if self.kv_len:
             old = self.logits.new_empty((w, self.kv_len), dtype=torch.int32)
             new = torch.empty_like(old)
-        tokens = self.logits.new_empty((w,), dtype=torch.int64)
+        # Only EOS needs views into larger output buffers.
+        tokens = self.logits.new_empty((n,), dtype=torch.int64)
         parents = torch.empty_like(tokens)
-        scores = self.logits.new_empty((w,), dtype=torch.float32)
-        prefix = tokens.new_empty((w, prefix_width)) if prefix_width else None
-        return CuteTrieSelection(
-            tokens, parents, scores, prefix, old, new, offsets, rows
+        scores = self.logits.new_empty((n,), dtype=torch.float32)
+        if prefix_width is not None:
+            prefix = tokens.new_empty((w, prefix_width)) if prefix_width else None
+            return CuteTrieSelection(
+                tokens, parents, scores, prefix, old, new, offsets, rows
+            )
+
+        counts = tokens.new_empty((2 * num_requests,)) if stops else None
+        return CuteVocabSelection(
+            tokens=tokens[:w] if stops else tokens,
+            parent_idx=parents[:w] if stops else parents,
+            cum_logprobs=scores[:w] if stops else scores,
+            num_survivors=counts[:num_requests] if stops else None,
+            fin_tokens=tokens[w:] if stops else None,
+            fin_parent_idx=parents[w:] if stops else None,
+            fin_cum_logprobs=scores[w:] if stops else None,
+            num_finished=counts[num_requests:] if stops else None,
+            old_kv=old,
+            new_kv=new,
+            offsets=offsets,
+            cand_2w_offsets=[2 * o for o in offsets],
+            row_offsets=rows,
         )
 
     def launch(self, module, blocks, *args, cta_group_offsets=None):
@@ -212,6 +275,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
 class BeamProjection(msgspec.Struct, frozen=True):
     """Borrow logits[num_rows, vocab_size] with physical row IDs across segments.
 
+    Only native vocab decode permits row padding (stride in logits elements).
     Trie decode also borrows int64 tile_stats[num_rows, tiles_per_row].
     """
 
@@ -232,7 +296,9 @@ class BeamProjection(msgspec.Struct, frozen=True):
         kv_len: int = 0,
         first: bool,
         limits: tuple[int, int],
+        native: bool = False,
         prefixes: RequestTensors | None = None,
+        stop_token_ids: tuple[torch.Tensor, ...] | None = None,
     ) -> BeamSegment | None:
         """Preserve physical inputs and pack request-local output offsets."""
         num_requests, device = len(widths), self.logits.device
@@ -247,7 +313,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
                 return None
             if not sum(widths) <= rows < 2**31:
                 return None
-        elif tail_starts is not None:
+        elif not native and tail_starts is not None:
             return None
         priors = request_tensors(
             cum_logprobs, [1] * num_requests if first else widths, device, torch.float32
@@ -263,9 +329,19 @@ class BeamProjection(msgspec.Struct, frozen=True):
             )
             if indices is None:
                 return None
-        elif any(t is not None for t in (req_to_token, kv_rows, kv_starts)):
+            table = req_to_token.data_ptr()  # int32[num_req_slots, kv_pitch]
+            slot_bytes = req_to_token.element_size()
+        elif not native and any(
+            t is not None for t in (req_to_token, kv_rows, kv_starts)
+        ):
             return None
 
+        workspace = 0
+        has_stops = False
+        if native:
+            vocab = self.logits.shape[1]
+            tiles = num_tiles(vocab)
+            steps = native_steps(vocab) if first else 0
         offsets = [0]
         for i, width in enumerate(widths):
             if not 0 <= leader_rows[i] < self.leaders:
@@ -279,7 +355,40 @@ class BeamProjection(msgspec.Struct, frozen=True):
             prior = priors.addresses[i]  # float32[1 if first else width]
             leader = leader_rows[i]
             # Emit each request once, in the field order of beam/params.cuh.
-            if first:
+            if native:
+                stop_count = stops = 0
+                if stop_token_ids is not None:
+                    ids = stop_token_ids[i]
+                    if not isinstance(ids, torch.Tensor) or ids.numel() >= 2**31:
+                        return None
+                    stop_count = ids.numel()
+                    if stop_count:
+                        if not valid(ids, device, torch.int64, (stop_count,)):
+                            return None
+                        stops = ids.data_ptr()  # int64[stop_count], null when empty
+                        has_stops = True
+                parents = 1 if first else width
+                target = width * 2 if stop_count else width
+                if not target <= parents * vocab < 2**31 or target > MAX_WINNERS:
+                    return None
+                # int32[num_req_slots, kv_len] at the first live column, original row stride.
+                kv = table + slot_bytes * kv_starts[i] if indices else 0
+                records.extend(
+                    (
+                        width,
+                        leader,
+                        tail,
+                        stop_count,
+                        stops,
+                        prior,
+                        rows_ptr,
+                        kv,
+                        workspace,
+                        offsets[-1],
+                    )
+                )
+                workspace += vocab_workspace_words(tiles, steps, parents, target)
+            elif first:
                 records.extend((prior, leader, width, offsets[-1]))
             else:
                 start = kv_starts[i] if indices else 0
@@ -290,7 +399,15 @@ class BeamProjection(msgspec.Struct, frozen=True):
             offsets.append(offsets[-1] + width)
         row_offsets = list(range(num_requests + 1)) if first else offsets
         return BeamSegment(
-            self.logits, records, offsets, row_offsets, priors, indices, kv_len
+            self.logits,
+            records,
+            offsets,
+            row_offsets,
+            priors,
+            indices,
+            kv_len,
+            workspace,
+            has_stops,
         )
 
     @classmethod
@@ -302,6 +419,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
         dtype=None,
         *,
         first=False,
+        allow_padded=False,
         tile_stats=None,
     ):
         """Check the physical layout once, before splitting the launch into segments."""
@@ -315,12 +433,12 @@ class BeamProjection(msgspec.Struct, frozen=True):
             return None
         if first:
             return cls(leader, leader.size(0)) if leader.is_contiguous() else None
-        logits = projection_pair(leader, tail)
+        logits = projection_pair(leader, tail, allow_padded=allow_padded)
         return cls(logits, leader.size(0), tile_stats) if logits is not None else None
 
 
-def projection_pair(leader, tail) -> torch.Tensor | None:
-    """Rejoin adjacent views of a contiguous row-major tensor."""
+def projection_pair(leader, tail, *, allow_padded=False) -> torch.Tensor | None:
+    """Rejoin adjacent views. Only native logits can have a padded row pitch."""
     rows, n = leader.shape
     pitch = leader.stride(0)
     if (
@@ -329,7 +447,8 @@ def projection_pair(leader, tail) -> torch.Tensor | None:
         or tail.shape[1] != n
         or tail.device != leader.device
         or tail.dtype != leader.dtype
-        or pitch != n
+        or pitch < n
+        or (pitch != n and not allow_padded)
         or leader.stride() != (pitch, 1)
         or tail.stride() != (pitch, 1)
         or leader.untyped_storage().data_ptr() != tail.untyped_storage().data_ptr()
