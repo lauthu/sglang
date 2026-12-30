@@ -5,6 +5,15 @@
 #include "trie.cuh"
 
 namespace sglang::beam {
+
+// Inline decode has uniform widths. MultiRow batches parents when they outnumber the CTAs.
+// Each warp processes one parent's valid children in at most two iterations. Only parent 0 may need padding.
+inline bool should_use_multi_row(const TrieDecodeParams& p, int32_t grid_x_ctas, int32_t max_degree) {
+  if (p.request_table != nullptr) return false;
+  const int64_t beam_width = p.inline_requests[0].beam_width;
+  return beam_width > grid_x_ctas && beam_width <= p.codebook_size && max_degree <= beam_width && max_degree <= 64;
+}
+
 // JIT specializations exported by mega/jit.py.
 // Depth  Sparse  Kernel         Projection input            Parent lookup
 // D0     false   trie_prefill   Full-vocabulary logits      Root
@@ -36,7 +45,7 @@ struct Trie {
   }
 
   // The caller supplies contiguous tensors for the selected depth. Unused optional views bind to null.
-  // W = total_beam_width. See params.cuh for the request record and grid layouts.
+  // W = total_beam_width. See params.cuh for record layouts and schedule.cuh for grid layouts.
   static void
   run(Tensor logits,                       // [num_rows, vocab_size] at D0, [num_rows, C] on decode
       OptionalTensor tile_stats,           // [num_rows, tiles_per_row] packed K1 pairs, required on decode
@@ -101,13 +110,8 @@ struct Trie {
       p.candidate_slots_per_beam = layout.candidate_slots_per_beam;
       p.candidate_logit_keys = workspace.candidate_logit_keys;
       p.winner_logit_keys = workspace.winner_logit_keys;
-      if (!use_request_table) {
-        // Inline decode has uniform widths. MultiRow batches parents when they outnumber the CTAs.
-        // Each warp processes one parent's valid children in at most two iterations. Only parent 0 may need padding.
-        const int64_t beam_width = p.inline_requests[0].beam_width;
-        if (beam_width > grid_x_ctas && beam_width <= codebook_size && max_degree <= beam_width && max_degree <= 64) {
-          return MultiRowLauncher::launch(p, logits.device(), grid_x_ctas, num_requests);
-        }
+      if (should_use_multi_row(p, grid_x_ctas, max_degree)) {
+        return MultiRowLauncher::launch(p, logits.device(), grid_x_ctas, num_requests);
       }
     }
     Launcher::launch(p, logits.device(), grid_x_ctas, flat_grid ? 1 : num_requests);

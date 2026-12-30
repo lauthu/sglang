@@ -3,43 +3,14 @@
 
 #include <sgl_kernel/warp.cuh>
 
-#include <cuda/atomic>
-
 #include "lse.cuh"
-#include <cooperative_groups.h>
+#include "schedule.cuh"
 
 namespace sglang::beam {
 
 // All spans below are contiguous, indexed in elements and non-null unless
 // marked optional. Each request owns disjoint global slices for a selection
 // round. Each CTA reuses its own shared scratch between passes.
-
-// Rank and size within the CTAs cooperating on one request. A rectangular
-// grid uses each grid row as a group. Persistent decode supplies its own bounds.
-struct CTAGroup {
-  int32_t rank = static_cast<int32_t>(blockIdx.x);
-  int32_t size = static_cast<int32_t>(gridDim.x);
-};
-
-// Phase 0 synchronizes the grid after initialization. Later phases are request-local.
-// Single CTA | block barriers only
-// Multi-CTA  | one arrival per CTA per phase, wait for ctas.size * phase arrivals
-// STATE_BARRIER_ARRIVALS accumulates across phases so requests can refine independently.
-SGL_DEVICE int segment_sync(int* selection_state, int phase, CTAGroup ctas = {}) {
-  if (phase == 0) {
-    cooperative_groups::this_grid().sync();
-  } else {
-    __syncthreads();
-    if (threadIdx.x == 0 && ctas.size > 1) {
-      cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(selection_state[STATE_BARRIER_ARRIVALS]);
-      arrivals.fetch_add(1, cuda::memory_order_acq_rel);
-      while (arrivals.load(cuda::memory_order_acquire) < ctas.size * phase) {
-      }
-    }
-    __syncthreads();
-  }
-  return phase + 1;
-}
 
 SGL_DEVICE uint32_t sortable(float value) {
   const auto bits = __float_as_uint(value);

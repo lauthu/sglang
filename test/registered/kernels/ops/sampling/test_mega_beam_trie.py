@@ -746,8 +746,8 @@ class TestMegaBeamTrie(CustomTestCase):
         )
 
     def test_persistent_reuses_resident_ctas(self):
-        # Limit the cooperative launch to three CTAs. Each CTA must finish
-        # several independent requests without re-entering the grid barrier.
+        # Three mixed-width requests exactly fill the grid. Further requests
+        # reuse individual CTAs without re-entering the grid barrier.
         compile_module = mega_trie._trie_module
 
         def limited(*args, **kwargs):
@@ -756,8 +756,11 @@ class TestMegaBeamTrie(CustomTestCase):
 
         with patch.object(mega_trie, "_trie_module", side_effect=limited):
             widths = [33, 257, 67, 65, 128, 513, 32]
-            self._check(1, widths, 256, subset=True)
-            self._check(2, widths, 8192, sparse=True, subset=True)
+            for batch in (widths[:3], widths):
+                with self.subTest(num_requests=len(batch)):
+                    self._check(1, batch, 256, subset=True)
+                    self._check(2, batch, 256, subset=True)
+                    self._check(2, batch, 8192, sparse=True, subset=True)
 
     def test_uniform_decode_falls_back_to_table(self):
         device = torch.device("cuda", torch.cuda.current_device())

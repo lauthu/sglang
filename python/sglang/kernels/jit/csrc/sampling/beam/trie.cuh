@@ -4,6 +4,7 @@
 #include <sgl_kernel/warp.cuh>
 
 #include "radix.cuh"
+#include "schedule.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -397,53 +398,35 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   }
 }
 
-// Device-table decode partitions gridDim.x CTAs by consecutive group boundaries.
-// Example for widths [512, 1024, 2048] and offsets [0, 2, 5, 10]
-// CTA IDs    | 0 1 | 2 3 4 | 5 6 7 8 9 |
-// Request    |  0  |   1   |     2     |
-// When requests outnumber CTAs, each CTA starts with one request and claims more from the queue.
+// Table decode clears all request states, including the queue counter, once per replay.
+// Inline decode initializes its own state in decode_request, including MultiRow reservations.
+SGL_DEVICE void initialize_table_selection_state(const TrieDecodeParams& p) {
+  const int32_t cta = blockIdx.x;
+  const int32_t cta_capacity = gridDim.x;
+  for (int64_t i = cta * THREADS_PER_CTA + threadIdx.x;
+       i < static_cast<int64_t>(p.num_requests) * RADIX_STATE_I32_COUNT;
+       i += cta_capacity * THREADS_PER_CTA) {
+    p.selection_state[i] = 0;
+  }
+}
+
 template <bool Final, bool Sparse, bool MultiRow>
 __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_constant__ TrieDecodeParams p) {
   static_assert(!Sparse || Final);
-  const bool use_request_table = !MultiRow && p.request_table != nullptr;
-  const int32_t cta_capacity = gridDim.x;
+  const bool flat_grid = !MultiRow && p.request_table != nullptr;
+  const bool use_queue = flat_grid && p.num_requests > static_cast<int32_t>(gridDim.x);
   int32_t request_idx = blockIdx.y;
   CTAGroup ctas{};
-  if (use_request_table) {
-    // Locate this CTA between consecutive group boundaries.
-    const int32_t cta = blockIdx.x;
-    const auto* cta_group_offsets = p.cta_group_offsets();  // [min(num_requests, cta_capacity) + 1] CTA offsets
-    int32_t lo = 0, hi = min(p.num_requests, cta_capacity);
-    while (lo + 1 < hi) {
-      const int32_t mid = (lo + hi) / 2;
-      if (cta_group_offsets[mid] <= cta) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
-    }
-    const int32_t first_cta = static_cast<int32_t>(cta_group_offsets[lo]);
-    ctas = CTAGroup{cta - first_cta, static_cast<int32_t>(cta_group_offsets[hi]) - first_cta};
-    request_idx = lo;
-
-    // One grid-wide initialization per replay, even when a CTA processes several requests.
-    for (int64_t i = cta * THREADS_PER_CTA + threadIdx.x;
-         i < static_cast<int64_t>(p.num_requests) * RADIX_STATE_I32_COUNT;
-         i += cta_capacity * THREADS_PER_CTA) {
-      p.selection_state[i] = 0;
-    }
+  if (flat_grid) {
+    request_idx = locate_request(p.cta_group_offsets(), p.num_requests, ctas);
+    initialize_table_selection_state(p);
     segment_sync(p.selection_state, 0);
   }
 
-  // The two CTA barriers publish the next request index and protect it until all threads have read it.
-  __shared__ int32_t next_request_idx;
   while (request_idx < p.num_requests) {
     decode_request<Final, Sparse, MultiRow>(p, request_idx, ctas);
-    if (!use_request_table || p.num_requests <= cta_capacity) break;
-    if (threadIdx.x == 0) next_request_idx = cta_capacity + atomicAdd(p.selection_state + STATE_NEXT_REQUEST, 1);
-    __syncthreads();
-    request_idx = next_request_idx;
-    __syncthreads();
+    if (!use_queue) break;
+    request_idx = claim_next_request(p.selection_state);
   }
 }
 

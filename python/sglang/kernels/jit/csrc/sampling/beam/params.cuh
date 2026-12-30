@@ -38,10 +38,10 @@ static_assert(sizeof(TrieDecodeRequest) == 8 * sizeof(int64_t));
 static_assert(sizeof(TriePrefillRequest) == 4 * sizeof(int64_t));
 
 // R = num_requests, X = gridDim.x. Inline mode passes up to MAX_INLINE_REQUESTS records by value.
-// Storage                Layout in int64 elements                          Grid (x, y)
-// Inline, all depths     | R records of 4 or 8 fields each |               (X, R)
-// Device table, D0       | R * 4 fields |                                  (X, R)
-// Device table, D1/D2    | R * 8 fields | min(R, X) + 1 CTA boundaries |   (X, 1)
+// Storage                Layout in int64 elements (see schedule.cuh for CTA assignment)
+// Inline, all depths     | R records of 4 or 8 fields each |
+// Device table, D0       | R * 4 fields |
+// Device table, D1/D2    | R * 8 fields | min(R, X) + 1 CTA boundaries |
 // A non-null request_table selects the device table. Keep the table and all referenced buffers valid
 // through kernel completion on every launch and graph replay.
 template <typename Request>
