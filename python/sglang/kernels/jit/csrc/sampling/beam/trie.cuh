@@ -414,7 +414,6 @@ template <bool Final, bool Sparse, bool MultiRow>
 __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_constant__ TrieDecodeParams p) {
   static_assert(!Sparse || Final);
   const bool flat_grid = !MultiRow && p.request_table != nullptr;
-  const bool use_queue = flat_grid && p.num_requests > static_cast<int32_t>(gridDim.x);
   int32_t request_idx = blockIdx.y;
   CTAGroup ctas{};
   if (flat_grid) {
@@ -425,6 +424,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_c
 
   while (request_idx < p.num_requests) {
     decode_request<Final, Sparse, MultiRow>(p, request_idx, ctas);
+    const bool use_queue = flat_grid && p.num_requests > static_cast<int32_t>(gridDim.x);
     if (!use_queue) break;
     request_idx = claim_next_request(p.selection_state);
   }
