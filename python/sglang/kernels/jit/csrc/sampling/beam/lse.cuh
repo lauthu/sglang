@@ -76,7 +76,7 @@ SGL_DEVICE float2 butterfly(float2 lse_pair) {
 }
 
 // Keep the 256-thread tile assignment and warp butterfly identical for
-// standalone merge, single-row decode and MultiRow decode.
+// standalone merge, CTAPerRow decode and WarpPerRow decode.
 // Global tile_stats[tiles_per_row] holds one row of K1 float2 pairs in tile order.
 SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ tile_stats, int tiles_per_row) {
   float2 lse_pair{-CUDART_INF_F, 0.f};
@@ -85,7 +85,7 @@ SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ tile_stats, int ti
   return butterfly<32>(lse_pair);
 }
 
-// Standalone merge and single-row decode reduce one global tile_stats[tiles_per_row] slice.
+// Standalone merge and CTAPerRow decode reduce one global tile_stats[tiles_per_row] slice.
 // Each warp writes its pair to shared warp_scratch[WARPS_PER_CTA, 2]. Warp 0 merges the pairs
 // and broadcasts the normalizer through warp_scratch[0:2]. The last barrier protects readers before reuse.
 SGL_DEVICE float2 reduce_row(const float2* __restrict__ tile_stats, int tiles_per_row, float* warp_scratch) {

@@ -2,16 +2,16 @@
 #pragma once
 
 // Trie execution paths. R = num_requests, X = gridDim.x.
-// Stage  Request storage  Grid    Request scheduling                         Row processing
+// Stage  Request storage  Grid    Request scheduling                         Candidate generation
 // D0     Inline           (X, R)  Rectangular, X CTAs per request           -
 // D0     Device table     (X, R)  Rectangular, X CTAs per request           -
-// D1/D2  Inline           (X, R)  Rectangular, X CTAs per request           SingleRow
-// D1/D2  Inline           (X, R)  Rectangular, X CTAs per request           MultiRow
-// D1/D2  Device table     (X, 1)  Flat, width-weighted groups (R <= X)      SingleRow
-// D1/D2  Device table     (X, 1)  Queue, one CTA per active request (R > X) SingleRow
+// D1/D2  Inline           (X, R)  Rectangular, X CTAs per request           CTAPerRow
+// D1/D2  Inline           (X, R)  Rectangular, X CTAs per request           WarpPerRow
+// D1/D2  Device table     (X, 1)  Flat, width-weighted groups (R <= X)      CTAPerRow
+// D1/D2  Device table     (X, 1)  Queue, one CTA per active request (R > X) CTAPerRow
 //
 // Python computes the group boundaries in mega/trie.py. See params.cuh for
-// their storage and trie_jit.cuh for the grid and MultiRow launch conditions.
+// their storage and trie_jit.cuh for the grid and WarpPerRow launch conditions.
 
 #include <cuda/atomic>
 

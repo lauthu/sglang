@@ -6,9 +6,9 @@
 
 namespace sglang::beam {
 
-// Inline decode has uniform widths. MultiRow batches parents when they outnumber the CTAs.
-// Each warp processes one parent's valid children in at most two iterations. Only parent 0 may need padding.
-inline bool should_use_multi_row(const TrieDecodeParams& p, int32_t grid_x_ctas, int32_t max_degree) {
+// Inline decode has uniform widths. WarpPerRow batches up to WARPS_PER_CTA rows per iteration.
+// Each warp generates valid children for one row in at most two passes. Only parent 0 may need padding.
+inline bool should_use_warp_per_row(const TrieDecodeParams& p, int32_t grid_x_ctas, int32_t max_degree) {
   if (p.request_table != nullptr) return false;
   const int64_t beam_width = p.inline_requests[0].beam_width;
   return beam_width > grid_x_ctas && beam_width <= p.codebook_size && max_degree <= beam_width && max_degree <= 64;
@@ -29,7 +29,7 @@ struct Trie {
       return trie_decode<(Depth == 2), Sparse, false>;
   }();
   using Launcher = Cooperative<kernel>;
-  using MultiRowLauncher = Cooperative<trie_decode<(Depth == 2), Sparse, true>>;
+  using WarpPerRowLauncher = Cooperative<trie_decode<(Depth == 2), Sparse, true>>;
 
   static int32_t capacity(int32_t device, bool use_request_table) {
     const int resident_ctas = Launcher::capacity(device);
@@ -39,8 +39,8 @@ struct Trie {
       const int reference_ctas_per_sm = use_request_table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
       return std::min(resident_ctas, reference_ctas_per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
     } else {
-      // Inline decode chooses single-row or MultiRow after sizing the grid, so both must fit.
-      return use_request_table ? resident_ctas : std::min(resident_ctas, MultiRowLauncher::capacity(device));
+      // Inline decode chooses CTAPerRow or WarpPerRow after sizing the grid, so both must fit.
+      return use_request_table ? resident_ctas : std::min(resident_ctas, WarpPerRowLauncher::capacity(device));
     }
   }
 
@@ -114,8 +114,8 @@ struct Trie {
       p.candidate_slots_per_beam = layout.candidate_slots_per_beam;
       p.candidate_logit_keys = workspace.candidate_logit_keys;
       p.winner_logit_keys = workspace.winner_logit_keys;
-      if (should_use_multi_row(p, grid_x_ctas, max_degree)) {
-        return MultiRowLauncher::launch(p, logits.device(), grid_x_ctas, num_requests);
+      if (should_use_warp_per_row(p, grid_x_ctas, max_degree)) {
+        return WarpPerRowLauncher::launch(p, logits.device(), grid_x_ctas, num_requests);
       }
     }
     Launcher::launch(p, logits.device(), grid_x_ctas, flat_grid ? 1 : num_requests);

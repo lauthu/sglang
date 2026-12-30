@@ -110,11 +110,11 @@ struct TrieWorkspaceLayout {
 //
 // Path                            CacheWinners  Union    Winner score keys during ranking
 // D0    prefill                   true          16 KiB   shared memory
-// D1/D2 single-row, device table  true          16 KiB   shared memory
-// D1/D2 single-row, inline        true          16 KiB   global memory (cache reserved but unused)
-// D1/D2 MultiRow, inline          false          8 KiB   global memory
+// D1/D2 CTAPerRow, device table   true          16 KiB   shared memory
+// D1/D2 CTAPerRow, inline         true          16 KiB   global memory (cache reserved but unused)
+// D1/D2 WarpPerRow, inline        false          8 KiB   global memory
 //
-// MultiRow reduces via warp_partials[8][8] and broadcasts offsets via warp shuffles.
+// WarpPerRow reduces via warp_partials[8][8] and broadcasts offsets via warp shuffles.
 // trie.cuh allocates warp_partials and next_request_idx outside this struct.
 template <bool CacheWinners>
 struct TrieSharedStorage {
@@ -122,9 +122,9 @@ struct TrieSharedStorage {
     int32_t cta_histogram[RADIX_BINS];                                  // [RADIX_BINS] per-pass histogram
     uint64_t cached_winner_score_keys[CacheWinners ? MAX_WINNERS : 1];  // Score keys only.
   };
-  float warp_scratch[2 * WARPS_PER_CTA];    // D0 uses [0..7], then [0] for LSE. Single-row decode uses 8 LSE pairs.
+  float warp_scratch[2 * WARPS_PER_CTA];    // D0 uses [0..7], then [0] for LSE. CTAPerRow decode uses 8 LSE pairs.
   int32_t scan_scratch[CTA_AUX_I32_COUNT];  // Warp totals and cutoff fields.
-  int32_t padding_code_or_offset;           // D0 padding code or single-row candidate offset.
+  int32_t padding_code_or_offset;           // D0 padding code or CTAPerRow candidate offset.
 };
 
 }  // namespace sglang::beam

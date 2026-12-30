@@ -201,7 +201,7 @@ SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t child_offset, i
   return lo + gap_idx;
 }
 
-// MultiRow reduces up to eight parents in shared warp_partials[parent_in_batch][source_warp].
+// WarpPerRow reduces up to eight parents in shared warp_partials[row_in_iteration][source_warp].
 //          warp 0   warp 1   ...   warp 7
 // Row 0    [0][0]   [0][1]         [0][7]   -> warp 0
 // Row 1    [1][0]   [1][1]         [1][7]   -> warp 1
@@ -209,10 +209,10 @@ SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t child_offset, i
 // Row 7    [7][0]   [7][1]         [7][7]   -> warp 7
 // Row j maps to parent first_parent + j * parent_stride. Each warp writes one column.
 // After the CTA barrier, warp j merges row j if present and broadcasts lane 0's result
-// to preserve the operand order of the single-row reduction.
+// to preserve the operand order of the CTAPerRow reduction.
 SGL_DEVICE float2
 reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_t first_parent, int32_t parent_stride) {
-  // The caller's end-of-batch barrier protects this array before reuse.
+  // The caller's end-of-iteration barrier protects this array before reuse.
   __shared__ float2 warp_partials[WARPS_PER_CTA][WARPS_PER_CTA];
   const int32_t lane = device::get_lane_id();
   const int32_t warp = threadIdx.x / 32;
@@ -243,13 +243,13 @@ reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_
 // Remap    | old_kv[O + parent_id] -> new_kv[O + rank] and req_to_token[kv_rows[rank], column]
 // Winners can share a parent or overwrite another winner's source. The radix barriers separate
 // all snapshots from the first write to req_to_token. D2 emits final results without remapping KV.
-template <bool Final, bool Sparse, bool MultiRow>
+template <bool Final, bool Sparse, bool WarpPerRow>
 SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, CTAGroup ctas) {
-  // Single-row decode reserves a winner cache for the device table path.
-  __shared__ TrieSharedStorage<!MultiRow> s;
-  // MultiRow reuses the inline descriptor across warp reductions. Copy it once
-  // to avoid reloading its fields. SingleRow can also borrow a device table row.
-  using Request = std::conditional_t<MultiRow, TrieDecodeRequest, const TrieDecodeRequest&>;
+  // CTAPerRow decode reserves a winner cache for the device table path.
+  __shared__ TrieSharedStorage<!WarpPerRow> s;
+  // WarpPerRow reuses the inline descriptor across warp reductions. Copy it once
+  // to avoid reloading its fields. CTAPerRow can also borrow a device table row.
+  using Request = std::conditional_t<WarpPerRow, TrieDecodeRequest, const TrieDecodeRequest&>;
   const Request req = p.request(request_idx);
   const int32_t tid = threadIdx.x;
   const int32_t beam_width = static_cast<int32_t>(req.beam_width);
@@ -267,17 +267,17 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
   const int32_t thread_offset = ctas.rank * THREADS_PER_CTA + tid;
   const int32_t thread_stride = ctas.size * THREADS_PER_CTA;
-  if (MultiRow || !p.request_table) {
+  if (WarpPerRow || !p.request_table) {
     for (int32_t i = thread_offset; i < RADIX_STATE_I32_COUNT; i += thread_stride)
-      selection_state[i] = MultiRow && i == STATE_CANDIDATE_COUNT ? beam_width : 0;
+      selection_state[i] = WarpPerRow && i == STATE_CANDIDATE_COUNT ? beam_width : 0;
   }
   reset_histogram(s.cta_histogram);
-  if (MultiRow || !p.request_table) cooperative_groups::this_grid().sync();
+  if (WarpPerRow || !p.request_table) cooperative_groups::this_grid().sync();
 
-  // MultiRow reserves [0, beam_width) for parent 0 before any atomic reservations.
+  // WarpPerRow reserves [0, beam_width) for parent 0 before any atomic reservations.
   // With max_degree <= beam_width <= codebook_size, only parent 0 may need padding.
   // All CTAs in the group share that work.
-  if constexpr (MultiRow) {
+  if constexpr (WarpPerRow) {
     for (int32_t i = thread_offset; i < beam_width; i += thread_stride) {
       const int32_t trie_row = trie_parent_row<Final, Sparse>(req.prefix_codes, 0, codebook_size, p.prefix_rank_bitmap);
       const int32_t child_offset = p.child_offsets[trie_row];
@@ -291,15 +291,18 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
     }
   }
 
-  constexpr int parents_per_cta = MultiRow ? WARPS_PER_CTA : 1;
-  constexpr int threads_per_parent = THREADS_PER_CTA / parents_per_cta;
-  const int32_t parent_in_batch = MultiRow ? tid / threads_per_parent : 0;
-  const int32_t thread_in_parent = MultiRow ? tid % threads_per_parent : tid;
-  for (int32_t first_parent = ctas.rank; first_parent < beam_width; first_parent += ctas.size * parents_per_cta) {
-    const int32_t parent_id = first_parent + parent_in_batch * ctas.size;
+  // CTA r visits parent IDs r, r + ctas.size, and so on. CTAPerRow generates valid children
+  // for one row per iteration. WarpPerRow assigns one row per warp. Both accumulate
+  // the first radix digit across all iterations before the group selects its top k.
+  constexpr int rows_per_iteration = WarpPerRow ? WARPS_PER_CTA : 1;
+  constexpr int threads_per_row = THREADS_PER_CTA / rows_per_iteration;
+  const int32_t row_in_iteration = WarpPerRow ? tid / threads_per_row : 0;
+  const int32_t thread_in_row = WarpPerRow ? tid % threads_per_row : tid;
+  for (int32_t first_parent = ctas.rank; first_parent < beam_width; first_parent += ctas.size * rows_per_iteration) {
+    const int32_t parent_id = first_parent + row_in_iteration * ctas.size;
     int32_t logit_row = 0, child_offset = 0, child_count = 0, slots_to_write = 0, write_offset = 0;
     float parent_score = 0.f;
-    if (!MultiRow || parent_id < beam_width) {
+    if (!WarpPerRow || parent_id < beam_width) {
       logit_row = static_cast<int32_t>(parent_id == 0 ? req.leader_row : req.tail_start_row + parent_id - 1);
       const int32_t trie_row =
           trie_parent_row<Final, Sparse>(req.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
@@ -307,10 +310,10 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       child_count = p.child_offsets[trie_row + 1] - child_offset;
       // Once earlier parents cover beam_width slots, their IDs outrank any later -inf padding.
       slots_to_write =
-          !MultiRow && parent_id * padding_width < beam_width ? max(child_count, padding_width) : child_count;
+          !WarpPerRow && parent_id * padding_width < beam_width ? max(child_count, padding_width) : child_count;
       parent_score = req.parent_scores[parent_id];
-      if (thread_in_parent == 0) {
-        if constexpr (MultiRow) {
+      if (thread_in_row == 0) {
+        if constexpr (WarpPerRow) {
           if (parent_id != 0) write_offset = atomicAdd(selection_state + STATE_CANDIDATE_COUNT, slots_to_write);
         } else {
           s.padding_code_or_offset = atomicAdd(selection_state + STATE_CANDIDATE_COUNT, slots_to_write);
@@ -319,9 +322,9 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
           p.old_kv[output_offset + parent_id] = p.req_to_token[req.kv_rows[parent_id] * p.kv_pitch + req.kv_start];
       }
     }
-    // Incomplete row batches must still participate in every first-level reduction.
+    // Incomplete iterations must still participate in every first-level reduction.
     float2 normalizer;
-    if constexpr (MultiRow) {
+    if constexpr (WarpPerRow) {
       normalizer = reduce_trie_rows(p, req, first_parent, ctas.size);
       write_offset = __shfl_sync(0xffffffff, write_offset, 0);
     } else {
@@ -329,7 +332,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       normalizer = reduce_row(p.tile_stats + logit_row * p.tiles_per_row, p.tiles_per_row, s.warp_scratch);
       write_offset = s.padding_code_or_offset;
     }
-    for (int32_t i = thread_in_parent; i < slots_to_write; i += threads_per_parent) {
+    for (int32_t i = thread_in_row; i < slots_to_write; i += threads_per_row) {
       uint32_t score_key = neg_inf_key, logit_key = neg_inf_key;
       int32_t child_code;
       if (i < child_count) {
@@ -364,7 +367,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       beam_width,
       codebook_size,
       ctas);
-  if (!MultiRow && p.request_table) {
+  if (!WarpPerRow && p.request_table) {
     for (int32_t i = tid; i < retained_count; i += THREADS_PER_CTA)
       s.cached_winner_score_keys[i] = winner_score_keys[i];
     __syncthreads();
@@ -401,7 +404,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
 }
 
 // Table decode clears all request states, including the queue counter, once per replay.
-// Inline decode initializes its own state in decode_request, including MultiRow reservations.
+// Inline decode initializes its own state in decode_request, including WarpPerRow reservations.
 SGL_DEVICE void initialize_table_selection_state(const TrieDecodeParams& p) {
   const int32_t cta = blockIdx.x;
   const int32_t cta_capacity = gridDim.x;
@@ -412,10 +415,10 @@ SGL_DEVICE void initialize_table_selection_state(const TrieDecodeParams& p) {
   }
 }
 
-template <bool Final, bool Sparse, bool MultiRow>
+template <bool Final, bool Sparse, bool WarpPerRow>
 __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_constant__ TrieDecodeParams p) {
   static_assert(!Sparse || Final);
-  const bool flat_grid = !MultiRow && p.request_table != nullptr;
+  const bool flat_grid = !WarpPerRow && p.request_table != nullptr;
   int32_t request_idx = blockIdx.y;
   CTAGroup ctas{};
   if (flat_grid) {
@@ -425,7 +428,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_c
   }
 
   while (request_idx < p.num_requests) {
-    decode_request<Final, Sparse, MultiRow>(p, request_idx, ctas);
+    decode_request<Final, Sparse, WarpPerRow>(p, request_idx, ctas);
     const bool use_queue = flat_grid && p.num_requests > static_cast<int32_t>(gridDim.x);
     if (!use_queue) break;
     request_idx = claim_next_request(p.selection_state);
