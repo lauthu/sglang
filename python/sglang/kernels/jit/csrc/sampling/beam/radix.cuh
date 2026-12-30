@@ -46,6 +46,7 @@ SGL_DEVICE uint32_t sortable(float value) {
   return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
 }
 
+// Merging K1 tiles gives (peak, log of the shifted sum) over the full vocabulary.
 SGL_DEVICE uint32_t compute_score_key(float logit, float2 normalizer, float parent_score) {
   return sortable(__fadd_rn(parent_score, __fsub_rn(__fsub_rn(logit, normalizer.x), normalizer.y)));
 }
@@ -66,27 +67,28 @@ SGL_DEVICE uint64_t pack_candidate_key(uint32_t primary_key, int flat_id) {
 // parent ID ascending, original logit descending, then child code ascending.
 template <bool UseLogitTieBreak>
 SGL_DEVICE int winner_rank(
-    const uint64_t* winner_keys,
+    const uint64_t* winner_score_keys,
     int retained_count,
     int winner_idx,
     const uint32_t* winner_logit_keys,
     int codebook_size) {
-  const auto winner_key = winner_keys[winner_idx];
+  const auto winner_score_key = winner_score_keys[winner_idx];
   // Rounding can collapse different logits to the same cumulative score.
-  // Use the saved logit keys only within that score and parent ID.
+  // For a tied score and parent, pair the original logit key with the same ~flat_id.
   uint64_t parent_key_max = 0, parent_key_min = 0, tie_break_key = 0;
   if constexpr (UseLogitTieBreak) {
-    parent_key_max = winner_key + ((~static_cast<uint32_t>(winner_key)) % static_cast<uint32_t>(codebook_size));
+    parent_key_max =
+        winner_score_key + ((~static_cast<uint32_t>(winner_score_key)) % static_cast<uint32_t>(codebook_size));
     parent_key_min = parent_key_max - (codebook_size - 1);
-    tie_break_key = combine_key_bits(winner_logit_keys[winner_idx], winner_key);
+    tie_break_key = combine_key_bits(winner_logit_keys[winner_idx], winner_score_key);
   }
   int num_ahead = 0;
   for (int i = device::get_lane_id(); i < retained_count; i += 32) {
-    const auto other_key = winner_keys[i];
-    bool ahead = other_key > winner_key;
+    const auto other_score_key = winner_score_keys[i];
+    bool ahead = other_score_key > winner_score_key;
     if constexpr (UseLogitTieBreak) {
-      if (other_key >= parent_key_min && other_key <= parent_key_max)
-        ahead = combine_key_bits(winner_logit_keys[i], other_key) > tie_break_key;
+      if (other_score_key >= parent_key_min && other_score_key <= parent_key_max)
+        ahead = combine_key_bits(winner_logit_keys[i], other_score_key) > tie_break_key;
     }
     num_ahead += ahead;
   }
@@ -169,7 +171,7 @@ struct Radix {
   int* selection_state;                  // Global [RADIX_STATE_I32_COUNT] counters, histograms and barrier.
   int* cta_histogram;                    // Shared [RADIX_BINS] counts by digit.
   int* scan_scratch;                     // Shared [CTA_AUX_I32_COUNT] scan scratch.
-  const uint64_t* candidate_keys;        // Global [candidate_count] packed keys in slot order.
+  const uint64_t* candidate_score_keys;  // Global [candidate_count] packed keys in slot order.
   const uint32_t* candidate_logit_keys;  // Global [candidate_count] logit keys in matching slots, null at D0.
   int candidate_count, beam_width;       // Candidate count and requested top-k.
   CTAGroup ctas;
@@ -203,13 +205,13 @@ struct Radix {
         const uint64_t prefix_mask = pass ? ~uint64_t{0} << prefix_shift : 0;
         const int digit_mask = (1 << (prefix_shift - shift)) - 1;
         for (int i = thread_offset; i < candidate_count; i += thread_stride) {
-          auto candidate_key = candidate_keys[i];
+          auto radix_key = candidate_score_keys[i];
           if constexpr (RefineByLogit) {
-            if (candidate_key < parent_key_min || candidate_key > parent_key_max) continue;
-            candidate_key = combine_key_bits(candidate_logit_keys[i], candidate_key);
+            if (radix_key < parent_key_min || radix_key > parent_key_max) continue;
+            radix_key = combine_key_bits(candidate_logit_keys[i], radix_key);
           }
-          if ((candidate_key & prefix_mask) == radix_prefix)
-            count_digit(cta_histogram, static_cast<int>(candidate_key >> shift) & digit_mask);
+          if ((radix_key & prefix_mask) == radix_prefix)
+            count_digit(cta_histogram, static_cast<int>(radix_key >> shift) & digit_mask);
         }
         publish_histogram(cta_histogram, pass_histogram);
         phase = segment_sync(selection_state, phase, ctas);
@@ -229,8 +231,8 @@ struct Radix {
 template <bool UseLogitTieBreak, int MinPasses = 2>
 SGL_DEVICE int select_topk(
     int* selection_state,                  // Global [RADIX_STATE_I32_COUNT] for this request.
-    uint64_t* winner_keys,                 // Global [MAX_WINNERS] unsorted cutoff survivors.
-    const uint64_t* candidate_keys,        // Global [candidate_count] packed keys.
+    uint64_t* winner_score_keys,           // Global [MAX_WINNERS] unsorted cutoff survivors.
+    const uint64_t* candidate_score_keys,  // Global [candidate_count] packed keys.
     const uint32_t* candidate_logit_keys,  // Global [candidate_count] sortable logits, null at D0.
     uint32_t* winner_logit_keys,           // Global [MAX_WINNERS] in winner slot order, null at D0.
     int* cta_histogram,                    // Shared [RADIX_BINS] seeded by the producer.
@@ -249,7 +251,7 @@ SGL_DEVICE int select_topk(
       selection_state,
       cta_histogram,
       scan_scratch,
-      candidate_keys,
+      candidate_score_keys,
       candidate_logit_keys,
       candidate_count,
       beam_width,
@@ -265,9 +267,9 @@ SGL_DEVICE int select_topk(
       int* pass_histogram = selection_state + STATE_HISTOGRAMS + RADIX_PASSES_PER_32_BITS * RADIX_BINS;
       reset_histogram(cta_histogram);
       for (int i = thread_offset; i < candidate_count; i += thread_stride) {
-        const auto candidate_key = candidate_keys[i];
-        if ((candidate_key >> 32) == (key_cutoff >> 32)) {
-          const uint32_t parent_id = ~static_cast<uint32_t>(candidate_key) / static_cast<uint32_t>(codebook_size);
+        const auto candidate_score_key = candidate_score_keys[i];
+        if ((candidate_score_key >> 32) == (key_cutoff >> 32)) {
+          const uint32_t parent_id = ~static_cast<uint32_t>(candidate_score_key) / static_cast<uint32_t>(codebook_size);
           count_digit(cta_histogram, RADIX_BINS - 1 - parent_id);
         }
       }
@@ -283,15 +285,16 @@ SGL_DEVICE int select_topk(
     }
   }
   for (int i = thread_offset; i < candidate_count; i += thread_stride) {
-    const auto candidate_key = candidate_keys[i];
-    if (candidate_key < key_cutoff) continue;
+    const auto candidate_score_key = candidate_score_keys[i];
+    if (candidate_score_key < key_cutoff) continue;
     if constexpr (UseLogitTieBreak) {
-      if (candidate_key <= parent_key_max && combine_key_bits(candidate_logit_keys[i], candidate_key) < logit_cutoff)
+      if (candidate_score_key <= parent_key_max &&
+          combine_key_bits(candidate_logit_keys[i], candidate_score_key) < logit_cutoff)
         continue;
     }
     const int winner_slot = atomicAdd(selection_state + STATE_WINNER_COUNT, 1);
     if (winner_slot < retained_count) {
-      winner_keys[winner_slot] = candidate_key;
+      winner_score_keys[winner_slot] = candidate_score_key;
       if constexpr (UseLogitTieBreak) winner_logit_keys[winner_slot] = candidate_logit_keys[i];
     }
   }

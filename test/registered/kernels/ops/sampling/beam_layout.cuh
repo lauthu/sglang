@@ -32,7 +32,7 @@ static_assert(CTA_AUX_I32_COUNT == 11);
 static_assert(RADIX_STATE_I32_COUNT == 12292);
 static_assert(STATE_BARRIER_ARRIVALS == RADIX_STATE_I32_COUNT - 1);
 
-// The CTA reuses its histogram storage for cached winner keys.
+// The CTA reuses its histogram storage for cached winner score keys.
 constexpr size_t histogram_bytes = RADIX_BINS * sizeof(int32_t);
 constexpr size_t auxiliary_bytes = CTA_AUX_I32_COUNT * sizeof(int32_t);
 constexpr size_t warp_bytes = WARPS_PER_CTA * sizeof(float);
@@ -89,8 +89,8 @@ inline int64_t trie_workspace_size_u64(tvm::ffi::TensorView scratch,
   const auto view = layout.view(base);
   PackedRegions regions(base);
   regions.expect(view.selection_state, num_requests * RADIX_STATE_I32_COUNT);
-  regions.expect(view.winner_keys, num_requests * MAX_WINNERS);
-  regions.expect(view.candidate_keys, candidate_capacity);
+  regions.expect(view.winner_score_keys, num_requests * MAX_WINNERS);
+  regions.expect(view.candidate_score_keys, candidate_capacity);
   if (is_prefill) {
     CHECK_HOST(!view.candidate_logit_keys && !view.winner_logit_keys);
     regions.expect(view.lse_partials, num_requests * 2 * THREADS_PER_CTA);

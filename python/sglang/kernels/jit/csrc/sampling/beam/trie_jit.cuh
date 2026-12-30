@@ -77,8 +77,8 @@ struct Trie {
     // Bind typed views of the launch workspace without copying device data.
     const auto workspace = layout.view(static_cast<uint64_t*>(scratch.data_ptr()));
     p.selection_state = workspace.selection_state;
-    p.winner_keys = workspace.winner_keys;
-    p.candidate_keys = workspace.candidate_keys;
+    p.winner_score_keys = workspace.winner_score_keys;
+    p.candidate_score_keys = workspace.candidate_score_keys;
     if constexpr (Depth == 0) {
       p.vocab_size = static_cast<int32_t>(logits.size(1));
       p.max_degree = max_degree;

@@ -61,13 +61,14 @@ struct Output {
 // preserve the field order of the launch arguments. K = candidate_capacity
 // from TrieWorkspaceLayout, C = codebook_size. Add token_start to a local
 // child code to obtain a vocabulary token ID.
+// Both score key arrays store sortable(logit) in the high 32 bits at D0.
 struct TrieOutput : Output {
-  int64_t* out_prefix;       // [total_beam_width, depth + 1] local codes, null on the final step
-  int32_t* selection_state;  // [num_requests, RADIX_STATE_I32_COUNT]
-  uint64_t* winner_keys;     // [num_requests, MAX_WINNERS]
-  uint64_t* candidate_keys;  // [K] packed candidates
-  const float* logits;       // [num_rows, vocab_size] at D0, [num_rows, C] on decode
-  const int32_t* children;   // [C] at D0, [num_edges] sorted within each decode row, may be null if empty
+  int64_t* out_prefix;             // [total_beam_width, depth + 1] local codes, null on the final step
+  int32_t* selection_state;        // [num_requests, RADIX_STATE_I32_COUNT]
+  uint64_t* winner_score_keys;     // [num_requests, MAX_WINNERS]
+  uint64_t* candidate_score_keys;  // [K] packed candidates
+  const float* logits;             // [num_rows, vocab_size] at D0, [num_rows, C] on decode
+  const int32_t* children;         // [C] at D0, [num_edges] sorted within each decode row, may be null if empty
   int32_t codebook_size, token_start;
 };
 

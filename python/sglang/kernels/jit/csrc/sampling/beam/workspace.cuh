@@ -49,16 +49,20 @@ constexpr int RADIX_STATE_U64_COUNT = RADIX_STATE_I32_COUNT / 2;
 // R = num_requests, W = total_beam_width, M = MAX_WINNERS, K = candidate_capacity.
 // Each request owns one state row and one unsorted winner row.
 //
-// D0     | selection_state | winner_keys | candidate_keys | lse_partials |
-// D1/D2  | selection_state | winner_keys | candidate_keys | candidate_logit_keys | winner_logit_keys | pad? |
+// D0    | selection_state | winner_score_keys | candidate_score_keys | lse_partials
+// D1/D2 | selection_state | winner_score_keys | candidate_score_keys | candidate_logit_keys | winner_logit_keys | pad?
+//
+// The high 32 bits of both score key arrays hold sortable(logit) at D0
+// and sortable(cumulative_score) at D1/D2. The low bits hold ~child_code
+// and ~flat_id, respectively. Decode also saves sortable(logit) per slot.
 //
 // D0 reserves K = R * codebook_size. Decode reserves K = W * candidate_slots_per_beam.
 // The two uint32_t logit key arrays share one final rounding to 64 bits.
 // winner_logit_keys may start in the upper half of a uint64_t.
 struct TrieWorkspaceView {
   int32_t* selection_state;        // [R, RADIX_STATE_I32_COUNT]
-  uint64_t* winner_keys;           // [R, M] cutoff survivors awaiting exact ranking
-  uint64_t* candidate_keys;        // [K] packed keys, compacted per request on decode
+  uint64_t* winner_score_keys;     // [R, M] cutoff survivors awaiting exact ranking
+  uint64_t* candidate_score_keys;  // [K] packed keys, compacted per request on decode
   float* lse_partials;             // [R, 2, THREADS_PER_CTA] D0 only, else null
   uint32_t* candidate_logit_keys;  // [K] sortable logit bits on decode, else null
   uint32_t* winner_logit_keys;     // [R, M] decode only, else null
@@ -71,7 +75,7 @@ struct TrieWorkspaceLayout {
   int32_t candidate_slots_per_beam;  // Amortized capacity per beam.
   // Reserved slots across requests. Each request tracks its live candidate_count.
   int64_t candidate_capacity;
-  int64_t winner_keys_offset_u64, candidate_keys_offset_u64;
+  int64_t winner_score_keys_offset_u64, candidate_score_keys_offset_u64;
   int64_t lse_partials_offset_u64, logit_keys_offset_u64;  // The unused region has offset zero.
   int64_t workspace_size_u64;
 
@@ -79,10 +83,10 @@ struct TrieWorkspaceLayout {
       int64_t num_requests, int64_t total_beam_width, int32_t codebook_size, int32_t max_degree, bool is_prefill)
       : candidate_slots_per_beam(is_prefill || codebook_size < max_degree + 2 ? codebook_size : max_degree + 2),
         candidate_capacity((is_prefill ? num_requests : total_beam_width) * candidate_slots_per_beam),
-        winner_keys_offset_u64(num_requests * RADIX_STATE_U64_COUNT),
-        candidate_keys_offset_u64(winner_keys_offset_u64 + num_requests * MAX_WINNERS),
-        lse_partials_offset_u64(is_prefill ? candidate_keys_offset_u64 + candidate_capacity : 0),
-        logit_keys_offset_u64(is_prefill ? 0 : candidate_keys_offset_u64 + candidate_capacity),
+        winner_score_keys_offset_u64(num_requests * RADIX_STATE_U64_COUNT),
+        candidate_score_keys_offset_u64(winner_score_keys_offset_u64 + num_requests * MAX_WINNERS),
+        lse_partials_offset_u64(is_prefill ? candidate_score_keys_offset_u64 + candidate_capacity : 0),
+        logit_keys_offset_u64(is_prefill ? 0 : candidate_score_keys_offset_u64 + candidate_capacity),
         workspace_size_u64(
             is_prefill ? lse_partials_offset_u64 + num_requests * THREADS_PER_CTA
                        : logit_keys_offset_u64 + (candidate_capacity + num_requests * MAX_WINNERS + 1) / 2) {}
@@ -91,8 +95,8 @@ struct TrieWorkspaceLayout {
   TrieWorkspaceView view(uint64_t* base) const {
     TrieWorkspaceView ws;
     ws.selection_state = reinterpret_cast<int32_t*>(base);
-    ws.winner_keys = base + winner_keys_offset_u64;
-    ws.candidate_keys = base + candidate_keys_offset_u64;
+    ws.winner_score_keys = base + winner_score_keys_offset_u64;
+    ws.candidate_score_keys = base + candidate_score_keys_offset_u64;
     ws.lse_partials = lse_partials_offset_u64 ? reinterpret_cast<float*>(base + lse_partials_offset_u64) : nullptr;
     ws.candidate_logit_keys =
         logit_keys_offset_u64 ? reinterpret_cast<uint32_t*>(base + logit_keys_offset_u64) : nullptr;
@@ -102,14 +106,14 @@ struct TrieWorkspaceLayout {
 };
 
 // Static shared memory per CTA. D0 and table-based decode reuse the histogram
-// for winner keys after the cutoff barrier. Inline single-row decode leaves
+// for winner score keys after the cutoff barrier. Inline single-row decode leaves
 // the cache unused. Multi-row reductions and the queue broadcast have separate
 // storage in trie.cuh.
 template <bool CacheWinners>
 struct TrieSharedStorage {
   union {
-    int32_t cta_histogram[RADIX_BINS];                            // [RADIX_BINS] per-pass histogram
-    uint64_t cached_winner_keys[CacheWinners ? MAX_WINNERS : 1];  // Cache for exact ranking
+    int32_t cta_histogram[RADIX_BINS];                                  // [RADIX_BINS] per-pass histogram
+    uint64_t cached_winner_score_keys[CacheWinners ? MAX_WINNERS : 1];  // Cache for exact ranking
   };
   float warp_scratch[2 * WARPS_PER_CTA];    // [WARPS_PER_CTA, 2] decode pairs, D0 uses the first WARPS_PER_CTA scalars
   int32_t scan_scratch[CTA_AUX_I32_COUNT];  // Warp sums and cutoff fields

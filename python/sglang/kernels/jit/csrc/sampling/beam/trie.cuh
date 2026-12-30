@@ -11,14 +11,15 @@
 namespace sglang::beam {
 
 // D0 ranks raw logits before subtracting the full-vocabulary normalizer.
+// Its shared score key format uses sortable(logit) in the high 32 bits.
 // Eight lanes rank one key, so a CTA can emit 32 winners. Stage all retained
 // keys in shared memory, reusing the histogram and zero-filling the unused tail.
 template <int Limit>
 SGL_DEVICE void rank_root(
-    const uint64_t* winner_keys,
+    const uint64_t* winner_score_keys,
     int32_t retained_count,
-    uint64_t* cached_winner_keys,
-    uint64_t& winner_key,
+    uint64_t* cached_winner_score_keys,
+    uint64_t& packed_logit_key,
     int32_t& rank) {
   static_assert(Limit % THREADS_PER_CTA == 0 && THREADS_PER_CTA == 256);
   const int32_t tid = threadIdx.x;
@@ -28,17 +29,17 @@ SGL_DEVICE void rank_root(
 #pragma unroll
   for (int j = 0; j < Limit; j += THREADS_PER_CTA) {
     const int32_t i = tid + j;
-    cached_winner_keys[i] = i < retained_count ? winner_keys[i] : 0;
+    cached_winner_score_keys[i] = i < retained_count ? winner_score_keys[i] : 0;
   }
   __syncthreads();
 
   const int32_t i = first_winner + tid / lanes_per_winner;
-  winner_key = cached_winner_keys[i];
+  packed_logit_key = cached_winner_score_keys[i];
   const int32_t lane = device::get_lane_id<lanes_per_winner>();
   int32_t num_ahead = 0;
 #pragma unroll 4
   for (int j = 0; j < Limit; j += lanes_per_winner) {
-    num_ahead += cached_winner_keys[j + lane] > winner_key;
+    num_ahead += cached_winner_score_keys[j + lane] > packed_logit_key;
   }
   num_ahead = device::warp::reduce_sum<lanes_per_winner>(num_ahead);
   if (lane == 0 && i < retained_count) rank = num_ahead;
@@ -59,10 +60,10 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   const int32_t candidate_count = max(top_k, p.max_degree);
   // Current request's contiguous global slices. Each CTA writes one column
   // of lse_partials[2, THREADS_PER_CTA], first the maximum, then the shifted sum.
-  const float* row_logits = p.logits + req.leader_row * p.vocab_size;               // [vocab_size]
-  auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
-  auto* candidate_keys = p.candidate_keys + request_idx * p.codebook_size;          // [codebook_size]
-  auto* winner_keys = p.winner_keys + request_idx * MAX_WINNERS;                    // [MAX_WINNERS]
+  const float* row_logits = p.logits + req.leader_row * p.vocab_size;                   // [vocab_size]
+  auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;      // [RADIX_STATE_I32_COUNT]
+  auto* candidate_score_keys = p.candidate_score_keys + request_idx * p.codebook_size;  // [codebook_size]
+  auto* winner_score_keys = p.winner_score_keys + request_idx * MAX_WINNERS;            // [MAX_WINNERS]
   auto* lse_partials = p.lse_partials + request_idx * (2 * THREADS_PER_CTA);
   const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
 
@@ -77,9 +78,9 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
     const int32_t child_code = p.children[i];
     const uint32_t logit_key = i < p.max_degree ? sortable(row_logits[p.token_start + child_code]) : neg_inf_key;
     if (candidate_count <= MAX_WINNERS) {
-      winner_keys[i] = pack_candidate_key(logit_key, child_code);
+      winner_score_keys[i] = pack_candidate_key(logit_key, child_code);
     } else {
-      candidate_keys[i] = pack_candidate_key(logit_key, child_code);
+      candidate_score_keys[i] = pack_candidate_key(logit_key, child_code);
       count_digit(s.cta_histogram, first_digit(logit_key));
     }
   }
@@ -106,8 +107,8 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   if (candidate_count > MAX_WINNERS) {
     retained_count = select_topk<false, 1>(
         selection_state,
-        winner_keys,
-        candidate_keys,
+        winner_score_keys,
+        candidate_score_keys,
         nullptr,
         nullptr,
         s.cta_histogram,
@@ -125,11 +126,11 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   __syncthreads();
 
   int32_t rank = -1;
-  uint64_t winner_key = 0;
+  uint64_t packed_logit_key = 0;
   if (retained_count <= THREADS_PER_CTA) {
-    rank_root<THREADS_PER_CTA>(winner_keys, retained_count, s.cached_winner_keys, winner_key, rank);
+    rank_root<THREADS_PER_CTA>(winner_score_keys, retained_count, s.cached_winner_score_keys, packed_logit_key, rank);
   } else {
-    rank_root<MAX_WINNERS>(winner_keys, retained_count, s.cached_winner_keys, winner_key, rank);
+    rank_root<MAX_WINNERS>(winner_score_keys, retained_count, s.cached_winner_score_keys, packed_logit_key, rank);
   }
   auto write_output = [&](int32_t output_idx, int32_t child_code, float cumulative_score) {
     p.tokens[output_idx] = p.token_start + child_code;
@@ -139,8 +140,8 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   };
   const int32_t output_offset = static_cast<int32_t>(req.output_offset);
   if (rank >= 0 && rank < top_k) {
-    const uint32_t logit_key = static_cast<uint32_t>(winner_key >> 32);
-    int32_t child_code = static_cast<int32_t>(~static_cast<uint32_t>(winner_key));
+    const uint32_t logit_key = static_cast<uint32_t>(packed_logit_key >> 32);
+    int32_t child_code = static_cast<int32_t>(~static_cast<uint32_t>(packed_logit_key));
     const float parent_score = req.parent_scores[0];
     float cumulative_score = -CUDART_INF_F;
     if (parent_score != -CUDART_INF_F && logit_key != neg_inf_key)
@@ -241,8 +242,8 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   const int32_t padding_width = min(beam_width, codebook_size);
   const int64_t candidate_offset = static_cast<int64_t>(output_offset) * p.candidate_slots_per_beam;
   auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
-  // Both arrays use the same compact slots. The packed low bits encode the logical flat ID.
-  auto* candidate_keys = p.candidate_keys + candidate_offset;  // [beam_width * candidate_slots_per_beam] packed keys
+  // Both arrays use the same compact slots. Only the score key includes ~flat_id.
+  auto* candidate_score_keys = p.candidate_score_keys + candidate_offset;  // [beam_width * candidate_slots_per_beam]
   auto* candidate_logit_keys = p.candidate_logit_keys + candidate_offset;  // Matching sortable logit keys
   const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
   const int32_t thread_offset = ctas.rank * THREADS_PER_CTA + tid;
@@ -263,7 +264,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       const int32_t child_offset = p.child_offsets[trie_row];
       const int32_t child_count = p.child_offsets[trie_row + 1] - child_offset;
       if (i >= child_count) {
-        candidate_keys[i] =
+        candidate_score_keys[i] =
             pack_candidate_key(neg_inf_key, padding_code(p.children, child_offset, child_count, i - child_count));
         candidate_logit_keys[i] = neg_inf_key;
         count_digit(s.cta_histogram, first_digit(neg_inf_key));
@@ -324,20 +325,20 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
         child_code = padding_code(p.children, child_offset, child_count, i - child_count);
       }
       // The dense and CSR references both rank a C-wide masked row.
-      candidate_keys[write_offset + i] = pack_candidate_key(score_key, parent_id * codebook_size + child_code);
+      candidate_score_keys[write_offset + i] = pack_candidate_key(score_key, parent_id * codebook_size + child_code);
       candidate_logit_keys[write_offset + i] = logit_key;
       count_digit(s.cta_histogram, first_digit(score_key));
     }
     __syncthreads();
   }
 
-  auto* winner_keys = p.winner_keys + request_idx * MAX_WINNERS;              // [MAX_WINNERS]
+  auto* winner_score_keys = p.winner_score_keys + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
   auto* winner_logit_keys = p.winner_logit_keys + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
   int32_t phase = 1;
   const int32_t retained_count = select_topk<true>(
       selection_state,
-      winner_keys,
-      candidate_keys,
+      winner_score_keys,
+      candidate_score_keys,
       candidate_logit_keys,
       winner_logit_keys,
       s.cta_histogram,
@@ -349,15 +350,15 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       ctas);
   if (!MultiRow && p.request_table) {
     for (int32_t i = tid; i < retained_count; i += THREADS_PER_CTA)
-      s.cached_winner_keys[i] = winner_keys[i];
+      s.cached_winner_score_keys[i] = winner_score_keys[i];
     __syncthreads();
-    winner_keys = s.cached_winner_keys;  // Rank the unsorted keys from this CTA's shared copy.
+    winner_score_keys = s.cached_winner_score_keys;  // Rank the unsorted keys from this CTA's shared copy.
   }
   for (int32_t i = thread_offset / 32; i < retained_count; i += thread_stride / 32) {
-    const uint64_t winner_key = winner_keys[i];
-    const int32_t rank = winner_rank<true>(winner_keys, retained_count, i, winner_logit_keys, codebook_size);
+    const uint64_t winner_score_key = winner_score_keys[i];
+    const int32_t rank = winner_rank<true>(winner_score_keys, retained_count, i, winner_logit_keys, codebook_size);
     if (device::get_lane_id() == 0 && rank < beam_width) {
-      const int32_t flat_id = static_cast<int32_t>(~static_cast<uint32_t>(winner_key));
+      const int32_t flat_id = static_cast<int32_t>(~static_cast<uint32_t>(winner_score_key));
       const int32_t parent_id = flat_id / codebook_size;
       int32_t child_code = flat_id % codebook_size;
       if (winner_logit_keys[i] == neg_inf_key) {
@@ -369,7 +370,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       const int32_t output_idx = output_offset + rank;
       p.tokens[output_idx] = p.token_start + child_code;
       p.parents[output_idx] = parent_id;
-      p.scores[output_idx] = decode_sortable(static_cast<uint32_t>(winner_key >> 32));
+      p.scores[output_idx] = decode_sortable(static_cast<uint32_t>(winner_score_key >> 32));
       if constexpr (!Final) {
         p.out_prefix[2 * output_idx] = req.prefix_codes[parent_id];
         p.out_prefix[2 * output_idx + 1] = child_code;
