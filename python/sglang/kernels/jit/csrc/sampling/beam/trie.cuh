@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#include <type_traits>
 
 namespace sglang::beam {
 
@@ -246,7 +247,10 @@ template <bool Final, bool Sparse, bool MultiRow>
 SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, CTAGroup ctas) {
   // Single-row decode reserves a winner cache for the device table path.
   __shared__ TrieSharedStorage<!MultiRow> s;
-  const auto& req = p.request(request_idx);
+  // MultiRow reuses the inline descriptor across warp reductions. Copy it once
+  // to avoid reloading its fields. SingleRow can also borrow a device table row.
+  using Request = std::conditional_t<MultiRow, TrieDecodeRequest, const TrieDecodeRequest&>;
+  const Request req = p.request(request_idx);
   const int32_t tid = threadIdx.x;
   const int32_t beam_width = static_cast<int32_t>(req.beam_width);
   const int32_t output_offset = static_cast<int32_t>(req.output_offset);
