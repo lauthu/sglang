@@ -74,11 +74,11 @@ def _torch_merge(stats, output):
     chunk = min(rows, max(1, (1 << 20) // tiles))
     work = stats.new_empty((chunk, tiles), dtype=torch.float64)
     for start in range(0, rows, chunk):
-        words = stats[start : start + chunk]
-        peak, mass = words.unsqueeze(-1).view(torch.float32).unbind(-1)
+        packed_tile_stats = stats[start : start + chunk]
+        peak, mass = packed_tile_stats.unsqueeze(-1).view(torch.float32).unbind(-1)
         maximum, log_mass = output[start : start + chunk].unbind(-1)
         torch.amax(peak, dim=1, out=maximum)
-        terms = work[: len(words)].copy_(peak)
+        terms = work[: len(packed_tile_stats)].copy_(peak)
         terms.sub_(maximum[:, None]).exp_().mul_(mass)
         log_mass.copy_(terms.sum(1).log_())
         log_mass.masked_fill_(maximum == -torch.inf, 0)

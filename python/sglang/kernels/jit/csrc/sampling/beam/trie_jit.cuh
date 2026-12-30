@@ -18,93 +18,94 @@ struct Trie {
   using MultiRowLauncher = Cooperative<trie_decode<(Depth == 2), Sparse, true>>;
 
   static int32_t capacity(int32_t device, bool use_request_table) {
-    const int resident = Launcher::capacity(device);
+    const int resident_ctas = Launcher::capacity(device);
     if constexpr (Depth == 0) {
       // D0 emits a maximum and a shifted sum per CTA. Cap the grid to
       // preserve FP32 summation order even when more CTAs could fit.
-      const int reference_per_sm = use_request_table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
-      return std::min(resident, reference_per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
+      const int reference_ctas_per_sm = use_request_table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
+      return std::min(resident_ctas, reference_ctas_per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
     } else {
       // Only inline decode may choose MultiRow after the grid is prepared.
-      return use_request_table ? resident : std::min(resident, MultiRowLauncher::capacity(device));
+      return use_request_table ? resident_ctas : std::min(resident_ctas, MultiRowLauncher::capacity(device));
     }
   }
 
   // Tensors are contiguous. Absent optional views bind to null.
-  // W is the sum of beam widths. The request stride is 4 int64 words at D0 and 8 on decode.
+  // W = total_beam_width. Each request uses 4 int64 elements at D0 and 8 on decode.
   static void
-  run(Tensor logits,                // [num_rows, vocab_size] at D0, [num_rows, C] on decode
-      OptionalTensor stats,         // [num_rows, tiles_per_row] packed K1 pairs on decode
-      Tensor ptr,                   // [num_parent_rows + 1] child offsets on decode, unused at D0
-      Tensor children,              // [C] valid then masked root codes at D0, [num_edges] child codes on decode
-      OptionalTensor index,         // [1, C] mask at D0, [ceil(C*C/32), 2] rank and bitmap for sparse D2
-      OptionalTensor kv,            // [num_req_slots, kv_pitch] request-to-token table at D1
-      Tensor tokens,                // [W] selected vocabulary IDs
-      Tensor parents,               // [W] request-local parent beam indices
-      Tensor scores,                // [W] cumulative log probabilities
-      OptionalTensor prefix,        // [W, Depth + 1] output codes on nonfinal steps
-      OptionalTensor old_kv,        // [W, 1] D1 slots before remapping
-      OptionalTensor new_kv,        // [W, 1] D1 slots after remapping
-      Tensor scratch,               // [layout.total_words] int64 workspace for this launch
-      int32_t codes,                // Codebook size C, at most 16384 at D0 and 8192 on decode
-      int32_t max_degree,           // Upper bound on children per parent
-      int32_t token_start,          // Vocabulary ID of local code zero
-      int32_t num_requests,         // Number of requests R in this launch
-      int32_t blocks,               // CTAs per request, or total CTAs for decode with a device table
-      Words words,                  // [R * stride] host words for up to 8 inline requests, otherwise empty
-      OptionalTensor request_table  // [R * stride] device words plus min(R, blocks) + 1 CTA offsets on decode only
+  run(Tensor logits,                       // [num_rows, vocab_size] at D0, [num_rows, C] on decode
+      OptionalTensor tile_stats,           // [num_rows, tiles_per_row] packed K1 pairs on decode
+      Tensor child_offsets,                // [num_parent_rows + 1] child offsets on decode, unused at D0
+      Tensor children,                     // [C] valid then masked root codes at D0, [num_edges] child codes on decode
+      OptionalTensor mask_or_rank_bitmap,  // [1, C] mask at D0, [ceil(C*C/32), 2] rank and bitmap for sparse D2
+      OptionalTensor req_to_token,         // [num_req_slots, kv_pitch] request-to-token table at D1
+      Tensor tokens,                       // [W] selected vocabulary IDs
+      Tensor parents,                      // [W] request-local parent beam indices
+      Tensor scores,                       // [W] cumulative log probabilities
+      OptionalTensor out_prefix,           // [W, Depth + 1] output codes on nonfinal steps
+      OptionalTensor old_kv,               // [W, 1] D1 slots before remapping
+      OptionalTensor new_kv,               // [W, 1] D1 slots after remapping
+      Tensor scratch,                      // [layout.workspace_size_u64] int64 workspace for the launch
+      int32_t codebook_size,               // Codebook size C, at most 16384 at D0 and 8192 on decode
+      int32_t max_degree,                  // Upper bound on children per parent
+      int32_t token_start,                 // Vocabulary ID of local code zero
+      int32_t num_requests,                // Number of requests R in this launch
+      int32_t grid_x_ctas,                 // CTAs per request, or total CTAs for decode with a device table
+      RequestRecords request_records,      // [R * record_size_i64] up to 8 inline records, empty in table mode
+      OptionalTensor request_table         // [R * record_size_i64] plus min(R, grid_x_ctas) + 1 offsets on decode
   ) {
     using namespace host;
     auto dev = SymbolicDevice{};
     TensorMatcher({-1, -1}).with_device<kDLCUDA>(dev).with_dtype<float>().verify(logits);
     TensorMatcher({-1}).with_device<kDLCUDA>(dev).with_dtype<int64_t>().verify(scratch);
-    CHECK_HOST(codes > 1 && max_degree >= 0 && max_degree <= codes);
+    CHECK_HOST(codebook_size > 1 && max_degree >= 0 && max_degree <= codebook_size);
     std::conditional_t<Depth == 0, TriePrefillParams, TrieDecodeParams> p{};
     const bool use_request_table = request_table.has_value();
     const bool flat_grid = Depth > 0 && use_request_table;
-    requests(p, num_requests, words, request_table, flat_grid ? std::min(num_requests, blocks) + 1 : 0);
+    bind_requests(
+        p, num_requests, request_records, request_table, flat_grid ? std::min(num_requests, grid_x_ctas) + 1 : 0);
     p.logits = static_cast<const float*>(logits.data_ptr());
     p.children = static_cast<const int32_t*>(children.data_ptr());
     p.tokens = static_cast<int64_t*>(tokens.data_ptr());
     p.parents = static_cast<int64_t*>(parents.data_ptr());
     p.scores = static_cast<float*>(scores.data_ptr());
-    p.out_prefix = optional_ptr<int64_t>(prefix);
+    p.out_prefix = optional_ptr<int64_t>(out_prefix);
     p.token_start = token_start;
-    p.codebook_size = codes;
-    const TrieWorkspaceLayout layout(num_requests, tokens.size(0), codes, max_degree, Depth == 0);
-    CHECK_HOST(scratch.size(0) == layout.total_words);
-    // Bind the typed views of scratch[layout.total_words] without copying device data.
+    p.codebook_size = codebook_size;
+    const TrieWorkspaceLayout layout(num_requests, tokens.size(0), codebook_size, max_degree, Depth == 0);
+    CHECK_HOST(scratch.size(0) == layout.workspace_size_u64);
+    // Bind typed views of the launch workspace without copying device data.
     const auto workspace = layout.view(static_cast<uint64_t*>(scratch.data_ptr()));
-    p.state = workspace.state;
-    p.winners = workspace.winners;
-    p.keys = workspace.keys;
+    p.selection_state = workspace.selection_state;
+    p.winner_keys = workspace.winner_keys;
+    p.candidate_keys = workspace.candidate_keys;
     if constexpr (Depth == 0) {
       p.vocab_size = static_cast<int32_t>(logits.size(1));
       p.max_degree = max_degree;
-      p.mask = optional_ptr<uint8_t>(index);
-      p.partial = workspace.partial;
+      p.mask = optional_ptr<uint8_t>(mask_or_rank_bitmap);
+      p.lse_partials = workspace.lse_partials;
     } else {
-      p.stats = optional_ptr<float2>(stats);
-      p.tiles_per_row = static_cast<int32_t>(stats.value().size(1));
-      p.ptr = static_cast<const int32_t*>(ptr.data_ptr());
-      p.rank = optional_ptr<int32_t>(index);
-      p.req_to_token = optional_ptr<int32_t>(kv);
+      p.tile_stats = optional_ptr<float2>(tile_stats);
+      p.tiles_per_row = static_cast<int32_t>(tile_stats.value().size(1));
+      p.child_offsets = static_cast<const int32_t*>(child_offsets.data_ptr());
+      p.prefix_rank_bitmap = optional_ptr<int32_t>(mask_or_rank_bitmap);
+      p.req_to_token = optional_ptr<int32_t>(req_to_token);
       p.old_kv = optional_ptr<int32_t>(old_kv);
       p.new_kv = optional_ptr<int32_t>(new_kv);
-      p.kv_pitch = kv.has_value() ? kv.value().size(1) : 0;
-      p.key_stride = layout.key_stride;
-      p.raw = workspace.raw;
-      p.raw_winners = workspace.raw_winners;
+      p.kv_pitch = req_to_token.has_value() ? req_to_token.value().size(1) : 0;
+      p.candidate_slots_per_beam = layout.candidate_slots_per_beam;
+      p.candidate_logit_keys = workspace.candidate_logit_keys;
+      p.winner_logit_keys = workspace.winner_logit_keys;
       if (!use_request_table) {
         // Inline requests have equal widths. Batch rows only when CTAs have
         // multiple parents, at most two warp loads each, and only row 0 pads.
-        const int64_t width = p.inline_requests[0].width;
-        if (width > blocks && width <= codes && max_degree <= width && max_degree <= 64) {
-          return MultiRowLauncher::launch(p, logits.device(), blocks, num_requests);
+        const int64_t beam_width = p.inline_requests[0].beam_width;
+        if (beam_width > grid_x_ctas && beam_width <= codebook_size && max_degree <= beam_width && max_degree <= 64) {
+          return MultiRowLauncher::launch(p, logits.device(), grid_x_ctas, num_requests);
         }
       }
     }
-    Launcher::launch(p, logits.device(), blocks, flat_grid ? 1 : num_requests);
+    Launcher::launch(p, logits.device(), grid_x_ctas, flat_grid ? 1 : num_requests);
   }
 };
 }  // namespace sglang::beam

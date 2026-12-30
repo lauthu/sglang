@@ -14,11 +14,11 @@ from sglang.kernels.ops.sampling.beam.common import (
     MAX_INLINE_REQUESTS,
     MAX_WINNERS,
     RADIX_BINS,
-    RADIX_PASSES_PER_KEY,
-    RADIX_STATE_INTS,
+    RADIX_PASSES_PER_64_BITS,
+    RADIX_STATE_I32_COUNT,
     THREADS_PER_CTA,
     supported_arch,
-    trie_workspace_words,
+    trie_workspace_size_u64,
 )
 from sglang.kernels.ops.sampling.beam.mega import trie as mega_trie
 from sglang.kernels.ops.sampling.beam.mega.trie import (
@@ -37,9 +37,9 @@ _FIXTURE_VOCAB = 151_936
 _FIXTURE_TILES = num_tiles(_FIXTURE_VOCAB)
 
 
-def _tile_stats(raw):
+def _tile_stats(vocab_logits):
     # Produce K1's pair layout independently for the selector-only fixtures.
-    tiles = raw.float().view(len(raw), -1, 128)
+    tiles = vocab_logits.float().view(len(vocab_logits), -1, 128)
     peak = tiles.amax(-1)
     total = (tiles - peak[..., None]).exp().sum(-1)
     return torch.stack((peak, total), dim=-1).view(torch.int64).squeeze(-1)
@@ -64,21 +64,21 @@ class TestBeamLaunchArguments(CustomTestCase):
         # without ever treating a corrupt descriptor as a device pointer.
         count = 97
         payload = torch.arange(count, dtype=torch.int64)
-        params = payload.tolist()
+        request_records = payload.tolist()
         with torch.cuda.stream(torch.cuda.Stream()):
-            warm = common.upload_records(params, "cuda")
+            warm = common.upload_records(request_records, "cuda")
             self.assertTrue(torch.equal(warm.cpu(), payload))
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                records = common.upload_records(params, "cuda")
+                device_records = common.upload_records(request_records, "cuda")
             for poison in (-2, -3):
                 buffers = [
                     torch.empty(count, dtype=torch.int64, pin_memory=True).fill_(poison)
                     for _ in range(128)
                 ]
-                records.fill_(-1)
+                device_records.fill_(-1)
                 graph.replay()
-                self.assertTrue(torch.equal(records.cpu(), payload))
+                self.assertTrue(torch.equal(device_records.cpu(), payload))
                 del buffers
 
     def test_rejected_segments_are_bisected_once(self):
@@ -113,32 +113,36 @@ class TestMegaBeamTrie(CustomTestCase):
             ],
             cuda_wrappers=[
                 ("records", "beam::check_constants"),
-                ("trie", "beam::trie_words"),
+                ("trie", "beam::trie_workspace_size_u64"),
             ],
         )
         self.assertTrue(
             layout.records(
                 MAX_INLINE_REQUESTS,
                 THREADS_PER_CTA,
-                RADIX_PASSES_PER_KEY,
+                RADIX_PASSES_PER_64_BITS,
                 RADIX_BINS,
                 MAX_WINNERS,
-                RADIX_STATE_INTS,
+                RADIX_STATE_I32_COUNT,
             )
         )
         # D0 uses one full codebook per request. D1 and D2 share a layout
-        # for both dense and CSR indices. Exercise both parities of the raw
-        # key count, including compact batches with multiple requests.
-        for args, slots in (
+        # for both dense and CSR indices. Exercise even and odd candidate logit
+        # key counts, including compact batches with multiple requests.
+        for args, candidate_capacity in (
             ((9, 171, 8192, 31, True), 9 * 8192),
             ((1, 37, 256, 37, False), 37 * 39),
             ((3, 117, 8192, 5, False), 117 * 7),
             ((8, 2000, 256, 256, False), 2000 * 256),
         ):
             with self.subTest(trie=args):
-                words = trie_workspace_words(*args)
-                scratch = torch.empty(words, dtype=torch.int64, device="cuda")
-                self.assertEqual(layout.trie(scratch, *args, slots), words)
+                workspace_size_u64 = trie_workspace_size_u64(*args)
+                scratch = torch.empty(
+                    workspace_size_u64, dtype=torch.int64, device="cuda"
+                )
+                self.assertEqual(
+                    layout.trie(scratch, *args, candidate_capacity), workspace_size_u64
+                )
 
     def _assert_selection(self, out, ref):
         self.assertIsNotNone(out)
@@ -156,47 +160,56 @@ class TestMegaBeamTrie(CustomTestCase):
                 self.assertEqual(actual, expected, name)
 
     def _check_root(
-        self, c, widths, *, final=False, empty=False, vocab_size=_FIXTURE_VOCAB
+        self,
+        codebook_size,
+        widths,
+        *,
+        final=False,
+        empty=False,
+        vocab_size=_FIXTURE_VOCAB,
     ):
         # Include leaders outside this launch, in reverse request order.
         leaders = [11, 1, *range(10, 1, -1)][: len(widths)]
-        start = 32000
+        token_start = 32000
         gen = torch.Generator(device="cuda").manual_seed(1219)
-        mask = torch.zeros((1, c), device="cuda", dtype=torch.bool)
+        mask = torch.zeros((1, codebook_size), device="cuda", dtype=torch.bool)
         if not empty:
             mask[:, 7::2] = True
-        metadata = build_trie_metadata(codebook_size=c, child_masks=mask)
+        metadata = build_trie_metadata(codebook_size=codebook_size, child_masks=mask)
         self.assertIsNotNone(metadata)
         logits = torch.randn((12, vocab_size), device="cuda", generator=gen)
         self.assertTrue(prepare_trie_prefill(logits.device, vocab_size))
-        priors = torch.randn(len(widths), device="cuda", generator=gen)
+        parent_scores = torch.randn(len(widths), device="cuda", generator=gen)
         args = {
             "leader_rows": leaders,
             "beam_widths": widths,
             "depth": 0,
             "final": final,
-            "codebook_size": c,
-            "token_start": start,
+            "codebook_size": codebook_size,
+            "token_start": token_start,
             "child_masks": mask,
         }
 
         candidate = dict(
             **args,
             metadata=metadata,
-            cum_logprobs=priors.split(1),
+            cum_logprobs=parent_scores.split(1),
             leader_logits=logits,
         )
         self.assertIsNone(
             try_select_trie(
                 **dict(
-                    candidate, leader_logits=logits[:, start : start + c].contiguous()
+                    candidate,
+                    leader_logits=logits[
+                        :, token_start : token_start + codebook_size
+                    ].contiguous(),
                 )
             )
         )
         self.assertIsNone(
             try_select_trie(
                 **candidate,
-                leader_tile_stats=priors.new_empty((12, 1), dtype=torch.int64),
+                leader_tile_stats=parent_scores.new_empty((12, 1), dtype=torch.int64),
             )
         )
         # Reject an oversized cooperative grid before touching output buffers.
@@ -206,14 +219,18 @@ class TestMegaBeamTrie(CustomTestCase):
             lookup.return_value.launch.assert_not_called()
 
         def compare(out):
-            compact = logits[:, start : start + c].contiguous()
+            sid_logits = logits[
+                :, token_start : token_start + codebook_size
+            ].contiguous()
             lse = torch.cat([torch.logsumexp(x, dim=-1) for x in logits.split(1)])
             ref = reference_trie(
                 **args,
-                leader_logits=compact,
+                leader_logits=sid_logits,
                 leader_normalizer=torch.nn.functional.pad(lse[:, None], (1, 0)),
-                cum_logprobs=priors,
-                prefix_codes=priors.new_empty((len(widths), 0), dtype=torch.int64),
+                cum_logprobs=parent_scores,
+                prefix_codes=parent_scores.new_empty(
+                    (len(widths), 0), dtype=torch.int64
+                ),
             )
             self._assert_selection(out, ref)
 
@@ -224,14 +241,14 @@ class TestMegaBeamTrie(CustomTestCase):
         # Raw FP32 logits can differ by 1 ULP yet tie after subtracting logsumexp.
         # More ties than the rank buffer can hold force index refinement.
         logits.zero_()
-        logits[:, start + 7] = 1.0
-        logits[:, start + 9] = 1.0 + 2**-23
+        logits[:, token_start + 7] = 1.0
+        logits[:, token_start + 9] = 1.0 + 2**-23
         graph.replay()
         compare(out)
         # A dead parent and a model-masked legal child have distinct fallback
         # behavior. W > C also duplicates the best code with a -inf score.
-        logits[:, start + 7 : start + c : 4] = -torch.inf
-        priors[0] = -torch.inf
+        logits[:, token_start + 7 : token_start + codebook_size : 4] = -torch.inf
+        parent_scores[0] = -torch.inf
         graph.replay()
         compare(out)
 
@@ -339,16 +356,16 @@ class TestMegaBeamTrie(CustomTestCase):
         mask = (torch.arange(256, device=device) % 3 != 0)[None, :]
         metadata = build_trie_metadata(codebook_size=256, child_masks=mask)
         gen = torch.Generator(device=device).manual_seed(9022)
-        z = torch.randn((9, 65536), device=device, generator=gen)
-        prior = torch.randn(9, device=device, generator=gen)
+        logits = torch.randn((9, 65536), device=device, generator=gen)
+        parent_scores = torch.randn(9, device=device, generator=gen)
         widths = [2, 31, 32, 33, 63, 64, 65, 1800, 41]
 
         def select(n):
             return try_select_trie(
                 metadata=metadata,
-                leader_logits=z,
+                leader_logits=logits,
                 leader_rows=range(n),
-                cum_logprobs=prior[:n],
+                cum_logprobs=parent_scores[:n],
                 beam_widths=widths[:n],
                 depth=0,
                 final=False,
@@ -363,9 +380,9 @@ class TestMegaBeamTrie(CustomTestCase):
         self.assertIsNotNone(table)
         for tied in (False, True):
             if tied:
-                z.zero_()
-                z[:, 18] = 1.0
-                z[:, 19] = 1.0 + 2**-23
+                logits.zero_()
+                logits[:, 18] = 1.0
+                logits[:, 19] = 1.0 + 2**-23
             graph.replay()
             inline = select(8)
             self.assertIsNotNone(inline)
@@ -391,7 +408,7 @@ class TestMegaBeamTrie(CustomTestCase):
         self,
         depth,
         widths,
-        c,
+        codebook_size,
         *,
         sparse=False,
         subset=False,
@@ -400,16 +417,16 @@ class TestMegaBeamTrie(CustomTestCase):
     ):
         # K1 retains requests in other chunks and at other depths.
         # Neither the leaders nor the tails in this launch need be adjacent.
-        w = sum(widths)
-        physical = w + 4 * int(subset)
-        leaders = len(widths) + int(subset)
+        total_beam_width = sum(widths)
+        num_logit_rows = total_beam_width + 4 * int(subset)
+        num_leaders = len(widths) + int(subset)
         leader_rows = []
         tail_starts = []
         tail = 0
-        for i, width in enumerate(widths):
+        for i, beam_width in enumerate(widths):
             leader_rows.append(i + (int(subset) if i > 0 else 0))
             tail_starts.append(tail)
-            tail += width - 1
+            tail += beam_width - 1
             if subset and i == 0:
                 tail += 3 * int(subset)
         device = torch.device("cuda", torch.cuda.current_device())
@@ -420,7 +437,11 @@ class TestMegaBeamTrie(CustomTestCase):
             # AB=32 is absent. The last child of AB=31 and the first
             # child of AB=33 match, and duplicates leave holes in both.
             csr = (
-                torch.tensor([0, 31, 33, c * c - 1], device=device, dtype=torch.int32),
+                torch.tensor(
+                    [0, 31, 33, codebook_size * codebook_size - 1],
+                    device=device,
+                    dtype=torch.int32,
+                ),
                 torch.tensor([0, 0, 6, 10, 11], device=device, dtype=torch.int32),
                 torch.tensor(
                     [2, 2, 7, 7, 7, 91, 91, 91, 122, 125, 3],
@@ -429,13 +450,17 @@ class TestMegaBeamTrie(CustomTestCase):
                 ),
                 6,
             )
-            ab = torch.tensor([31, 33, 32, 0, c * c - 1], device=device).repeat(
-                (w + 4) // 5
-            )[:w]
-            prefix = torch.stack((ab // c, ab % c), dim=1)
+            ab = torch.tensor(
+                [31, 33, 32, 0, codebook_size * codebook_size - 1], device=device
+            ).repeat((total_beam_width + 4) // 5)[:total_beam_width]
+            prefix = torch.stack((ab // codebook_size, ab % codebook_size), dim=1)
         else:
-            prefix = torch.randint(c, (w, depth), device=device, generator=gen)
-            mask = torch.zeros((c**depth, c), dtype=torch.bool, device=device)
+            prefix = torch.randint(
+                codebook_size, (total_beam_width, depth), device=device, generator=gen
+            )
+            mask = torch.zeros(
+                (codebook_size**depth, codebook_size), dtype=torch.bool, device=device
+            )
             mask[1:, 1:64:3] = True
             mask[2::2, 100:111] = True
             prefix[0].fill_(1)
@@ -443,38 +468,42 @@ class TestMegaBeamTrie(CustomTestCase):
                 # One more legal child than the 2,048-slot winner buffer.
                 mask[1].zero_()
                 mask[1, :4098:2] = True
-        meta = build_trie_metadata(codebook_size=c, child_masks=mask, sparse_csr=csr)
+        meta = build_trie_metadata(
+            codebook_size=codebook_size, child_masks=mask, sparse_csr=csr
+        )
         self.assertIsNotNone(meta)
-        z = torch.randn((physical, c), device=device, generator=gen)
-        prior = torch.randn(w, device=device, generator=gen)
+        sid_logits = torch.randn(
+            (num_logit_rows, codebook_size), device=device, generator=gen
+        )
+        parent_scores = torch.randn(total_beam_width, device=device, generator=gen)
         if wide_parent:
             # The last child wins. A single parent supplies the entire first beam.
-            z[0, 4096] = 100
-            prior[1 : widths[0]] = -torch.inf
-        pairs = torch.rand((physical, tiles, 2), device=device, generator=gen)
+            sid_logits[0, 4096] = 100
+            parent_scores[1 : widths[0]] = -torch.inf
+        pairs = torch.rand((num_logit_rows, tiles, 2), device=device, generator=gen)
         pairs[..., 1].mul_(127).add_(1)
-        stats = pairs.view(torch.int64).squeeze(-1)
-        pitch = max(8, len(widths))
-        table = torch.arange((w + 3) * pitch, device=device, dtype=torch.int32).view(
-            -1, pitch
-        )
-        ref_table = table.clone()
-        rows = torch.randperm(w, device=device, generator=gen) + 1
+        tile_stats = pairs.view(torch.int64).squeeze(-1)
+        kv_pitch = max(8, len(widths))
+        req_to_token = torch.arange(
+            (total_beam_width + 3) * kv_pitch, device=device, dtype=torch.int32
+        ).view(-1, kv_pitch)
+        reference_req_to_token = req_to_token.clone()
+        kv_rows = torch.randperm(total_beam_width, device=device, generator=gen) + 1
         args = {
-            "leader_logits": z[:leaders],
-            "tail_logits": z[leaders:],
+            "leader_logits": sid_logits[:num_leaders],
+            "tail_logits": sid_logits[num_leaders:],
             "leader_rows": leader_rows,
             "tail_starts": tail_starts,
             "beam_widths": widths,
             "prefix_codes": prefix,
-            "cum_logprobs": prior,
+            "cum_logprobs": parent_scores,
             "depth": depth,
             "final": final,
-            "codebook_size": c,
+            "codebook_size": codebook_size,
             "token_start": 32000,
             "child_masks": mask,
             "sparse_csr": csr,
-            "kv_rows": None if final else rows,
+            "kv_rows": None if final else kv_rows,
             "kv_starts": None if final else list(range(len(widths))),
             "kv_len": 0 if final else 1,
         }
@@ -483,22 +512,22 @@ class TestMegaBeamTrie(CustomTestCase):
             args,
             metadata=meta,
             prepared_only=True,
-            leader_tile_stats=stats[:leaders],
-            tail_tile_stats=stats[leaders:],
-            req_to_token=None if final else table,
+            leader_tile_stats=tile_stats[:num_leaders],
+            tail_tile_stats=tile_stats[num_leaders:],
+            req_to_token=None if final else req_to_token,
         )
 
         def compare(out):
             self.assertIsNotNone(out)
-            norm = merge_tile_stats(stats)
+            normalizer = merge_tile_stats(tile_stats)
             ref = reference_trie(
                 **args,
-                leader_normalizer=norm[:leaders],
-                tail_normalizer=norm[leaders:],
-                req_to_token=None if final else ref_table,
+                leader_normalizer=normalizer[:num_leaders],
+                tail_normalizer=normalizer[num_leaders:],
+                req_to_token=None if final else reference_req_to_token,
             )
             self._assert_selection(out, ref)
-            self.assertTrue(torch.equal(table, ref_table))
+            self.assertTrue(torch.equal(req_to_token, reference_req_to_token))
 
         # The prepared index belongs to one catalog, even for identical shapes.
         if sparse:
@@ -508,37 +537,41 @@ class TestMegaBeamTrie(CustomTestCase):
         self.assertIsNone(try_select_trie(**other))
         # Non-adjacent K1 views must fall back before modifying KV.
         self.assertIsNone(
-            try_select_trie(**dict(candidate, tail_logits=z[leaders:].clone()))
+            try_select_trie(
+                **dict(candidate, tail_logits=sid_logits[num_leaders:].clone())
+            )
         )
         self.assertIsNone(
-            try_select_trie(**dict(candidate, tail_tile_stats=stats[leaders:].clone()))
+            try_select_trie(
+                **dict(candidate, tail_tile_stats=tile_stats[num_leaders:].clone())
+            )
         )
         if len(widths) > 1:
             # Reject an out-of-range member of an otherwise valid bucket
             # before any request has written back its KV remap.
-            invalid = [*tail_starts[:-1], physical]
+            invalid = [*tail_starts[:-1], num_logit_rows]
             self.assertIsNone(try_select_trie(**dict(candidate, tail_starts=invalid)))
-        self.assertTrue(torch.equal(table, ref_table))
+        self.assertTrue(torch.equal(req_to_token, reference_req_to_token))
         compare(try_select_trie(**candidate))
         if len(widths) > 1:
             # Each request owns its frontier in the scheduler. Separate backing
             # allocations and a nonzero offset expose assumptions of contiguity.
-            def pieces(flat):
+            def pieces(packed_tensor):
                 parts = []
-                for piece in flat.split(widths):
+                for piece in packed_tensor.split(widths):
                     storage = piece.new_zeros((len(piece) + 3, *piece.shape[1:]))
                     parts.append(storage[3:].copy_(piece))
                 return parts
 
             candidate.update(
                 prefix_codes=pieces(prefix),
-                cum_logprobs=pieces(prior),
-                kv_rows=None if final else pieces(rows),
+                cum_logprobs=pieces(parent_scores),
+                kv_rows=None if final else pieces(kv_rows),
             )
             invalid = candidate["prefix_codes"].copy()
             invalid[-1] = invalid[-1][1:]
             self.assertIsNone(try_select_trie(**dict(candidate, prefix_codes=invalid)))
-            self.assertTrue(torch.equal(table, ref_table))
+            self.assertTrue(torch.equal(req_to_token, reference_req_to_token))
             compare(try_select_trie(**candidate))
 
         graph = torch.cuda.CUDAGraph()
@@ -548,7 +581,7 @@ class TestMegaBeamTrie(CustomTestCase):
         def replay():
             if len(widths) > 1:
                 for dst, src in zip(
-                    candidate["cum_logprobs"], prior.split(widths), strict=True
+                    candidate["cum_logprobs"], parent_scores.split(widths), strict=True
                 ):
                     dst.copy_(src)
             graph.replay()
@@ -560,86 +593,94 @@ class TestMegaBeamTrie(CustomTestCase):
 
         if len(widths) > 1:
             # Only the first request needs to refine tied scores into the
-            # physical index. Independent barriers must tolerate extra passes.
-            prior[: widths[0]].zero_()
-            for rs in (slice(0, 1), slice(leaders, leaders + widths[0] - 1)):
+            # logical flat ID. Independent barriers must tolerate extra passes.
+            parent_scores[: widths[0]].zero_()
+            for rs in (slice(0, 1), slice(num_leaders, num_leaders + widths[0] - 1)):
                 pairs[rs].zero_()
                 pairs[rs, :, 1].fill_(1)
-                z[rs].zero_()
+                sid_logits[rs].zero_()
             replay()
         # Exact score ties exceed shared memory, forcing radix refinement
-        # into the inverted physical ID. Reuse the graph after changing data.
+        # into the inverted flat ID. Reuse the graph after changing data.
         pairs.zero_()
         pairs[..., 1].fill_(1)
-        z.zero_()
-        prior.zero_()
+        sid_logits.zero_()
+        parent_scores.zero_()
         replay()
         # Verify fallback when all parents are dead and when legal children
         # are model-masked. These give distinct results for CSR and dense.
-        z[:, 7] = -torch.inf
-        prior.fill_(-torch.inf)
+        sid_logits[:, 7] = -torch.inf
+        parent_scores.fill_(-torch.inf)
         replay()
-        prior.zero_()
-        z.fill_(-torch.inf)
+        parent_scores.zero_()
+        sid_logits.fill_(-torch.inf)
         replay()
         # A fully masked parent has max = -inf. Its log probability must
         # stay -inf even when the row subtraction would produce NaN.
         pairs[leader_rows[0], :, 0] = -torch.inf
         pairs[leader_rows[0], :, 1] = 0
-        z[tail_starts[0] + leaders].zero_()
+        sid_logits[tail_starts[0] + num_leaders].zero_()
         replay()
 
     def test_sparse_padding_uses_codebook_width(self):
         # A CSR row with one legal but masked code has W fallback positions
         # in the original C-wide mask, even when its physical stride is 32.
-        w, c, start = 64, 256, 128
-        raw = torch.zeros((w, 8192), dtype=torch.bfloat16, device="cuda")
-        raw[:, start + 7] = -torch.inf
-        sid = raw[:, start : start + c].float().contiguous()
+        beam_width, codebook_size, token_start = 64, 256, 128
+        vocab_logits = torch.zeros(
+            (beam_width, 8192), dtype=torch.bfloat16, device="cuda"
+        )
+        vocab_logits[:, token_start + 7] = -torch.inf
+        sid_logits = (
+            vocab_logits[:, token_start : token_start + codebook_size]
+            .float()
+            .contiguous()
+        )
         csr = (
             torch.tensor([0], device="cuda", dtype=torch.int32),
             torch.tensor([0, 1], device="cuda", dtype=torch.int32),
             torch.tensor([7], device="cuda", dtype=torch.int16),
             1,
         )
-        meta = build_trie_metadata(codebook_size=c, sparse_csr=csr)
-        stats = _tile_stats(raw)
+        meta = build_trie_metadata(codebook_size=codebook_size, sparse_csr=csr)
+        tile_stats = _tile_stats(vocab_logits)
         out = try_select_trie(
             metadata=meta,
-            leader_logits=sid[:1],
-            tail_logits=sid[1:],
-            leader_tile_stats=stats[:1],
-            tail_tile_stats=stats[1:],
+            leader_logits=sid_logits[:1],
+            tail_logits=sid_logits[1:],
+            leader_tile_stats=tile_stats[:1],
+            tail_tile_stats=tile_stats[1:],
             leader_rows=[0],
             tail_starts=[0],
-            beam_widths=[w],
-            prefix_codes=torch.zeros((w, 2), device="cuda", dtype=torch.long),
-            cum_logprobs=torch.zeros(w, device="cuda"),
+            beam_widths=[beam_width],
+            prefix_codes=torch.zeros((beam_width, 2), device="cuda", dtype=torch.long),
+            cum_logprobs=torch.zeros(beam_width, device="cuda"),
             depth=2,
             final=True,
-            codebook_size=c,
-            token_start=start,
+            codebook_size=codebook_size,
+            token_start=token_start,
             sparse_csr=csr,
         )
         self.assertIsNotNone(out)
-        self.assertEqual(out.tokens.tolist(), [start + 7] * w)
-        self.assertEqual(out.parent_idx.tolist(), [0] * w)
+        self.assertEqual(out.tokens.tolist(), [token_start + 7] * beam_width)
+        self.assertEqual(out.parent_idx.tolist(), [0] * beam_width)
         self.assertTrue(out.cum_logprobs.isneginf().all().item())
 
     def test_sparse_metadata_at_capacity(self):
         # Many duplicates must not hide the last valid child in a physical row.
-        slots = 16383
+        csr_entry_count = 16383
         csr = (
             torch.zeros(1, device="cuda", dtype=torch.int32),
-            torch.tensor([0, slots], device="cuda", dtype=torch.int32),
-            torch.arange(65 - slots, 65, device="cuda").clamp_min(0),
-            slots,
+            torch.tensor([0, csr_entry_count], device="cuda", dtype=torch.int32),
+            torch.arange(65 - csr_entry_count, 65, device="cuda").clamp_min(0),
+            csr_entry_count,
         )
         meta = build_trie_metadata(codebook_size=512, sparse_csr=csr)
         self.assertIsNotNone(meta)
         self.assertEqual(meta.children.tolist(), list(range(65)))
         self.assertIsNone(
-            build_trie_metadata(codebook_size=512, sparse_csr=(*csr[:3], slots + 1))
+            build_trie_metadata(
+                codebook_size=512, sparse_csr=(*csr[:3], csr_entry_count + 1)
+            )
         )
 
     def test_dense_d1_remap(self):
@@ -659,10 +700,10 @@ class TestMegaBeamTrie(CustomTestCase):
         modules = mega_trie._trie_module.modules
         for depth, sparse in ((1, False), (2, False), (2, True)):
             with self.subTest(depth=depth, sparse=sparse):
-                key = (device, depth, sparse, False)
+                cache_key = (device, depth, sparse, False)
                 kernel = mega_trie._trie_module(device, depth, sparse)
                 self.assertIsNotNone(kernel)
-                with patch.dict(modules, {key: kernel._replace(capacity=2 * 13)}):
+                with patch.dict(modules, {cache_key: kernel._replace(capacity=2 * 13)}):
                     self._check(
                         depth, [239] * 2, 256, sparse=sparse, subset=True, tiles=257
                     )
@@ -687,14 +728,17 @@ class TestMegaBeamTrie(CustomTestCase):
 
     def test_persistent_cta_group_boundaries(self):
         # Missing even one CTA from the final CTA group would deadlock its barrier.
-        for n in (4, 9, 32):
-            widths = ([512, 1024, 2000] * 11)[:n]
-            for capacity in (1, 3, 9, 37, 528, 592):
-                starts = mega_trie._cta_group_offsets(widths, capacity)
-                self.assertEqual(len(starts), min(capacity, n) + 1)
-                self.assertEqual((starts[0], starts[-1]), (0, capacity))
+        for num_requests in (4, 9, 32):
+            widths = ([512, 1024, 2000] * 11)[:num_requests]
+            for cta_capacity in (1, 3, 9, 37, 528, 592):
+                cta_offsets = mega_trie._cta_group_offsets(widths, cta_capacity)
+                self.assertEqual(len(cta_offsets), min(cta_capacity, num_requests) + 1)
+                self.assertEqual((cta_offsets[0], cta_offsets[-1]), (0, cta_capacity))
                 self.assertTrue(
-                    all(a < b for a, b in zip(starts[:-1], starts[1:], strict=True))
+                    all(
+                        a < b
+                        for a, b in zip(cta_offsets[:-1], cta_offsets[1:], strict=True)
+                    )
                 )
         # After reserving one CTA per group, distribute seven in a 1:2:4 ratio.
         self.assertEqual(

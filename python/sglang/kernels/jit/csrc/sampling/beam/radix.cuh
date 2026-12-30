@@ -22,16 +22,16 @@ struct CTAGroup {
 };
 
 // Phase zero publishes initialization across the resident grid and ignores
-// state. Later phases use this round's global int32 state[RADIX_STATE_INTS].
+// selection_state. Later phases use selection_state[RADIX_STATE_I32_COUNT].
 // Requests can take different numbers of passes. In a multi-CTA group each
 // CTA contributes one arrival per local phase, so the counter needs no reset.
-SGL_DEVICE int segment_sync(int* state, int phase, CTAGroup ctas = {}) {
+SGL_DEVICE int segment_sync(int* selection_state, int phase, CTAGroup ctas = {}) {
   if (phase == 0) {
     cooperative_groups::this_grid().sync();
   } else {
     __syncthreads();
     if (threadIdx.x == 0 && ctas.size > 1) {
-      cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(state[STATE_BARRIER_ARRIVALS]);
+      cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(selection_state[STATE_BARRIER_ARRIVALS]);
       arrivals.fetch_add(1, cuda::memory_order_acq_rel);
       while (arrivals.load(cuda::memory_order_acquire) < ctas.size * phase) {
       }
@@ -46,236 +46,257 @@ SGL_DEVICE uint32_t sortable(float value) {
   return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
 }
 
-SGL_DEVICE uint32_t score_key(float z, float2 norm, float prior) {
-  return sortable(__fadd_rn(prior, __fsub_rn(__fsub_rn(z, norm.x), norm.y)));
+SGL_DEVICE uint32_t compute_score_key(float logit, float2 normalizer, float parent_score) {
+  return sortable(__fadd_rn(parent_score, __fsub_rn(__fsub_rn(logit, normalizer.x), normalizer.y)));
 }
 
-SGL_DEVICE float decode(uint32_t key) {
-  return __uint_as_float(key & 0x80000000u ? key ^ 0x80000000u : ~key);
+SGL_DEVICE float decode_sortable(uint32_t sortable_bits) {
+  return __uint_as_float(sortable_bits & 0x80000000u ? sortable_bits ^ 0x80000000u : ~sortable_bits);
 }
-SGL_DEVICE uint64_t raw_key(uint32_t raw, uint64_t key) {
-  return (uint64_t{raw} << 32) | static_cast<uint32_t>(key);
+SGL_DEVICE uint64_t combine_key_bits(uint32_t high_bits, uint64_t low_bits) {
+  return (uint64_t{high_bits} << 32) | static_cast<uint32_t>(low_bits);
 }
-SGL_DEVICE uint64_t pack(uint32_t key, int slot) {
-  return raw_key(key, ~static_cast<uint32_t>(slot));
+// D0 packs sortable(logit) above ~child_code. Decode packs sortable(cumulative_score)
+// above ~flat_id, where flat_id = parent_id * codebook_size + child_code.
+SGL_DEVICE uint64_t pack_candidate_key(uint32_t primary_key, int flat_id) {
+  return combine_key_bits(primary_key, ~static_cast<uint32_t>(flat_id));
 }
 
-// One warp ranks slot index within the live prefix winners[0:kept], in global
-// memory or its shared copy for Trie decode with a request table. raw[0:kept] holds the
-// matching global raw logit keys when Raw is true, otherwise raw is null.
-template <bool Raw>
-SGL_DEVICE int winner_rank(const uint64_t* winners, int kept, int index, const uint32_t* raw, int row_size) {
-  const auto mine = winners[index];
-  // Only within the same parent and equal rounded score does the original
-  // logit take precedence over the inverted index.
-  uint64_t top = 0, bottom = 0, value = 0;
-  if constexpr (Raw) {
-    top = mine + ((~static_cast<uint32_t>(mine)) % static_cast<uint32_t>(row_size));
-    bottom = top - (row_size - 1);
-    value = raw_key(raw[index], mine);
+// One warp ranks a retained key. Decode orders by cumulative score descending,
+// parent ID ascending, original logit descending, then child code ascending.
+template <bool UseLogitTieBreak>
+SGL_DEVICE int winner_rank(
+    const uint64_t* winner_keys,
+    int retained_count,
+    int winner_idx,
+    const uint32_t* winner_logit_keys,
+    int codebook_size) {
+  const auto winner_key = winner_keys[winner_idx];
+  // Rounding can collapse different logits to the same cumulative score.
+  // Use the saved logit keys only within that score and parent ID.
+  uint64_t parent_key_max = 0, parent_key_min = 0, tie_break_key = 0;
+  if constexpr (UseLogitTieBreak) {
+    parent_key_max = winner_key + ((~static_cast<uint32_t>(winner_key)) % static_cast<uint32_t>(codebook_size));
+    parent_key_min = parent_key_max - (codebook_size - 1);
+    tie_break_key = combine_key_bits(winner_logit_keys[winner_idx], winner_key);
   }
-  int greater = 0;
-  for (int i = device::get_lane_id(); i < kept; i += 32) {
-    const auto other = winners[i];
-    bool ahead = other > mine;
-    if constexpr (Raw) {
-      if (other >= bottom && other <= top) ahead = raw_key(raw[i], other) > value;
+  int num_ahead = 0;
+  for (int i = device::get_lane_id(); i < retained_count; i += 32) {
+    const auto other_key = winner_keys[i];
+    bool ahead = other_key > winner_key;
+    if constexpr (UseLogitTieBreak) {
+      if (other_key >= parent_key_min && other_key <= parent_key_max)
+        ahead = combine_key_bits(winner_logit_keys[i], other_key) > tie_break_key;
     }
-    greater += ahead;
+    num_ahead += ahead;
   }
-  return device::warp::reduce_sum<32>(greater);
+  return device::warp::reduce_sum<32>(num_ahead);
 }
 
-// Zero this CTA's shared hist[RADIX_BINS] before counting the next digit.
-SGL_DEVICE void reset_hist(int* hist) {
+// Clear this CTA's digit counts before the next pass.
+SGL_DEVICE void reset_histogram(int* cta_histogram) {
 #pragma unroll
   for (int j = 0; j < RADIX_BINS; j += THREADS_PER_CTA)
-    hist[threadIdx.x + j] = 0;
+    cta_histogram[threadIdx.x + j] = 0;
   __syncthreads();
 }
-SGL_DEVICE int first_digit(uint32_t key) {
-  return key >> (32 - RADIX_DIGIT_BITS);
+SGL_DEVICE int first_digit(uint32_t primary_key) {
+  return primary_key >> (32 - RADIX_DIGIT_BITS);
 }
-// digit indexes one bin in shared hist[RADIX_BINS].
-SGL_DEVICE void add_hist(int* hist, int digit) {
-  atomicAdd(hist + digit, 1);
+// Each digit indexes one bin in the CTA histogram.
+SGL_DEVICE void count_digit(int* cta_histogram, int digit) {
+  atomicAdd(cta_histogram + digit, 1);
 }
 
-// Accumulate shared hist[RADIX_BINS] into global dest[RADIX_BINS], a
-// single pass in state. The group barrier before choose makes it readable.
-SGL_DEVICE void publish(int* hist, int* dest) {
+// Accumulate CTA counts into this pass's global histogram. The group
+// barrier makes the counts visible before the cutoff scan.
+SGL_DEVICE void publish_histogram(int* cta_histogram, int* pass_histogram) {
   __syncthreads();
 #pragma unroll
   for (int j = 0; j < RADIX_BINS; j += THREADS_PER_CTA) {
     const int i = threadIdx.x + j;
-    if (hist[i]) atomicAdd(dest + i, hist[i]);
+    if (cta_histogram[i]) atomicAdd(pass_histogram + i, cta_histogram[i]);
   }
 }
 
-// Scan the descending histogram to locate the rank inside the boundary bin.
-// Copy global src[RADIX_BINS] into shared hist[RADIX_BINS] in reverse.
-// Shared aux[CTA_AUX_INTS] holds warp sums and the three cutoff fields.
-SGL_DEVICE int choose(const int* src, int& need, int& equal, int* hist, int* aux) {
-  constexpr int N = RADIX_BINS / THREADS_PER_CTA;
-  const int t = threadIdx.x;
-  const int warp = t / 32;
+// Scan the global histogram in descending digit order using CTA scratch.
+// remaining_k becomes the number still needed within the cutoff bin.
+SGL_DEVICE int choose_cutoff_digit(
+    const int* pass_histogram, int& remaining_k, int& cutoff_bin_count, int* cta_histogram, int* scan_scratch) {
+  constexpr int bins_per_thread = RADIX_BINS / THREADS_PER_CTA;
+  const int tid = threadIdx.x;
+  const int warp = tid / 32;
   const int lane = device::get_lane_id();
 #pragma unroll
   for (int j = 0; j < RADIX_BINS; j += THREADS_PER_CTA)
-    hist[t + j] = src[RADIX_BINS - 1 - t - j];
+    cta_histogram[tid + j] = pass_histogram[RADIX_BINS - 1 - tid - j];
   __syncthreads();
-  int counts[N], total = 0;  // This thread's consecutive bins from the reversed histogram.
+  int counts[bins_per_thread], thread_count = 0;  // This thread's consecutive bins from the reversed histogram.
 #pragma unroll
-  for (int j = 0; j < N; j++) {
-    counts[j] = hist[N * t + j];
-    total += counts[j];
+  for (int j = 0; j < bins_per_thread; j++) {
+    counts[j] = cta_histogram[bins_per_thread * tid + j];
+    thread_count += counts[j];
   }
-  const int inclusive = device::warp::inclusive_sum(total, lane);
-  if (lane == 31) aux[warp] = inclusive;
+  const int warp_prefix_sum = device::warp::inclusive_sum(thread_count, lane);
+  if (lane == 31) scan_scratch[warp] = warp_prefix_sum;
   __syncthreads();
-  int before = inclusive - total;
+  int count_before = warp_prefix_sum - thread_count;
 #pragma unroll
   for (int j = 0; j < WARPS_PER_CTA; j++)
-    if (warp > j) before += aux[j];
-  if (before < need && need <= before + total) {
-    int remaining = need - before;
+    if (warp > j) count_before += scan_scratch[j];
+  if (count_before < remaining_k && remaining_k <= count_before + thread_count) {
+    int local_rank = remaining_k - count_before;
 #pragma unroll
-    for (int j = 0; j < N; j++) {
-      if (remaining > 0 && remaining <= counts[j]) {
-        aux[AUX_CUTOFF_DIGIT] = RADIX_BINS - 1 - (N * t + j);
-        aux[AUX_REMAINING_NEED] = remaining;
-        aux[AUX_CUTOFF_COUNT] = counts[j];
+    for (int j = 0; j < bins_per_thread; j++) {
+      if (local_rank > 0 && local_rank <= counts[j]) {
+        scan_scratch[AUX_CUTOFF_DIGIT] = RADIX_BINS - 1 - (bins_per_thread * tid + j);
+        scan_scratch[AUX_REMAINING_K] = local_rank;
+        scan_scratch[AUX_CUTOFF_BIN_COUNT] = counts[j];
       }
-      remaining -= counts[j];
+      local_rank -= counts[j];
     }
   }
   __syncthreads();
-  need = aux[AUX_REMAINING_NEED];
-  equal = aux[AUX_CUTOFF_COUNT];
-  return aux[AUX_CUTOFF_DIGIT];
+  remaining_k = scan_scratch[AUX_REMAINING_K];
+  cutoff_bin_count = scan_scratch[AUX_CUTOFF_BIN_COUNT];
+  return scan_scratch[AUX_CUTOFF_DIGIT];
 }
 
-// A request shares global state and packed keys (score, inverted flat ID).
+// A request shares selection state and packed candidate keys across CTAs.
 // Each CTA builds a private histogram and scans the combined counts in the
 // same order. Only the cutoff bin needs another digit when too many keys tie.
 struct Radix {
-  int* state;            // Global [RADIX_STATE_INTS] counters, histograms and barrier.
-  int* hist;             // Shared [RADIX_BINS] counts by digit.
-  int* aux;              // Shared [CTA_AUX_INTS] scan scratch.
-  const uint64_t* keys;  // Global [n] packed keys in candidate-slot order.
-  const uint32_t* raw;   // Global [n] raw logit keys in the same slots, null for prefill.
-  int n, width;          // Candidate count and requested top-k.
+  int* selection_state;                  // Global [RADIX_STATE_I32_COUNT] counters, histograms and barrier.
+  int* cta_histogram;                    // Shared [RADIX_BINS] counts by digit.
+  int* scan_scratch;                     // Shared [CTA_AUX_I32_COUNT] scan scratch.
+  const uint64_t* candidate_keys;        // Global [candidate_count] packed keys in slot order.
+  const uint32_t* candidate_logit_keys;  // Global [candidate_count] logit keys in matching slots, null at D0.
+  int candidate_count, beam_width;       // Candidate count and requested top-k.
   CTAGroup ctas;
 
-  // The score producer contributes the first digit. Stop once all ties fit the rank buffer.
-  template <int MinPass, int Passes, bool Raw = false>
-  SGL_DEVICE uint64_t refine(int& phase, int& need, int& kept, uint64_t lower = 0, uint64_t upper = 0) const {
-    const int first = ctas.rank * THREADS_PER_CTA + threadIdx.x;
-    const int stride = ctas.size * THREADS_PER_CTA;
-    uint64_t prefix = 0;
+  // The producer counts the first primary digit. Refine until all ties fit the rank buffer.
+  template <int MinPasses, int MaxPasses, bool RefineByLogit = false>
+  SGL_DEVICE uint64_t
+  refine(int& phase, int& remaining_k, int& retained_count, uint64_t parent_key_min = 0, uint64_t parent_key_max = 0)
+      const {
+    const int thread_offset = ctas.rank * THREADS_PER_CTA + threadIdx.x;
+    const int thread_stride = ctas.size * THREADS_PER_CTA;
+    uint64_t radix_prefix = 0;
 #pragma unroll 1
-    for (int pass = 0; pass < Passes && (pass < MinPass || kept > MAX_WINNERS); pass++) {
-      const int shift = (RADIX_PASSES_PER_KEY - pass - 1) * 32 / RADIX_PASSES_PER_WORD;
-      const int prev = (RADIX_PASSES_PER_KEY - pass) * 32 / RADIX_PASSES_PER_WORD;
-      constexpr int raw_start = RADIX_PASSES_PER_WORD + 1;  // After the score digits and the parent.
-      // Global dest[RADIX_BINS] aliases one histogram in state for this pass.
-      int* dest = state + STATE_HISTOGRAMS + (Raw ? (pass + raw_start) % RADIX_PASSES_PER_KEY : pass) * RADIX_BINS;
-      if constexpr (Raw) {
-        // Clear the score and parent bins only when the raw passes wrap around.
-        if (pass >= RADIX_PASSES_PER_KEY - raw_start) {
-          for (int i = first; i < RADIX_BINS; i += stride)
-            dest[i] = 0;
-          phase = segment_sync(state, phase, ctas);
+    for (int pass = 0; pass < MaxPasses && (pass < MinPasses || retained_count > MAX_WINNERS); pass++) {
+      const int shift = (RADIX_PASSES_PER_64_BITS - pass - 1) * 32 / RADIX_PASSES_PER_32_BITS;
+      const int prefix_shift = (RADIX_PASSES_PER_64_BITS - pass) * 32 / RADIX_PASSES_PER_32_BITS;
+      constexpr int logit_pass_start = RADIX_PASSES_PER_32_BITS + 1;  // After the score digits and the parent.
+      // Each pass uses one global histogram in selection_state.
+      int* pass_histogram = selection_state + STATE_HISTOGRAMS +
+                            (RefineByLogit ? (pass + logit_pass_start) % RADIX_PASSES_PER_64_BITS : pass) * RADIX_BINS;
+      if constexpr (RefineByLogit) {
+        // Clear recycled score and parent bins when the logit passes wrap around.
+        if (pass >= RADIX_PASSES_PER_64_BITS - logit_pass_start) {
+          for (int i = thread_offset; i < RADIX_BINS; i += thread_stride)
+            pass_histogram[i] = 0;
+          phase = segment_sync(selection_state, phase, ctas);
         }
       }
-      if (Raw || pass > 0) {
-        reset_hist(hist);
-        const uint64_t mask = pass ? ~uint64_t{0} << prev : 0;
-        const int digit_mask = (1 << (prev - shift)) - 1;
-        for (int i = first; i < n; i += stride) {
-          auto key = keys[i];
-          if constexpr (Raw) {
-            if (key < lower || key > upper) continue;
-            key = raw_key(raw[i], key);
+      if (RefineByLogit || pass > 0) {
+        reset_histogram(cta_histogram);
+        const uint64_t prefix_mask = pass ? ~uint64_t{0} << prefix_shift : 0;
+        const int digit_mask = (1 << (prefix_shift - shift)) - 1;
+        for (int i = thread_offset; i < candidate_count; i += thread_stride) {
+          auto candidate_key = candidate_keys[i];
+          if constexpr (RefineByLogit) {
+            if (candidate_key < parent_key_min || candidate_key > parent_key_max) continue;
+            candidate_key = combine_key_bits(candidate_logit_keys[i], candidate_key);
           }
-          if ((key & mask) == prefix) add_hist(hist, static_cast<int>(key >> shift) & digit_mask);
+          if ((candidate_key & prefix_mask) == radix_prefix)
+            count_digit(cta_histogram, static_cast<int>(candidate_key >> shift) & digit_mask);
         }
-        publish(hist, dest);
-        phase = segment_sync(state, phase, ctas);
+        publish_histogram(cta_histogram, pass_histogram);
+        phase = segment_sync(selection_state, phase, ctas);
       }
-      int equal;
-      const int digit = choose(dest, need, equal, hist, aux);
-      prefix |= static_cast<uint64_t>(digit) << shift;
-      kept = width - need + equal;
+      int cutoff_bin_count;
+      const int digit = choose_cutoff_digit(pass_histogram, remaining_k, cutoff_bin_count, cta_histogram, scan_scratch);
+      radix_prefix |= static_cast<uint64_t>(digit) << shift;
+      retained_count = beam_width - remaining_k + cutoff_bin_count;
     }
-    return prefix;
+    return radix_prefix;
   }
 };
 
-// CTAs for one request publish the first global [RADIX_BINS] histogram at
-// state + STATE_HISTOGRAMS. Compact Trie rows pass n = -1 until the first
-// barrier publishes the actual candidate count.
-// The last barrier publishes the first kept winner slots in insertion order.
-template <bool Raw, int MinPass = 2>
+// Decode passes candidate_count = -1 until the first barrier publishes
+// the number of compacted candidates. The final barrier publishes the
+// cutoff survivors in insertion order. Exact ranking follows separately.
+template <bool UseLogitTieBreak, int MinPasses = 2>
 SGL_DEVICE int select_topk(
-    int* state,             // Global [RADIX_STATE_INTS] for this round.
-    uint64_t* winners,      // Global [MAX_WINNERS] packed output keys.
-    const uint64_t* keys,   // Global [n] packed candidates.
-    const uint32_t* raw,    // Global [n] raw keys parallel to keys, null unless Raw.
-    uint32_t* raw_winners,  // Global [MAX_WINNERS] parallel to winners, null unless Raw.
-    int* hist,              // Shared [RADIX_BINS] seeded by the score producer.
-    int* aux,               // Shared [CTA_AUX_INTS] for choose.
-    int n,
-    int width,
+    int* selection_state,                  // Global [RADIX_STATE_I32_COUNT] for this request.
+    uint64_t* winner_keys,                 // Global [MAX_WINNERS] unsorted cutoff survivors.
+    const uint64_t* candidate_keys,        // Global [candidate_count] packed keys.
+    const uint32_t* candidate_logit_keys,  // Global [candidate_count] sortable logits, null at D0.
+    uint32_t* winner_logit_keys,           // Global [MAX_WINNERS] in winner slot order, null at D0.
+    int* cta_histogram,                    // Shared [RADIX_BINS] seeded by the producer.
+    int* scan_scratch,                     // Shared [CTA_AUX_I32_COUNT] for the cutoff scan.
+    int candidate_count,
+    int beam_width,
     int& phase,
-    int row_size = 0,
+    int codebook_size = 0,
     CTAGroup ctas = {}) {
-  publish(hist, state + STATE_HISTOGRAMS);
-  phase = segment_sync(state, phase, ctas);
-  if (n < 0) n = state[STATE_CANDIDATE_COUNT];
-  const int first = ctas.rank * THREADS_PER_CTA + threadIdx.x;
-  const int stride = ctas.size * THREADS_PER_CTA;
-  const Radix r{state, hist, aux, keys, raw, n, width, ctas};
-  int need = width, kept = width;
-  auto cutoff = r.refine<MinPass, Raw ? RADIX_PASSES_PER_WORD : RADIX_PASSES_PER_KEY>(phase, need, kept);
-  uint64_t top = 0, raw_cutoff = 0;
-  if constexpr (Raw) {
-    if (kept > MAX_WINNERS) {
-      // Isolate the boundary parent before breaking its ties by raw value.
-      // Global dest[RADIX_BINS] aliases the state histogram after the score digits.
-      int* dest = state + STATE_HISTOGRAMS + RADIX_PASSES_PER_WORD * RADIX_BINS;
-      reset_hist(hist);
-      for (int i = first; i < n; i += stride) {
-        const auto key = keys[i];
-        if ((key >> 32) == (cutoff >> 32)) {
-          const uint32_t parent = ~static_cast<uint32_t>(key) / static_cast<uint32_t>(row_size);
-          add_hist(hist, RADIX_BINS - 1 - parent);
+  publish_histogram(cta_histogram, selection_state + STATE_HISTOGRAMS);
+  phase = segment_sync(selection_state, phase, ctas);
+  if (candidate_count < 0) candidate_count = selection_state[STATE_CANDIDATE_COUNT];
+  const int thread_offset = ctas.rank * THREADS_PER_CTA + threadIdx.x;
+  const int thread_stride = ctas.size * THREADS_PER_CTA;
+  const Radix radix{
+      selection_state,
+      cta_histogram,
+      scan_scratch,
+      candidate_keys,
+      candidate_logit_keys,
+      candidate_count,
+      beam_width,
+      ctas};
+  int remaining_k = beam_width, retained_count = beam_width;
+  auto key_cutoff = radix.refine<MinPasses, UseLogitTieBreak ? RADIX_PASSES_PER_32_BITS : RADIX_PASSES_PER_64_BITS>(
+      phase, remaining_k, retained_count);
+  uint64_t parent_key_max = 0, logit_cutoff = 0;
+  if constexpr (UseLogitTieBreak) {
+    if (retained_count > MAX_WINNERS) {
+      // Isolate the cutoff parent before refining ties by original logit.
+      // The parent histogram follows the score histograms.
+      int* pass_histogram = selection_state + STATE_HISTOGRAMS + RADIX_PASSES_PER_32_BITS * RADIX_BINS;
+      reset_histogram(cta_histogram);
+      for (int i = thread_offset; i < candidate_count; i += thread_stride) {
+        const auto candidate_key = candidate_keys[i];
+        if ((candidate_key >> 32) == (key_cutoff >> 32)) {
+          const uint32_t parent_id = ~static_cast<uint32_t>(candidate_key) / static_cast<uint32_t>(codebook_size);
+          count_digit(cta_histogram, RADIX_BINS - 1 - parent_id);
         }
       }
-      publish(hist, dest);
-      phase = segment_sync(state, phase, ctas);
-      int equal;
-      const int digit = choose(dest, need, equal, hist, aux);
-      kept = width - need + equal;
-      top = cutoff | ~static_cast<uint32_t>((RADIX_BINS - 1 - digit) * row_size);
-      cutoff = top - (row_size - 1);
-      raw_cutoff = r.refine<0, RADIX_PASSES_PER_KEY, true>(phase, need, kept, cutoff, top);
+      publish_histogram(cta_histogram, pass_histogram);
+      phase = segment_sync(selection_state, phase, ctas);
+      int cutoff_bin_count;
+      const int digit = choose_cutoff_digit(pass_histogram, remaining_k, cutoff_bin_count, cta_histogram, scan_scratch);
+      retained_count = beam_width - remaining_k + cutoff_bin_count;
+      parent_key_max = key_cutoff | ~static_cast<uint32_t>((RADIX_BINS - 1 - digit) * codebook_size);
+      key_cutoff = parent_key_max - (codebook_size - 1);
+      logit_cutoff = radix.refine<0, RADIX_PASSES_PER_64_BITS, true>(
+          phase, remaining_k, retained_count, key_cutoff, parent_key_max);
     }
   }
-  for (int i = first; i < n; i += stride) {
-    const auto key = keys[i];
-    if (key < cutoff) continue;
-    if constexpr (Raw) {
-      if (key <= top && raw_key(raw[i], key) < raw_cutoff) continue;
+  for (int i = thread_offset; i < candidate_count; i += thread_stride) {
+    const auto candidate_key = candidate_keys[i];
+    if (candidate_key < key_cutoff) continue;
+    if constexpr (UseLogitTieBreak) {
+      if (candidate_key <= parent_key_max && combine_key_bits(candidate_logit_keys[i], candidate_key) < logit_cutoff)
+        continue;
     }
-    const int pos = atomicAdd(state + STATE_WINNER_COUNT, 1);
-    if (pos < kept) {
-      winners[pos] = key;
-      if constexpr (Raw) raw_winners[pos] = raw[i];
+    const int winner_slot = atomicAdd(selection_state + STATE_WINNER_COUNT, 1);
+    if (winner_slot < retained_count) {
+      winner_keys[winner_slot] = candidate_key;
+      if constexpr (UseLogitTieBreak) winner_logit_keys[winner_slot] = candidate_logit_keys[i];
     }
   }
-  phase = segment_sync(state, phase, ctas);
-  return kept;
+  phase = segment_sync(selection_state, phase, ctas);
+  return retained_count;
 }
 
 }  // namespace sglang::beam

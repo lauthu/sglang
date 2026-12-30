@@ -14,7 +14,7 @@ from sglang.kernels.ops.sampling.beam.common import (
     MAX_INLINE_REQUESTS,
     MAX_ROOT_CODES,
     MAX_WINNERS,
-    RADIX_STATE_INTS,
+    RADIX_STATE_I32_COUNT,
     THREADS_PER_CTA,
     TRIE_DECODE_STEPS,
     BeamProjection,
@@ -23,7 +23,7 @@ from sglang.kernels.ops.sampling.beam.common import (
     current_device,
     projection_pair,
     request_tensors,
-    trie_workspace_words,
+    trie_workspace_size_u64,
     valid,
 )
 from sglang.kernels.ops.sampling.beam.trie_metadata import (
@@ -77,56 +77,60 @@ def prepare_trie_selector(
     )
 
 
-def _cta_group_offsets(widths: Sequence[int], capacity: int) -> Sequence[int]:
+def _cta_group_offsets(widths: Sequence[int], cta_capacity: int) -> Sequence[int]:
     """Partition the grid by beam width, with at least one CTA per group.
 
     Above capacity each CTA processes one request at a time and claims
     further requests from the shared queue.
     """
-    if len(widths) >= capacity:
-        return range(capacity + 1)
-    total = sum(widths)
-    remaining = capacity - len(widths)
-    starts = [0]
-    cumulative = 0
-    for index, weight in enumerate(widths, 1):
-        cumulative += weight
-        starts.append(index + remaining * cumulative // total)
-    return starts
+    if len(widths) >= cta_capacity:
+        return range(cta_capacity + 1)
+    total_beam_width = sum(widths)
+    remaining_ctas = cta_capacity - len(widths)
+    cta_offsets = [0]
+    cumulative_width = 0
+    for group_idx, beam_width in enumerate(widths, 1):
+        cumulative_width += beam_width
+        cta_offsets.append(
+            group_idx + remaining_ctas * cumulative_width // total_beam_width
+        )
+    return cta_offsets
 
 
 def _launch_trie(
     module,
-    blocks,
-    packed,
+    grid_x_ctas,
+    segment,
     metadata,
     token_start,
     final,
     cta_group_offsets=None,
     *,
-    stats=None,
-    kv=None,
+    tile_stats=None,
+    req_to_token=None,
 ):
     """Allocate the output views and private scratch for one cooperative launch."""
-    w, num_requests = packed.offsets[-1], len(packed.offsets) - 1
-    depth, c = metadata.depth, metadata.codebook_size
-    words = trie_workspace_words(num_requests, w, c, metadata.max_degree, depth == 0)
+    total_beam_width, num_requests = segment.offsets[-1], len(segment.offsets) - 1
+    depth, codebook_size = metadata.depth, metadata.codebook_size
+    workspace_size_u64 = trie_workspace_size_u64(
+        num_requests, total_beam_width, codebook_size, metadata.max_degree, depth == 0
+    )
     try:
-        out = packed.outputs(prefix_width=0 if final else depth + 1)
-        # One int64[words] allocation shared by the launch until stream completion.
-        scratch = out.tokens.new_empty((words,))
+        out = segment.outputs(prefix_width=0 if final else depth + 1)
+        # The int64 workspace is shared by the launch until stream completion.
+        scratch = out.tokens.new_empty((workspace_size_u64,))
     except torch.cuda.OutOfMemoryError:
         return None
 
-    index = metadata.rank if depth else metadata.source
-    launched = packed.launch(
+    mask_or_rank_bitmap = metadata.rank if depth else metadata.source
+    launched = segment.launch(
         module,
-        blocks,
-        stats,
+        grid_x_ctas,
+        tile_stats,
         metadata.ptr,
         metadata.children,
-        index,
-        kv,
+        mask_or_rank_bitmap,
+        req_to_token,
         out.tokens,
         out.parent_idx,
         out.cum_logprobs,
@@ -134,7 +138,7 @@ def _launch_trie(
         out.old_kv,
         out.new_kv,
         scratch,
-        c,
+        codebook_size,
         metadata.max_degree,
         token_start,
         cta_group_offsets=cta_group_offsets,
@@ -142,20 +146,20 @@ def _launch_trie(
     return out if launched else None
 
 
-def _try_select_prefill(metadata, packed, token_start, final):
-    logits = packed.logits
+def _try_select_prefill(metadata, segment, token_start, final):
+    logits = segment.logits
     device = logits.device
-    c = metadata.codebook_size
-    num_requests = len(packed.offsets) - 1
+    codebook_size = metadata.codebook_size
+    num_requests = len(segment.offsets) - 1
     rows, vocab_size = logits.shape
     if (
-        not valid(metadata.source, device, torch.bool, (1, c))
+        not valid(metadata.source, device, torch.bool, (1, codebook_size))
         or not _MIN_ROOT_VOCAB <= vocab_size <= _MAX_ROOT_VOCAB
-        or not 0 <= metadata.max_degree <= c
+        or not 0 <= metadata.max_degree <= codebook_size
         or not valid(logits, device, torch.float32, (rows, vocab_size))
         or rows * vocab_size >= 2**31
-        or vocab_size <= c
-        or vocab_size < token_start + c
+        or vocab_size <= codebook_size
+        or vocab_size < token_start + codebook_size
     ):
         return None
     module = _trie_module(
@@ -166,16 +170,21 @@ def _try_select_prefill(metadata, packed, token_start, final):
         prepared_only=True,
     )
     # Cover every root winner even if the vocabulary reduction needs fewer CTAs.
-    per_cta = THREADS_PER_CTA // 8  # rank_root assigns eight lanes per winner.
-    needed = (min(c, MAX_WINNERS) + per_cta - 1) // per_cta
-    if module is None or needed * num_requests > module.capacity:
+    winners_per_cta = THREADS_PER_CTA // 8  # rank_root assigns eight lanes per winner.
+    min_ctas = (
+        min(codebook_size, MAX_WINNERS) + winners_per_cta - 1
+    ) // winners_per_cta
+    if module is None or min_ctas * num_requests > module.capacity:
         return None
     # Keep the reference FP32 partitioning at eight logits per thread.
-    step = 8 * THREADS_PER_CTA
-    target = min(MAX_WINNERS // per_cta, (vocab_size + step - 1) // step)
-    blocks = max(needed, min(target, module.capacity // num_requests))
+    logits_per_cta = 8 * THREADS_PER_CTA
+    target_ctas = min(
+        MAX_WINNERS // winners_per_cta,
+        (vocab_size + logits_per_cta - 1) // logits_per_cta,
+    )
+    ctas_per_request = max(min_ctas, min(target_ctas, module.capacity // num_requests))
 
-    return _launch_trie(module, blocks, packed, metadata, token_start, final)
+    return _launch_trie(module, ctas_per_request, segment, metadata, token_start, final)
 
 
 def try_select_trie(
@@ -229,21 +238,25 @@ def try_select_trie(
     ):
         return None
 
-    stats = None
+    tile_stats = None
     if depth == 0:
         if any(
             t is not None for t in (leader_tile_stats, tail_logits, tail_tile_stats)
         ):
             return None
     else:
-        tiles = leader_tile_stats
-        if tiles is None or tiles.ndim != 2 or tiles.size(0) != leader_logits.size(0):
-            return None
-        if tiles.dtype != torch.int64 or tiles.device != device:
-            return None
-        stats = projection_pair(tiles, tail_tile_stats)
+        leader_stats = leader_tile_stats
         if (
-            stats is None
+            leader_stats is None
+            or leader_stats.ndim != 2
+            or leader_stats.size(0) != leader_logits.size(0)
+        ):
+            return None
+        if leader_stats.dtype != torch.int64 or leader_stats.device != device:
+            return None
+        tile_stats = projection_pair(leader_stats, tail_tile_stats)
+        if (
+            tile_stats is None
             or tail_logits is None
             or tail_logits.ndim != 2
             or tail_tile_stats.size(0) != tail_logits.size(0)
@@ -255,7 +268,7 @@ def try_select_trie(
         c if depth else None,
         torch.float32,
         first=depth == 0,
-        tile_stats=stats,
+        tile_stats=tile_stats,
     )
     if projection is None:
         return None
@@ -279,18 +292,21 @@ def _select_trie(
     """Select a segment of the full projection with the shapes in try_select_trie."""
     logits = projection.logits
     device = logits.device
-    c, depth = metadata.codebook_size, metadata.depth
+    codebook_size, depth = metadata.codebook_size, metadata.depth
     num_requests = len(beam_widths)
     # The launch views can address at most INT32_MAX int32 state elements.
-    if num_requests * RADIX_STATE_INTS >= 2**31:
+    if num_requests * RADIX_STATE_I32_COUNT >= 2**31:
         return None
-    if metadata.source.device != device or not 0 <= token_start <= 2**31 - 1 - c:
+    if (
+        metadata.source.device != device
+        or not 0 <= token_start <= 2**31 - 1 - codebook_size
+    ):
         return None
-    stats = projection.tile_stats
+    tile_stats = projection.tile_stats
     if depth == 0:
         if kv_len:
             return None
-    elif (depth, final, kv_len) not in TRIE_DECODE_STEPS or stats is None:
+    elif (depth, final, kv_len) not in TRIE_DECODE_STEPS or tile_stats is None:
         return None
     prefixes = None
     if depth:
@@ -299,23 +315,23 @@ def _select_trie(
         )
         if prefixes is None:
             return None
-    packed = projection.segment_args(
+    segment = projection.segment_args(
         beam_widths,
-        first=depth == 0,
+        is_prefill=depth == 0,
         limits=(2, MAX_BEAM_WIDTH),
         prefixes=prefixes,
         kv_len=kv_len,
         **inputs,
     )
-    if packed is None:
+    if segment is None:
         return None
     if depth == 0:
-        return _try_select_prefill(metadata, packed, token_start, final)
+        return _try_select_prefill(metadata, segment, token_start, final)
 
-    tiles_per_row = stats.shape[1]
+    tiles_per_row = tile_stats.shape[1]
     if (
         not 0 < tiles_per_row <= _MAX_TILES_PER_ROW
-        or logits.size(0) * max(c, tiles_per_row) >= 2**31
+        or logits.size(0) * max(codebook_size, tiles_per_row) >= 2**31
     ):
         return None
     # Use a rectangular grid for small, uniform batches. A device table
@@ -335,23 +351,23 @@ def _select_trie(
     if module is None:
         return None
 
-    blocks = module.capacity
+    grid_x_ctas = module.capacity
     cta_group_offsets = None
     if use_request_table:
-        cta_group_offsets = _cta_group_offsets(beam_widths, blocks)
+        cta_group_offsets = _cta_group_offsets(beam_widths, grid_x_ctas)
     else:
         # Surplus CTAs mostly wait at barriers unless a parent has many children.
-        blocks //= num_requests
+        grid_x_ctas //= num_requests
         if metadata.max_degree <= MAX_WINNERS:
-            blocks = min(blocks, max(_MIN_DECODE_CTAS, beam_widths[0]))
+            grid_x_ctas = min(grid_x_ctas, max(_MIN_DECODE_CTAS, beam_widths[0]))
     return _launch_trie(
         module,
-        blocks,
-        packed,
+        grid_x_ctas,
+        segment,
         metadata,
         token_start,
         final,
         cta_group_offsets,
-        stats=stats,
-        kv=inputs.get("req_to_token"),
+        tile_stats=tile_stats,
+        req_to_token=inputs.get("req_to_token"),
     )

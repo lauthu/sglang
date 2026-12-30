@@ -15,11 +15,11 @@ from sglang.kernels.arch import current_arch
 # radix pass, a queue slot and a barrier counter, all in int32 elements.
 MAX_INLINE_REQUESTS = 8
 THREADS_PER_CTA = 256
-RADIX_PASSES_PER_KEY = 6
+RADIX_PASSES_PER_64_BITS = 6
 RADIX_BINS = 1 << 11
 MAX_WINNERS = RADIX_BINS
-RADIX_STATE_INTS = 2 + RADIX_PASSES_PER_KEY * RADIX_BINS + 2
-RADIX_STATE_WORDS = RADIX_STATE_INTS // 2
+RADIX_STATE_I32_COUNT = 2 + RADIX_PASSES_PER_64_BITS * RADIX_BINS + 2
+RADIX_STATE_U64_COUNT = RADIX_STATE_I32_COUNT // 2
 
 # Serving preserves CUDA topk tie order for small widths. Direct trie
 # callers can still select widths down to two.
@@ -30,20 +30,24 @@ MAX_DECODE_CODES = 8192
 TRIE_DECODE_STEPS = ((1, False, 1), (2, True, 0))  # depth, final, KV length
 
 
-# Mirror workspace.cuh in 64-bit words. test_jit_workspace_layout checks
+# Mirror workspace.cuh in 64-bit elements. test_jit_workspace_layout checks
 # every C++ region against these allocations without a serving-time FFI call.
-def trie_workspace_words(num_requests, total_width, codes, max_degree, first):
-    """TrieWorkspaceLayout.total_words for one field-major launch."""
+def trie_workspace_size_u64(
+    num_requests, total_beam_width, codebook_size, max_degree, is_prefill
+):
+    """TrieWorkspaceLayout.workspace_size_u64 for one field-major launch."""
     winner_slots = num_requests * MAX_WINNERS
-    state_and_winners = num_requests * RADIX_STATE_WORDS + winner_slots
-    if first:
+    state_and_winners_u64 = num_requests * RADIX_STATE_U64_COUNT + winner_slots
+    if is_prefill:
         # One key per code and a pair of FP32 partials per possible CTA.
-        return state_and_winners + num_requests * (codes + THREADS_PER_CTA)
-    key_stride = min(codes, max_degree + 2)
-    candidate_slots = total_width * key_stride
-    # raw_winners follows raw immediately, including at odd uint32 indices.
-    raw_words = (candidate_slots + winner_slots + 1) // 2
-    return state_and_winners + candidate_slots + raw_words
+        return state_and_winners_u64 + num_requests * (codebook_size + THREADS_PER_CTA)
+    # Padding on the first ceil(beam_width / codebook_size) parents costs
+    # less than two extra slots per beam on average. Writes are compact.
+    candidate_slots_per_beam = min(codebook_size, max_degree + 2)
+    candidate_capacity = total_beam_width * candidate_slots_per_beam
+    # Round once after both uint32 arrays, even for odd candidate_capacity.
+    logit_keys_size_u64 = (candidate_capacity + winner_slots + 1) // 2
+    return state_and_winners_u64 + candidate_capacity + logit_keys_size_u64
 
 
 class CuteTrieSelection(msgspec.Struct):
@@ -100,13 +104,13 @@ def request_tensors(value, widths, device, dtype, tail=()):
     if isinstance(value, torch.Tensor):
         if not valid(value, device, dtype, (sum(widths), *tail)):
             return None
-        ptr = value.data_ptr()
-        addresses = [ptr]
+        address = value.data_ptr()
+        addresses = [address]
         if len(widths) > 1:
-            stride = value.stride(0) * value.element_size()
+            row_stride_bytes = value.stride(0) * value.element_size()
             for width in widths[:-1]:
-                ptr += width * stride
-                addresses.append(ptr)
+                address += width * row_stride_bytes
+                addresses.append(address)
         return RequestTensors((value,), addresses)
     if value is None or len(value) != len(widths):
         return None
@@ -174,18 +178,22 @@ class BeamSegment(msgspec.Struct, frozen=True):
 
     def outputs(self, *, prefix_width):
         """Reserve output and KV spans before launch."""
-        offsets, rows = self.offsets, self.row_offsets
-        w = offsets[-1]
-        old = new = None
+        offsets, row_offsets = self.offsets, self.row_offsets
+        total_beam_width = offsets[-1]
+        old_kv = new_kv = None
         if self.kv_len:
-            old = self.logits.new_empty((w, self.kv_len), dtype=torch.int32)
-            new = torch.empty_like(old)
-        tokens = self.logits.new_empty((w,), dtype=torch.int64)
+            old_kv = self.logits.new_empty(
+                (total_beam_width, self.kv_len), dtype=torch.int32
+            )
+            new_kv = torch.empty_like(old_kv)
+        tokens = self.logits.new_empty((total_beam_width,), dtype=torch.int64)
         parents = torch.empty_like(tokens)
-        scores = self.logits.new_empty((w,), dtype=torch.float32)
-        prefix = tokens.new_empty((w, prefix_width)) if prefix_width else None
+        scores = self.logits.new_empty((total_beam_width,), dtype=torch.float32)
+        prefix = (
+            tokens.new_empty((total_beam_width, prefix_width)) if prefix_width else None
+        )
         return CuteTrieSelection(
-            tokens, parents, scores, prefix, old, new, offsets, rows
+            tokens, parents, scores, prefix, old_kv, new_kv, offsets, row_offsets
         )
 
     def launch(self, module, blocks, *args, cta_group_offsets=None):
@@ -195,17 +203,19 @@ class BeamSegment(msgspec.Struct, frozen=True):
         table even for a small batch. Only allocation and upload can decline.
         """
         num_requests = len(self.offsets) - 1
-        records, request_table = self.records, None
+        request_records, request_table = self.records, None
         if cta_group_offsets is not None or num_requests > MAX_INLINE_REQUESTS:
             if cta_group_offsets is not None:
-                records.extend(cta_group_offsets)
+                request_records.extend(cta_group_offsets)
             try:
-                request_table = upload_records(records, self.logits.device)
+                request_table = upload_records(request_records, self.logits.device)
             except torch.cuda.OutOfMemoryError:
                 return False
-            records = []
+            request_records = []
         # A failed launch may already have modified KV. Propagate every error.
-        module.launch(self.logits, *args, num_requests, blocks, records, request_table)
+        module.launch(
+            self.logits, *args, num_requests, blocks, request_records, request_table
+        )
         return True
 
 
@@ -230,7 +240,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
         kv_rows: torch.Tensor | Sequence[torch.Tensor] | None = None,
         kv_starts: Sequence[int] | None = None,
         kv_len: int = 0,
-        first: bool,
+        is_prefill: bool,
         limits: tuple[int, int],
         prefixes: RequestTensors | None = None,
     ) -> BeamSegment | None:
@@ -241,7 +251,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
         low, high = limits
         if min(widths) < low or max(widths) > high:
             return None
-        if not first:
+        if not is_prefill:
             rows = self.logits.size(0)
             if tail_starts is None or len(tail_starts) != num_requests:
                 return None
@@ -249,48 +259,68 @@ class BeamProjection(msgspec.Struct, frozen=True):
                 return None
         elif tail_starts is not None:
             return None
-        priors = request_tensors(
-            cum_logprobs, [1] * num_requests if first else widths, device, torch.float32
+        parent_scores = request_tensors(
+            cum_logprobs,
+            [1] * num_requests if is_prefill else widths,
+            device,
+            torch.float32,
         )
-        if priors is None:
+        if parent_scores is None:
             return None
 
-        records = []
-        indices = None
+        request_records = []
+        kv_views = None
         if kv_len:
-            indices = kv_remap_rows(
+            kv_views = kv_remap_rows(
                 req_to_token, kv_rows, kv_starts, kv_len, widths, device
             )
-            if indices is None:
+            if kv_views is None:
                 return None
         elif any(t is not None for t in (req_to_token, kv_rows, kv_starts)):
             return None
 
         offsets = [0]
-        for i, width in enumerate(widths):
+        for i, beam_width in enumerate(widths):
             if not 0 <= leader_rows[i] < self.leaders:
                 return None
-            tail = self.leaders
-            if not first:
-                if not 0 <= tail_starts[i] <= rows - self.leaders - (width - 1):
+            tail_start_row = self.leaders
+            if not is_prefill:
+                if not 0 <= tail_starts[i] <= rows - self.leaders - (beam_width - 1):
                     return None
-                tail += tail_starts[i]
-            rows_ptr = indices.addresses[i] if indices else 0  # int64[width] or null
-            prior = priors.addresses[i]  # float32[1 if first else width]
-            leader = leader_rows[i]
+                tail_start_row += tail_starts[i]
+            kv_rows_ptr = kv_views.addresses[i] if kv_views else 0  # D1 only
+            parent_scores_ptr = parent_scores.addresses[i]  # float32[1 or beam_width]
+            leader_row = leader_rows[i]
             # Emit each request once, in the field order of beam/params.cuh.
-            if first:
-                records.extend((prior, leader, width, offsets[-1]))
-            else:
-                start = kv_starts[i] if indices else 0
-                prefix = prefixes.addresses[i]  # int64[width, depth]
-                records.extend(
-                    (prefix, prior, rows_ptr, width, leader, tail, start, offsets[-1])
+            if is_prefill:
+                request_records.extend(
+                    (parent_scores_ptr, leader_row, beam_width, offsets[-1])
                 )
-            offsets.append(offsets[-1] + width)
-        row_offsets = list(range(num_requests + 1)) if first else offsets
+            else:
+                kv_start = kv_starts[i] if kv_views else 0
+                prefix_codes_ptr = prefixes.addresses[i]  # int64[beam_width, depth]
+                request_records.extend(
+                    (
+                        prefix_codes_ptr,
+                        parent_scores_ptr,
+                        kv_rows_ptr,
+                        beam_width,
+                        leader_row,
+                        tail_start_row,
+                        kv_start,
+                        offsets[-1],
+                    )
+                )
+            offsets.append(offsets[-1] + beam_width)
+        row_offsets = list(range(num_requests + 1)) if is_prefill else offsets
         return BeamSegment(
-            self.logits, records, offsets, row_offsets, priors, indices, kv_len
+            self.logits,
+            request_records,
+            offsets,
+            row_offsets,
+            parent_scores,
+            kv_views,
+            kv_len,
         )
 
     @classmethod
@@ -347,20 +377,23 @@ class KernelVariants:
         self.modules = {}
 
     def __call__(self, device, *spec, use_request_table=False, prepared_only=False):
-        key = device, *spec, use_request_table
-        if prepared_only or key in self.modules:
-            return self.modules.get(key)
+        cache_key = device, *spec, use_request_table
+        if prepared_only or cache_key in self.modules:
+            return self.modules.get(cache_key)
         if torch.cuda.is_current_stream_capturing():
             return None
 
         try:
-            self.modules[key] = self.build(device, *spec, use_request_table)
+            self.modules[cache_key] = self.build(device, *spec, use_request_table)
         except (ImportError, OSError, RuntimeError):
             logging.getLogger(__name__).warning(
-                "Cannot prepare %s for %s", self.build.__name__, key, exc_info=True
+                "Cannot prepare %s for %s",
+                self.build.__name__,
+                cache_key,
+                exc_info=True,
             )
-            self.modules[key] = None
-        return self.modules[key]
+            self.modules[cache_key] = None
+        return self.modules[cache_key]
 
     def prepare(self, device, *spec, allow_table_only=False):
         if device is None or torch.cuda.is_current_stream_capturing():

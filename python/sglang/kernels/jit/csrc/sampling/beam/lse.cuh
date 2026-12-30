@@ -31,19 +31,19 @@ SGL_DEVICE float log_fast(float x) {
 }
 
 // All threads participate. The first barrier publishes one float per warp
-// in shared warp[WARPS_PER_CTA], indexed by warp ID. The final barrier
+// in shared warp_scratch[WARPS_PER_CTA], indexed by warp ID. The final barrier
 // lets the caller reuse that storage immediately.
 template <bool Add>
-SGL_DEVICE float block_reduce(float x, float* warp) {
-  const int t = threadIdx.x;
+SGL_DEVICE float block_reduce(float x, float* warp_scratch) {
+  const int tid = threadIdx.x;
 #pragma unroll
   for (int step = 16; step; step >>= 1) {
     const float y = __shfl_xor_sync(0xffffffff, x, step);
     x = Add ? __fadd_rn(x, y) : max_nan(x, y);
   }
-  if (t % 32 == 0) warp[t / 32] = x;
+  if (tid % 32 == 0) warp_scratch[tid / 32] = x;
   __syncthreads();
-  x = warp[t % WARPS_PER_CTA];
+  x = warp_scratch[tid % WARPS_PER_CTA];
 #pragma unroll
   for (int step = WARPS_PER_CTA / 2; step; step >>= 1) {
     const float y = __shfl_xor_sync(0xffffffff, x, step);
@@ -55,57 +55,59 @@ SGL_DEVICE float block_reduce(float x, float* warp) {
 
 // Each K1 pair holds (peak, sum(exp(logit - peak))). Rescale both sums
 // to the higher peak before combining them in the reference operand order.
-SGL_DEVICE float2 merge_pair(float2 a, float2 b) {
-  const float m = fmaxf(a.x, b.x);
-  const float scale = m == -CUDART_INF_F ? 0.f : m;
+SGL_DEVICE float2 merge_pair(float2 accumulated, float2 incoming) {
+  const float merged_peak = fmaxf(accumulated.x, incoming.x);
+  const float shift = merged_peak == -CUDART_INF_F ? 0.f : merged_peak;
   // Round the incoming mass before fusing the accumulated product.
-  const float x = exp_fast(__fsub_rn(a.x, scale));
-  const float y = exp_fast(__fsub_rn(b.x, scale));
-  return {m, __fmaf_rn(a.y, x, __fmul_rn(b.y, y))};
+  const float accumulated_scale = exp_fast(__fsub_rn(accumulated.x, shift));
+  const float incoming_scale = exp_fast(__fsub_rn(incoming.x, shift));
+  return {merged_peak, __fmaf_rn(accumulated.y, accumulated_scale, __fmul_rn(incoming.y, incoming_scale))};
 }
 
 template <int Width>
-SGL_DEVICE float2 butterfly(float2 v) {
+SGL_DEVICE float2 butterfly(float2 lse_pair) {
 #pragma unroll
   for (int step = 1; step < Width; step *= 2)
-    v = merge_pair(v, {__shfl_xor_sync(0xffffffff, v.x, step), __shfl_xor_sync(0xffffffff, v.y, step)});
-  return v;
+    lse_pair = merge_pair(
+        lse_pair, {__shfl_xor_sync(0xffffffff, lse_pair.x, step), __shfl_xor_sync(0xffffffff, lse_pair.y, step)});
+  return lse_pair;
 }
 
 // Keep the 256-thread tile assignment and warp butterfly identical for
 // standalone merge, single-row decode and multi-row decode.
-// Global stats[tiles] is one read-only row of K1 float2 pairs in tile order.
-SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ stats, int tiles) {
-  float2 v{-CUDART_INF_F, 0.f};
-  for (int i = threadIdx.x; i < tiles; i += THREADS_PER_CTA)
-    v = merge_pair(v, stats[i]);
-  return butterfly<32>(v);
+// Global tile_stats[tiles_per_row] holds one row of K1 float2 pairs in tile order.
+SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ tile_stats, int tiles_per_row) {
+  float2 lse_pair{-CUDART_INF_F, 0.f};
+  for (int i = threadIdx.x; i < tiles_per_row; i += THREADS_PER_CTA)
+    lse_pair = merge_pair(lse_pair, tile_stats[i]);
+  return butterfly<32>(lse_pair);
 }
 
 // Both the standalone merge and D1/D2 consume the same packed K1 partials.
-// Global stats[tiles] holds one row. Shared warp[WARPS_PER_CTA, 2] stores
+// Global tile_stats holds one row. Shared warp_scratch[WARPS_PER_CTA, 2] stores
 // consecutive FP32 (peak, shifted sum) pairs at stride two per warp.
 // Warp zero merges the warp leaders' pairs and broadcasts (peak, log mass)
-// through warp[0:2]. All threads must read it before the next row.
-SGL_DEVICE float2 reduce_row(const float2* __restrict__ stats, int tiles, float* warp) {
-  const int t = threadIdx.x;
-  float2 v = row_warp_partial(stats, tiles);
-  if (t % 32 == 0) {
-    warp[2 * (t / 32)] = v.x;
-    warp[2 * (t / 32) + 1] = v.y;
+// through warp_scratch[0:2]. All threads must read it before the next row.
+SGL_DEVICE float2 reduce_row(const float2* __restrict__ tile_stats, int tiles_per_row, float* warp_scratch) {
+  const int tid = threadIdx.x;
+  float2 row_stats = row_warp_partial(tile_stats, tiles_per_row);
+  if (tid % 32 == 0) {
+    warp_scratch[2 * (tid / 32)] = row_stats.x;
+    warp_scratch[2 * (tid / 32) + 1] = row_stats.y;
   }
   __syncthreads();
-  if (t < 32) {
-    v = t < WARPS_PER_CTA ? float2{warp[2 * t], warp[2 * t + 1]} : float2{-CUDART_INF_F, 0.f};
-    v = butterfly<WARPS_PER_CTA>(v);
-    if (t == 0) {
-      warp[0] = v.x;
-      warp[1] = v.x == -CUDART_INF_F ? 0.f : log_fast(v.y);
+  if (tid < 32) {
+    row_stats =
+        tid < WARPS_PER_CTA ? float2{warp_scratch[2 * tid], warp_scratch[2 * tid + 1]} : float2{-CUDART_INF_F, 0.f};
+    row_stats = butterfly<WARPS_PER_CTA>(row_stats);
+    if (tid == 0) {
+      warp_scratch[0] = row_stats.x;
+      warp_scratch[1] = row_stats.x == -CUDART_INF_F ? 0.f : log_fast(row_stats.y);
     }
   }
   __syncthreads();
-  v = {warp[0], warp[1]};
+  row_stats = {warp_scratch[0], warp_scratch[1]};
   __syncthreads();
-  return v;
+  return row_stats;
 }
 }  // namespace sglang::beam

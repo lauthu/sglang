@@ -12,107 +12,108 @@ constexpr int THREADS_PER_CTA = 256;
 constexpr int WARPS_PER_CTA = THREADS_PER_CTA / 32;
 
 // Each 32-bit half of a packed key consumes three radix digits (11, 11, 10 bits).
-constexpr int RADIX_PASSES_PER_WORD = 3;
-constexpr int RADIX_PASSES_PER_KEY = 2 * RADIX_PASSES_PER_WORD;
-constexpr int RADIX_DIGIT_BITS = (32 + RADIX_PASSES_PER_WORD - 1) / RADIX_PASSES_PER_WORD;
+constexpr int RADIX_PASSES_PER_32_BITS = 3;
+constexpr int RADIX_PASSES_PER_64_BITS = 2 * RADIX_PASSES_PER_32_BITS;
+constexpr int RADIX_DIGIT_BITS = (32 + RADIX_PASSES_PER_32_BITS - 1) / RADIX_PASSES_PER_32_BITS;
 constexpr int RADIX_BINS = 1 << RADIX_DIGIT_BITS;
 constexpr int MAX_WINNERS = RADIX_BINS;  // The parent tie-break pass needs one bin per parent.
 
 // CTA-local int32 scratch starts with one sum per warp.
 constexpr int AUX_CUTOFF_DIGIT = WARPS_PER_CTA;
-constexpr int AUX_REMAINING_NEED = AUX_CUTOFF_DIGIT + 1;
-constexpr int AUX_CUTOFF_COUNT = AUX_REMAINING_NEED + 1;
-constexpr int CTA_AUX_INTS = AUX_CUTOFF_COUNT + 1;
+constexpr int AUX_REMAINING_K = AUX_CUTOFF_DIGIT + 1;
+constexpr int AUX_CUTOFF_BIN_COUNT = AUX_REMAINING_K + 1;
+constexpr int CTA_AUX_I32_COUNT = AUX_CUTOFF_BIN_COUNT + 1;
 
 // Global state for one request and selection round, in int32 elements.
 // | candidates | winners | histograms[passes][bins] | queue | arrivals |
 // The first two slots count compacted candidates and reserved winner slots.
-// Each pass owns RADIX_BINS entries. Raw tie breaks may recycle a histogram
+// Each pass owns RADIX_BINS entries. Logit tie breaks may recycle a histogram
 // after clearing it and synchronizing the request. The grid shares only
 // request zero's queue counter. Arrivals accumulate until this round ends.
 constexpr int STATE_CANDIDATE_COUNT = 0;
 constexpr int STATE_WINNER_COUNT = STATE_CANDIDATE_COUNT + 1;
 constexpr int STATE_HISTOGRAMS = STATE_WINNER_COUNT + 1;
-constexpr int STATE_NEXT_REQUEST = STATE_HISTOGRAMS + RADIX_PASSES_PER_KEY * RADIX_BINS;
+constexpr int STATE_NEXT_REQUEST = STATE_HISTOGRAMS + RADIX_PASSES_PER_64_BITS * RADIX_BINS;
 constexpr int STATE_BARRIER_ARRIVALS = STATE_NEXT_REQUEST + 1;
-constexpr int RADIX_STATE_INTS = STATE_BARRIER_ARRIVALS + 1;
-static_assert(RADIX_STATE_INTS % 2 == 0);
-constexpr int RADIX_STATE_WORDS = RADIX_STATE_INTS / 2;
+constexpr int RADIX_STATE_I32_COUNT = STATE_BARRIER_ARRIVALS + 1;
+static_assert(RADIX_STATE_I32_COUNT % 2 == 0);
+constexpr int RADIX_STATE_U64_COUNT = RADIX_STATE_I32_COUNT / 2;
 
 // Python allocates one contiguous int64 scratch tensor per launch. The views
 // below borrow global memory until the kernel completes on the launch stream.
 // Inputs (logits and K1 stats), packed outputs and KV snapshots live separately.
-// All *_offset and total_words values count 64-bit words from the view's base.
-// Pointer arithmetic after a cast counts elements of the pointed-to type.
+// All layout offsets and workspace_size_u64 count uint64_t elements.
+// After a cast, pointer increments count elements of the new type.
 // Views are contiguous, row-major and non-null unless marked otherwise.
 
-// Trie partitions the launch by field. R = num_requests, W = total_width,
-// M = MAX_WINNERS, K = candidate_slots. The host computes the layout once.
+// R = num_requests, W = total_beam_width, M = MAX_WINNERS, K = candidate_capacity.
+// Each request owns one state row and one unsorted winner row.
 //
-// D0     | state | winners | keys | [partial_max | partial_sum] per request |
-// D1/D2  | state | winners | keys | raw | raw_winners | optional 32-bit pad |
+// D0     | selection_state | winner_keys | candidate_keys | lse_partials |
+// D1/D2  | selection_state | winner_keys | candidate_keys | candidate_logit_keys | winner_logit_keys | pad? |
 //
-// Each request owns one state row and one winner row. D0 has K = R * codes.
-// Its two partial arrays each have THREADS_PER_CTA slots indexed by blockIdx.x.
-// Decode has K = W * key_stride, with the same candidate index in keys and
-// raw. Only round the combined raw arrays, so raw_winners can start mid-word.
+// D0 reserves K = R * codebook_size. Decode reserves K = W * candidate_slots_per_beam.
+// The two uint32_t logit key arrays share one final rounding to 64 bits.
+// winner_logit_keys may start in the upper half of a uint64_t.
 struct TrieWorkspaceView {
-  int32_t* state;         // [R, RADIX_STATE_INTS]
-  uint64_t* winners;      // [R, M] high 32 bits score key, low 32 bits inverted flat ID
-  uint64_t* keys;         // [K] D0 row per request, decode span per request
-  float* partial;         // [R, 2, THREADS_PER_CTA] D0 only, else null
-  uint32_t* raw;          // [K] sortable raw logits on decode, else null
-  uint32_t* raw_winners;  // [R, M] decode only, else null
+  int32_t* selection_state;        // [R, RADIX_STATE_I32_COUNT]
+  uint64_t* winner_keys;           // [R, M] cutoff survivors awaiting exact ranking
+  uint64_t* candidate_keys;        // [K] packed keys, compacted per request on decode
+  float* lse_partials;             // [R, 2, THREADS_PER_CTA] D0 only, else null
+  uint32_t* candidate_logit_keys;  // [K] sortable logit bits on decode, else null
+  uint32_t* winner_logit_keys;     // [R, M] decode only, else null
 };
 
 struct TrieWorkspaceLayout {
-  int32_t key_stride;  // Decode slots per beam, including the padding allowance.
-  int64_t candidate_slots;
-  int64_t winners_offset, keys_offset;
-  int64_t partial_offset, raw_offset;  // The unused region has offset zero.
-  int64_t total_words;
+  // For a request of beam_width B and codebook_size C, each parent has at most max_degree children.
+  // The first ceil(B / C) parents can pad up to min(B, C) slots each,
+  // adding fewer than 2 * B slots. atomicAdd assigns compact spans with variable offsets.
+  int32_t candidate_slots_per_beam;  // Amortized capacity per beam.
+  // Reserved slots across requests. Each request tracks its live candidate_count.
+  int64_t candidate_capacity;
+  int64_t winner_keys_offset_u64, candidate_keys_offset_u64;
+  int64_t lse_partials_offset_u64, logit_keys_offset_u64;  // The unused region has offset zero.
+  int64_t workspace_size_u64;
 
-  constexpr TrieWorkspaceLayout(int64_t num_requests, int64_t total_width, int32_t codes, int32_t degree, bool first)
-      : key_stride(first || codes < degree + 2 ? codes : degree + 2),
-        candidate_slots((first ? num_requests : total_width) * key_stride),
-        winners_offset(num_requests * RADIX_STATE_WORDS),
-        keys_offset(winners_offset + num_requests * MAX_WINNERS),
-        partial_offset(first ? keys_offset + candidate_slots : 0),
-        raw_offset(first ? 0 : keys_offset + candidate_slots),
-        total_words(
-            first ? partial_offset + num_requests * THREADS_PER_CTA
-                  : raw_offset + (candidate_slots + num_requests * MAX_WINNERS + 1) / 2) {}
+  constexpr TrieWorkspaceLayout(
+      int64_t num_requests, int64_t total_beam_width, int32_t codebook_size, int32_t max_degree, bool is_prefill)
+      : candidate_slots_per_beam(is_prefill || codebook_size < max_degree + 2 ? codebook_size : max_degree + 2),
+        candidate_capacity((is_prefill ? num_requests : total_beam_width) * candidate_slots_per_beam),
+        winner_keys_offset_u64(num_requests * RADIX_STATE_U64_COUNT),
+        candidate_keys_offset_u64(winner_keys_offset_u64 + num_requests * MAX_WINNERS),
+        lse_partials_offset_u64(is_prefill ? candidate_keys_offset_u64 + candidate_capacity : 0),
+        logit_keys_offset_u64(is_prefill ? 0 : candidate_keys_offset_u64 + candidate_capacity),
+        workspace_size_u64(
+            is_prefill ? lse_partials_offset_u64 + num_requests * THREADS_PER_CTA
+                       : logit_keys_offset_u64 + (candidate_capacity + num_requests * MAX_WINNERS + 1) / 2) {}
 
-  // base [total_words] spans the entire launch. Only bind the active tail.
+  // base[workspace_size_u64] spans the launch. Bind only the active tail.
   TrieWorkspaceView view(uint64_t* base) const {
     TrieWorkspaceView ws;
-    ws.state = reinterpret_cast<int32_t*>(base);
-    ws.winners = base + winners_offset;
-    ws.keys = base + keys_offset;
-    ws.partial = partial_offset ? reinterpret_cast<float*>(base + partial_offset) : nullptr;
-    ws.raw = raw_offset ? reinterpret_cast<uint32_t*>(base + raw_offset) : nullptr;
-    ws.raw_winners = ws.raw ? ws.raw + candidate_slots : nullptr;
+    ws.selection_state = reinterpret_cast<int32_t*>(base);
+    ws.winner_keys = base + winner_keys_offset_u64;
+    ws.candidate_keys = base + candidate_keys_offset_u64;
+    ws.lse_partials = lse_partials_offset_u64 ? reinterpret_cast<float*>(base + lse_partials_offset_u64) : nullptr;
+    ws.candidate_logit_keys =
+        logit_keys_offset_u64 ? reinterpret_cast<uint32_t*>(base + logit_keys_offset_u64) : nullptr;
+    ws.winner_logit_keys = ws.candidate_logit_keys ? ws.candidate_logit_keys + candidate_capacity : nullptr;
     return ws;
   }
 };
 
-// Static shared memory per Trie CTA, in declaration order. The union occupies
-// max(sizeof(hist), sizeof(order)) bytes. The tail adds 2 * WARPS_PER_CTA floats
-// and CTA_AUX_INTS + 1 int32s.
-// | hist / order | warp | aux | base |
-// D0 and decode with a request table reuse hist as order after the cutoff
-// barrier. Inline single-row decode shares the kernel but leaves order unused.
-// Multi-row partials and the persistent queue broadcast stay local to their
-// specializations in trie.cuh. Neither extends the common allocation.
+// Static shared memory per CTA. D0 and table-based decode reuse the histogram
+// for winner keys after the cutoff barrier. Inline single-row decode leaves
+// the cache unused. Multi-row reductions and the queue broadcast have separate
+// storage in trie.cuh.
 template <bool CacheWinners>
 struct TrieSharedStorage {
   union {
-    int32_t hist[RADIX_BINS];                        // [RADIX_BINS] per-pass histogram
-    uint64_t order[CacheWinners ? MAX_WINNERS : 1];  // [MAX_WINNERS] rank cache when enabled, unused otherwise
+    int32_t cta_histogram[RADIX_BINS];                            // [RADIX_BINS] per-pass histogram
+    uint64_t cached_winner_keys[CacheWinners ? MAX_WINNERS : 1];  // Cache for exact ranking
   };
-  float warp[2 * WARPS_PER_CTA];  // [WARPS_PER_CTA, 2] decode pairs, D0 uses the first WARPS_PER_CTA scalars
-  int32_t aux[CTA_AUX_INTS];      // [CTA_AUX_INTS] warp sums and cutoff fields
-  int32_t base;                   // D0 padding code or decode candidate reservation
+  float warp_scratch[2 * WARPS_PER_CTA];    // [WARPS_PER_CTA, 2] decode pairs, D0 uses the first WARPS_PER_CTA scalars
+  int32_t scan_scratch[CTA_AUX_I32_COUNT];  // Warp sums and cutoff fields
+  int32_t padding_code_or_offset;           // D0 padding code or decode write offset in candidate slots.
 };
 
 }  // namespace sglang::beam

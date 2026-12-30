@@ -11,202 +11,222 @@
 namespace sglang::beam {
 
 // D0 ranks raw logits before subtracting the full-vocabulary normalizer.
-// Eight lanes share a key, so one CTA can emit 32 winners. Copy global
-// winners[kept] into the CTA's order[Limit] and zero-fill the unused tail.
-// order aliases the now-dead histogram. All threads stage it before ranking.
+// Eight lanes rank one key, so a CTA can emit 32 winners. Stage all retained
+// keys in shared memory, reusing the histogram and zero-filling the unused tail.
 template <int Limit>
-SGL_DEVICE void rank_root(const uint64_t* winners, int32_t kept, uint64_t* order, uint64_t& mine, int32_t& rank) {
+SGL_DEVICE void rank_root(
+    const uint64_t* winner_keys,
+    int32_t retained_count,
+    uint64_t* cached_winner_keys,
+    uint64_t& winner_key,
+    int32_t& rank) {
   static_assert(Limit % THREADS_PER_CTA == 0 && THREADS_PER_CTA == 256);
-  const int32_t t = threadIdx.x;
-  constexpr int lanes = 8;
-  const int32_t begin = blockIdx.x * (THREADS_PER_CTA / lanes);
-  if (begin >= kept) return;
+  const int32_t tid = threadIdx.x;
+  constexpr int lanes_per_winner = 8;
+  const int32_t first_winner = blockIdx.x * (THREADS_PER_CTA / lanes_per_winner);
+  if (first_winner >= retained_count) return;
 #pragma unroll
   for (int j = 0; j < Limit; j += THREADS_PER_CTA) {
-    const int32_t i = t + j;
-    order[i] = i < kept ? winners[i] : 0;
+    const int32_t i = tid + j;
+    cached_winner_keys[i] = i < retained_count ? winner_keys[i] : 0;
   }
   __syncthreads();
 
-  const int32_t i = begin + t / lanes;
-  mine = order[i];
-  const int32_t lane = device::get_lane_id<lanes>();
-  int32_t greater = 0;
+  const int32_t i = first_winner + tid / lanes_per_winner;
+  winner_key = cached_winner_keys[i];
+  const int32_t lane = device::get_lane_id<lanes_per_winner>();
+  int32_t num_ahead = 0;
 #pragma unroll 4
-  for (int j = 0; j < Limit; j += lanes) {
-    greater += order[j + lane] > mine;
+  for (int j = 0; j < Limit; j += lanes_per_winner) {
+    num_ahead += cached_winner_keys[j + lane] > winner_key;
   }
-  greater = device::warp::reduce_sum<lanes>(greater);
-  if (lane == 0 && i < kept) rank = greater;
+  num_ahead = device::warp::reduce_sum<lanes_per_winner>(num_ahead);
+  if (lane == 0 && i < retained_count) rank = num_ahead;
 }
 
 // Target five CTAs per SM for D0 and four for decode. The launcher checks actual residency.
 __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_constant__ TriePrefillParams p) {
   __shared__ TrieSharedStorage<true> s;
   const int32_t request_idx = blockIdx.y;
-  const int32_t bx = blockIdx.x;
-  const int32_t blocks = gridDim.x;
-  const int32_t t = threadIdx.x;
-  const int32_t first = bx * THREADS_PER_CTA + t;
-  const int32_t stride = blocks * THREADS_PER_CTA;
+  const int32_t cta = blockIdx.x;
+  const int32_t ctas_per_request = gridDim.x;
+  const int32_t tid = threadIdx.x;
+  const int32_t thread_offset = cta * THREADS_PER_CTA + tid;
+  const int32_t thread_stride = ctas_per_request * THREADS_PER_CTA;
   const auto& req = p.request(request_idx);
-  const int32_t width = static_cast<int32_t>(req.width);
-  const int32_t target = min(width, p.codebook_size);
-  const int32_t n = max(target, p.max_degree);
+  const int32_t beam_width = static_cast<int32_t>(req.beam_width);
+  const int32_t top_k = min(beam_width, p.codebook_size);
+  const int32_t candidate_count = max(top_k, p.max_degree);
   // Current request's contiguous global slices. Each CTA writes one column
-  // of partial[2, THREADS_PER_CTA], first the maximum, then the shifted sum.
-  const float* row = p.logits + req.leader * p.vocab_size;  // [vocab_size]
-  auto* state = p.state + request_idx * RADIX_STATE_INTS;   // [RADIX_STATE_INTS]
-  auto* keys = p.keys + request_idx * p.codebook_size;      // [codebook_size]
-  auto* winners = p.winners + request_idx * MAX_WINNERS;    // [MAX_WINNERS]
-  auto* partial = p.partial + request_idx * (2 * THREADS_PER_CTA);
-  const uint32_t neg = sortable(-CUDART_INF_F);
+  // of lse_partials[2, THREADS_PER_CTA], first the maximum, then the shifted sum.
+  const float* row_logits = p.logits + req.leader_row * p.vocab_size;               // [vocab_size]
+  auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
+  auto* candidate_keys = p.candidate_keys + request_idx * p.codebook_size;          // [codebook_size]
+  auto* winner_keys = p.winner_keys + request_idx * MAX_WINNERS;                    // [MAX_WINNERS]
+  auto* lse_partials = p.lse_partials + request_idx * (2 * THREADS_PER_CTA);
+  const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
 
-  if (n > MAX_WINNERS) {
-    for (int32_t i = first; i < RADIX_STATE_INTS; i += stride)
-      state[i] = 0;
-    reset_hist(s.hist);
-  } else if (first == 0) {
-    state[STATE_BARRIER_ARRIVALS] = 0;
+  if (candidate_count > MAX_WINNERS) {
+    for (int32_t i = thread_offset; i < RADIX_STATE_I32_COUNT; i += thread_stride)
+      selection_state[i] = 0;
+    reset_histogram(s.cta_histogram);
+  } else if (thread_offset == 0) {
+    selection_state[STATE_BARRIER_ARRIVALS] = 0;
   }
-  for (int32_t i = first; i < n; i += stride) {
-    const int32_t code = p.children[i];
-    const uint32_t key = i < p.max_degree ? sortable(row[p.token_start + code]) : neg;
-    if (n <= MAX_WINNERS) {
-      winners[i] = pack(key, code);
+  for (int32_t i = thread_offset; i < candidate_count; i += thread_stride) {
+    const int32_t child_code = p.children[i];
+    const uint32_t logit_key = i < p.max_degree ? sortable(row_logits[p.token_start + child_code]) : neg_inf_key;
+    if (candidate_count <= MAX_WINNERS) {
+      winner_keys[i] = pack_candidate_key(logit_key, child_code);
     } else {
-      keys[i] = pack(key, code);
-      add_hist(s.hist, first_digit(key));
+      candidate_keys[i] = pack_candidate_key(logit_key, child_code);
+      count_digit(s.cta_histogram, first_digit(logit_key));
     }
   }
 
   // Piggyback the two full-row reductions on the initialization and radix barriers.
   float peak = -CUDART_INF_F;
-  for (int32_t i = first; i < p.vocab_size; i += stride)
-    peak = max_nan(peak, row[i]);
-  peak = block_reduce<false>(peak, s.warp);
-  if (t == 0) {
-    partial[bx] = peak;
-    s.base = -1;
+  for (int32_t i = thread_offset; i < p.vocab_size; i += thread_stride)
+    peak = max_nan(peak, row_logits[i]);
+  peak = block_reduce<false>(peak, s.warp_scratch);
+  if (tid == 0) {
+    lse_partials[cta] = peak;
+    s.padding_code_or_offset = -1;
   }
-  int32_t phase = segment_sync(state, 0);
-  float shift = block_reduce<false>(t < blocks ? partial[t] : -CUDART_INF_F, s.warp);
-  if (isinf(shift)) shift = 0.f;
-  float subtotal = 0.f;
-  for (int32_t i = first; i < p.vocab_size; i += stride) {
-    subtotal = __fadd_rn(subtotal, expf(__fsub_rn(row[i], shift)));
+  int32_t phase = segment_sync(selection_state, 0);
+  float row_max = block_reduce<false>(tid < ctas_per_request ? lse_partials[tid] : -CUDART_INF_F, s.warp_scratch);
+  if (isinf(row_max)) row_max = 0.f;
+  float cta_exp_sum = 0.f;
+  for (int32_t i = thread_offset; i < p.vocab_size; i += thread_stride) {
+    cta_exp_sum = __fadd_rn(cta_exp_sum, expf(__fsub_rn(row_logits[i], row_max)));
   }
-  subtotal = block_reduce<true>(subtotal, s.warp);
-  if (t == 0) partial[THREADS_PER_CTA + bx] = subtotal;
-  int32_t kept = n;
-  if (n > MAX_WINNERS) {
-    kept = select_topk<false, 1>(state, winners, keys, nullptr, nullptr, s.hist, s.aux, n, target, phase);
+  cta_exp_sum = block_reduce<true>(cta_exp_sum, s.warp_scratch);
+  if (tid == 0) lse_partials[THREADS_PER_CTA + cta] = cta_exp_sum;
+  int32_t retained_count = candidate_count;
+  if (candidate_count > MAX_WINNERS) {
+    retained_count = select_topk<false, 1>(
+        selection_state,
+        winner_keys,
+        candidate_keys,
+        nullptr,
+        nullptr,
+        s.cta_histogram,
+        s.scan_scratch,
+        candidate_count,
+        top_k,
+        phase);
   } else {
-    segment_sync(state, phase);
+    segment_sync(selection_state, phase);
   }
 
-  const float total = block_reduce<true>(t < blocks ? partial[THREADS_PER_CTA + t] : 0.f, s.warp);
-  if (t == 0) s.warp[0] = __fadd_rn(logf(total), shift);
+  const float row_exp_sum =
+      block_reduce<true>(tid < ctas_per_request ? lse_partials[THREADS_PER_CTA + tid] : 0.f, s.warp_scratch);
+  if (tid == 0) s.warp_scratch[0] = __fadd_rn(logf(row_exp_sum), row_max);
   __syncthreads();
 
   int32_t rank = -1;
-  uint64_t mine = 0;
-  if (kept <= THREADS_PER_CTA) {
-    rank_root<THREADS_PER_CTA>(winners, kept, s.order, mine, rank);
+  uint64_t winner_key = 0;
+  if (retained_count <= THREADS_PER_CTA) {
+    rank_root<THREADS_PER_CTA>(winner_keys, retained_count, s.cached_winner_keys, winner_key, rank);
   } else {
-    rank_root<MAX_WINNERS>(winners, kept, s.order, mine, rank);
+    rank_root<MAX_WINNERS>(winner_keys, retained_count, s.cached_winner_keys, winner_key, rank);
   }
-  auto write = [&](int32_t dst, int32_t code, float score) {
-    p.tokens[dst] = p.token_start + code;
-    p.parents[dst] = 0;
-    p.scores[dst] = score;
-    if (p.out_prefix) p.out_prefix[dst] = code;
+  auto write_output = [&](int32_t output_idx, int32_t child_code, float cumulative_score) {
+    p.tokens[output_idx] = p.token_start + child_code;
+    p.parents[output_idx] = 0;
+    p.scores[output_idx] = cumulative_score;
+    if (p.out_prefix) p.out_prefix[output_idx] = child_code;
   };
-  const int32_t offset = static_cast<int32_t>(req.offset);
-  if (rank >= 0 && rank < target) {
-    const uint32_t key = static_cast<uint32_t>(mine >> 32);
-    int32_t code = static_cast<int32_t>(~static_cast<uint32_t>(mine));
-    const float prior = req.prior[0];
-    float score = -CUDART_INF_F;
-    if (prior != -CUDART_INF_F && key != neg) score = __fadd_rn(prior, __fsub_rn(decode(key), s.warp[0]));
+  const int32_t output_offset = static_cast<int32_t>(req.output_offset);
+  if (rank >= 0 && rank < top_k) {
+    const uint32_t logit_key = static_cast<uint32_t>(winner_key >> 32);
+    int32_t child_code = static_cast<int32_t>(~static_cast<uint32_t>(winner_key));
+    const float parent_score = req.parent_scores[0];
+    float cumulative_score = -CUDART_INF_F;
+    if (parent_score != -CUDART_INF_F && logit_key != neg_inf_key)
+      cumulative_score = __fadd_rn(parent_score, __fsub_rn(decode_sortable(logit_key), s.warp_scratch[0]));
     // A dead parent retains a legal child. A padding slot uses the first child.
-    if (key == neg && (prior != -CUDART_INF_F || !p.mask[code])) code = p.children[0];
-    write(offset + rank, code, score);
-    if (rank == 0) s.base = code;
+    if (logit_key == neg_inf_key && (parent_score != -CUDART_INF_F || !p.mask[child_code])) child_code = p.children[0];
+    write_output(output_offset + rank, child_code, cumulative_score);
+    if (rank == 0) s.padding_code_or_offset = child_code;
   }
-  if (target < width) {
+  if (top_k < beam_width) {
     // Only the block that found rank zero pads the excess beam slots.
     __syncthreads();
-    if (s.base >= 0) {
-      for (int32_t i = target + t; i < width; i += THREADS_PER_CTA)
-        write(offset + i, s.base, -CUDART_INF_F);
+    if (s.padding_code_or_offset >= 0) {
+      for (int32_t i = top_k + tid; i < beam_width; i += THREADS_PER_CTA)
+        write_output(output_offset + i, s.padding_code_or_offset, -CUDART_INF_F);
     }
   }
 }
 
-// prefix[width, Final ? 2 : 1] is request-local. Only sparse D2 reads
-// rank[ceil(c*c/32), 2] from the shared global index. Dense calls pass null.
+// prefix_codes[beam_width, Final ? 2 : 1] is request-local. Only sparse D2
+// uses the shared rank and bitmap index to map a prefix to a child-list row.
 template <bool Final, bool Sparse>
-SGL_DEVICE int32_t trie_parent(const int64_t* prefix, int32_t row, int32_t c, const int32_t* rank) {
-  if constexpr (!Final) return static_cast<int32_t>(prefix[row]);
-  const int32_t ab = static_cast<int32_t>(prefix[2 * row]) * c + static_cast<int32_t>(prefix[2 * row + 1]);
-  if constexpr (!Sparse) return ab;
+SGL_DEVICE int32_t trie_parent_row(
+    const int64_t* prefix_codes, int32_t parent_id, int32_t codebook_size, const int32_t* prefix_rank_bitmap) {
+  if constexpr (!Final) return static_cast<int32_t>(prefix_codes[parent_id]);
+  const int32_t prefix_id = static_cast<int32_t>(prefix_codes[2 * parent_id]) * codebook_size +
+                            static_cast<int32_t>(prefix_codes[2 * parent_id + 1]);
+  if constexpr (!Sparse) return prefix_id;
   // Each int32 pair stores a prefix rank and a bitmap. Absent AB uses the empty sentinel at row zero.
-  const int32_t word = 2 * (ab >> 5);
-  const uint32_t bits = static_cast<uint32_t>(rank[word + 1]);
-  const uint32_t bit = 1u << (ab & 31);
-  return (bits & bit) ? rank[word] + __popc(bits & (bit - 1)) + 1 : 0;
+  const int32_t rank_offset_i32 = 2 * (prefix_id >> 5);
+  const uint32_t bitmap = static_cast<uint32_t>(prefix_rank_bitmap[rank_offset_i32 + 1]);
+  const uint32_t prefix_bit = 1u << (prefix_id & 31);
+  return (bitmap & prefix_bit) ? prefix_rank_bitmap[rank_offset_i32] + __popc(bitmap & (prefix_bit - 1)) + 1 : 0;
 }
 
-// Search within the sorted slice children[start .. start + degree) of the
+// Search the sorted slice children[child_offset .. child_offset + child_count) of
 // global children[num_edges]. For an empty list no pointer is dereferenced.
-// Invert the rank of the j-th gap. Each child's code minus its position counts preceding gaps.
-SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t start, int32_t degree, int32_t j) {
+// Find gap_idx among missing codes. A child's code minus its position counts preceding gaps.
+SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t child_offset, int32_t child_count, int32_t gap_idx) {
   int32_t lo = 0;
-  int32_t hi = degree;
+  int32_t hi = child_count;
   while (lo < hi) {
     const int32_t mid = (lo + hi) / 2;
-    if (children[start + mid] - mid <= j) {
+    if (children[child_offset + mid] - mid <= gap_idx) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
-  return lo + j;
+  return lo + gap_idx;
 }
 
 // Reduce up to eight parents with one CTA barrier. Each warp finishes
 // one row and consumes its own result. Only lane zero has the reference
 // butterfly order because merge_pair rounds its two operands differently.
 SGL_DEVICE float2
-reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_t base, int32_t step) {
+reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_t first_parent, int32_t parent_stride) {
   // MultiRow-only CTA storage, WARPS_PER_CTA squared float2 pairs.
   // [parent within batch, source warp] is published at the barrier below
   // and reused after the caller's end-of-batch barrier.
-  __shared__ float2 partial[WARPS_PER_CTA][WARPS_PER_CTA];
+  __shared__ float2 warp_partials[WARPS_PER_CTA][WARPS_PER_CTA];
   const int32_t lane = device::get_lane_id();
   const int32_t warp = threadIdx.x / 32;
 #pragma unroll 1
-  for (int32_t j = 0, row = base; j < WARPS_PER_CTA && row < req.width; ++j, row += step) {
-    const int32_t src = static_cast<int32_t>(row == 0 ? req.leader : req.tail + row - 1);
+  for (int32_t j = 0, parent_id = first_parent; j < WARPS_PER_CTA && parent_id < req.beam_width;
+       ++j, parent_id += parent_stride) {
+    const int32_t logit_row =
+        static_cast<int32_t>(parent_id == 0 ? req.leader_row : req.tail_start_row + parent_id - 1);
     // The physical row is a contiguous [tiles_per_row] slice of K1 pairs.
-    const float2 v = row_warp_partial(p.stats + src * p.tiles_per_row, p.tiles_per_row);
-    if (lane == 0) partial[j][warp] = v;
+    const float2 warp_partial = row_warp_partial(p.tile_stats + logit_row * p.tiles_per_row, p.tiles_per_row);
+    if (lane == 0) warp_partials[j][warp] = warp_partial;
   }
   __syncthreads();
 
-  float2 v{-CUDART_INF_F, 0.f};
-  if (base + warp * step < req.width) {
-    if (lane < WARPS_PER_CTA) v = partial[warp][lane];
-    v = butterfly<WARPS_PER_CTA>(v);
-    v.x = __shfl_sync(0xffffffff, v.x, 0);
-    v.y = __shfl_sync(0xffffffff, v.y, 0);
-    v.y = v.x == -CUDART_INF_F ? 0.f : log_fast(v.y);
+  float2 normalizer{-CUDART_INF_F, 0.f};
+  if (first_parent + warp * parent_stride < req.beam_width) {
+    if (lane < WARPS_PER_CTA) normalizer = warp_partials[warp][lane];
+    normalizer = butterfly<WARPS_PER_CTA>(normalizer);
+    normalizer.x = __shfl_sync(0xffffffff, normalizer.x, 0);
+    normalizer.y = __shfl_sync(0xffffffff, normalizer.y, 0);
+    normalizer.y = normalizer.x == -CUDART_INF_F ? 0.f : log_fast(normalizer.y);
   }
-  return v;
+  return normalizer;
 }
 
-// Compact legal children and the padding that can still reach the top W.
+// Compact legal children and the padding that can still reach the top beam_width positions.
 // The request's CTAs finish scoring and snapshotting D1 slots before the
 // radix barriers release winners to update KV. D2 only emits the final ranking.
 template <bool Final, bool Sparse, bool MultiRow>
@@ -214,132 +234,148 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   // Single-row decode reserves a winner cache for the device table path.
   __shared__ TrieSharedStorage<!MultiRow> s;
   const auto& req = p.request(request_idx);
-  const int32_t t = threadIdx.x;
-  const int32_t width = static_cast<int32_t>(req.width);
-  const int32_t offset = static_cast<int32_t>(req.offset);
-  const int32_t c = p.codebook_size;
-  const int32_t lower = min(width, c);
-  const int64_t first_key = static_cast<int64_t>(offset) * p.key_stride;
-  auto* state = p.state + request_idx * RADIX_STATE_INTS;  // [RADIX_STATE_INTS]
-  // Current request's compacted global candidates share the same flat index.
-  auto* keys = p.keys + first_key;  // [width * key_stride] packed keys
-  auto* raw = p.raw + first_key;    // [width * key_stride] raw logits
-  const uint32_t neg = sortable(-CUDART_INF_F);
-  const int32_t first = ctas.rank * THREADS_PER_CTA + t;
-  const int32_t stride = ctas.size * THREADS_PER_CTA;
+  const int32_t tid = threadIdx.x;
+  const int32_t beam_width = static_cast<int32_t>(req.beam_width);
+  const int32_t output_offset = static_cast<int32_t>(req.output_offset);
+  const int32_t codebook_size = p.codebook_size;
+  const int32_t padding_width = min(beam_width, codebook_size);
+  const int64_t candidate_offset = static_cast<int64_t>(output_offset) * p.candidate_slots_per_beam;
+  auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
+  // Both arrays use the same compact slots. The packed low bits encode the logical flat ID.
+  auto* candidate_keys = p.candidate_keys + candidate_offset;  // [beam_width * candidate_slots_per_beam] packed keys
+  auto* candidate_logit_keys = p.candidate_logit_keys + candidate_offset;  // Matching sortable logit keys
+  const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
+  const int32_t thread_offset = ctas.rank * THREADS_PER_CTA + tid;
+  const int32_t thread_stride = ctas.size * THREADS_PER_CTA;
   if (MultiRow || !p.request_table) {
-    for (int32_t i = first; i < RADIX_STATE_INTS; i += stride)
-      state[i] = MultiRow && i == STATE_CANDIDATE_COUNT ? width : 0;
+    for (int32_t i = thread_offset; i < RADIX_STATE_I32_COUNT; i += thread_stride)
+      selection_state[i] = MultiRow && i == STATE_CANDIDATE_COUNT ? beam_width : 0;
   }
-  reset_hist(s.hist);
-  if (MultiRow || !p.request_table) segment_sync(state, 0);
+  reset_histogram(s.cta_histogram);
+  if (MultiRow || !p.request_table) segment_sync(selection_state, 0);
 
-  // Multi-row decode has max_degree <= width <= C. Reserve [0, width)
+  // Multi-row decode has max_degree <= beam_width <= codebook_size. Reserve [0, beam_width)
   // for parent zero during initialization and share its padding across
   // the CTA group so a single warp never has to fill the entire beam.
   if constexpr (MultiRow) {
-    for (int32_t i = first; i < width; i += stride) {
-      const int32_t parent = trie_parent<Final, Sparse>(req.prefix, 0, c, p.rank);
-      const int32_t start = p.ptr[parent];
-      const int32_t degree = p.ptr[parent + 1] - start;
-      if (i >= degree) {
-        keys[i] = pack(neg, padding_code(p.children, start, degree, i - degree));
-        raw[i] = neg;
-        add_hist(s.hist, first_digit(neg));
+    for (int32_t i = thread_offset; i < beam_width; i += thread_stride) {
+      const int32_t trie_row = trie_parent_row<Final, Sparse>(req.prefix_codes, 0, codebook_size, p.prefix_rank_bitmap);
+      const int32_t child_offset = p.child_offsets[trie_row];
+      const int32_t child_count = p.child_offsets[trie_row + 1] - child_offset;
+      if (i >= child_count) {
+        candidate_keys[i] =
+            pack_candidate_key(neg_inf_key, padding_code(p.children, child_offset, child_count, i - child_count));
+        candidate_logit_keys[i] = neg_inf_key;
+        count_digit(s.cta_histogram, first_digit(neg_inf_key));
       }
     }
   }
 
-  constexpr int rows = MultiRow ? WARPS_PER_CTA : 1;
-  constexpr int threads = THREADS_PER_CTA / rows;
-  const int32_t slot = MultiRow ? t / threads : 0;
-  const int32_t index = MultiRow ? t % threads : t;
-  for (int32_t base = ctas.rank; base < width; base += ctas.size * rows) {
-    const int32_t row = base + slot * ctas.size;
-    int32_t src = 0, start = 0, degree = 0, count = 0, pos = 0;
-    float prior = 0.f;
-    if (!MultiRow || row < width) {
-      src = static_cast<int32_t>(row == 0 ? req.leader : req.tail + row - 1);
-      const int32_t parent = trie_parent<Final, Sparse>(req.prefix, row, c, p.rank);
-      start = p.ptr[parent];
-      degree = p.ptr[parent + 1] - start;
-      // Later padding loses on (score, -flat) to the first ceil(width / lower) rows.
-      count = !MultiRow && row * lower < width ? max(degree, lower) : degree;
-      prior = req.prior[row];
-      if (index == 0) {
+  constexpr int parents_per_cta = MultiRow ? WARPS_PER_CTA : 1;
+  constexpr int threads_per_parent = THREADS_PER_CTA / parents_per_cta;
+  const int32_t parent_in_batch = MultiRow ? tid / threads_per_parent : 0;
+  const int32_t thread_in_parent = MultiRow ? tid % threads_per_parent : tid;
+  for (int32_t first_parent = ctas.rank; first_parent < beam_width; first_parent += ctas.size * parents_per_cta) {
+    const int32_t parent_id = first_parent + parent_in_batch * ctas.size;
+    int32_t logit_row = 0, child_offset = 0, child_count = 0, slots_to_write = 0, write_offset = 0;
+    float parent_score = 0.f;
+    if (!MultiRow || parent_id < beam_width) {
+      logit_row = static_cast<int32_t>(parent_id == 0 ? req.leader_row : req.tail_start_row + parent_id - 1);
+      const int32_t trie_row =
+          trie_parent_row<Final, Sparse>(req.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
+      child_offset = p.child_offsets[trie_row];
+      child_count = p.child_offsets[trie_row + 1] - child_offset;
+      // Later padding loses to earlier parents on the inverted flat ID tie-break.
+      slots_to_write =
+          !MultiRow && parent_id * padding_width < beam_width ? max(child_count, padding_width) : child_count;
+      parent_score = req.parent_scores[parent_id];
+      if (thread_in_parent == 0) {
         if constexpr (MultiRow) {
-          if (row != 0) pos = atomicAdd(state + STATE_CANDIDATE_COUNT, count);
+          if (parent_id != 0) write_offset = atomicAdd(selection_state + STATE_CANDIDATE_COUNT, slots_to_write);
         } else {
-          s.base = atomicAdd(state + STATE_CANDIDATE_COUNT, count);
+          s.padding_code_or_offset = atomicAdd(selection_state + STATE_CANDIDATE_COUNT, slots_to_write);
         }
         // Snapshot D1 KV before any winner can overwrite it.
-        if constexpr (!Final) p.old_kv[offset + row] = p.req_to_token[req.kv_rows[row] * p.kv_pitch + req.kv_start];
+        if constexpr (!Final)
+          p.old_kv[output_offset + parent_id] = p.req_to_token[req.kv_rows[parent_id] * p.kv_pitch + req.kv_start];
       }
     }
     // Incomplete row batches must still participate in every first-level reduction.
-    float2 norm;
+    float2 normalizer;
     if constexpr (MultiRow) {
-      norm = reduce_trie_rows(p, req, base, ctas.size);
-      pos = __shfl_sync(0xffffffff, pos, 0);
+      normalizer = reduce_trie_rows(p, req, first_parent, ctas.size);
+      write_offset = __shfl_sync(0xffffffff, write_offset, 0);
     } else {
-      // stats for this physical row span [tiles_per_row] float2 pairs.
-      norm = reduce_row(p.stats + src * p.tiles_per_row, p.tiles_per_row, s.warp);
-      pos = s.base;
+      // The physical logit row has tiles_per_row K1 pairs.
+      normalizer = reduce_row(p.tile_stats + logit_row * p.tiles_per_row, p.tiles_per_row, s.warp_scratch);
+      write_offset = s.padding_code_or_offset;
     }
-    for (int32_t i = index; i < count; i += threads) {
-      uint32_t key = neg, value = neg;
-      int32_t code;
-      if (i < degree) {
-        code = p.children[start + i];
-        const float z = p.logits[src * c + code];
-        value = sortable(z);
-        if (prior != -CUDART_INF_F && z != -CUDART_INF_F) {
-          key = score_key(z, norm, prior);
+    for (int32_t i = thread_in_parent; i < slots_to_write; i += threads_per_parent) {
+      uint32_t score_key = neg_inf_key, logit_key = neg_inf_key;
+      int32_t child_code;
+      if (i < child_count) {
+        child_code = p.children[child_offset + i];
+        const float logit = p.logits[logit_row * codebook_size + child_code];
+        logit_key = sortable(logit);
+        if (parent_score != -CUDART_INF_F && logit != -CUDART_INF_F) {
+          score_key = compute_score_key(logit, normalizer, parent_score);
         }
       } else {
-        code = padding_code(p.children, start, degree, i - degree);
+        child_code = padding_code(p.children, child_offset, child_count, i - child_count);
       }
       // The dense and CSR references both rank a C-wide masked row.
-      keys[pos + i] = pack(key, row * c + code);
-      raw[pos + i] = value;
-      add_hist(s.hist, first_digit(key));
+      candidate_keys[write_offset + i] = pack_candidate_key(score_key, parent_id * codebook_size + child_code);
+      candidate_logit_keys[write_offset + i] = logit_key;
+      count_digit(s.cta_histogram, first_digit(score_key));
     }
     __syncthreads();
   }
 
-  auto* winners = p.winners + request_idx * MAX_WINNERS;          // [MAX_WINNERS]
-  auto* raw_winners = p.raw_winners + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
+  auto* winner_keys = p.winner_keys + request_idx * MAX_WINNERS;              // [MAX_WINNERS]
+  auto* winner_logit_keys = p.winner_logit_keys + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
   int32_t phase = 1;
-  const int32_t kept =
-      select_topk<true>(state, winners, keys, raw, raw_winners, s.hist, s.aux, -1, width, phase, c, ctas);
+  const int32_t retained_count = select_topk<true>(
+      selection_state,
+      winner_keys,
+      candidate_keys,
+      candidate_logit_keys,
+      winner_logit_keys,
+      s.cta_histogram,
+      s.scan_scratch,
+      -1,
+      beam_width,
+      phase,
+      codebook_size,
+      ctas);
   if (!MultiRow && p.request_table) {
-    for (int32_t i = t; i < kept; i += THREADS_PER_CTA)
-      s.order[i] = winners[i];
+    for (int32_t i = tid; i < retained_count; i += THREADS_PER_CTA)
+      s.cached_winner_keys[i] = winner_keys[i];
     __syncthreads();
-    winners = s.order;  // [kept] ranked from this CTA's shared copy
+    winner_keys = s.cached_winner_keys;  // Rank the unsorted keys from this CTA's shared copy.
   }
-  for (int32_t i = first / 32; i < kept; i += stride / 32) {
-    const uint64_t winner = winners[i];
-    const int32_t rank = winner_rank<true>(winners, kept, i, raw_winners, c);
-    if (device::get_lane_id() == 0 && rank < width) {
-      const int32_t flat = static_cast<int32_t>(~static_cast<uint32_t>(winner));
-      const int32_t row = flat / c;
-      int32_t code = flat % c;
-      if (raw_winners[i] == neg) {
-        const int32_t parent = trie_parent<Final, Sparse>(req.prefix, row, c, p.rank);
-        const int32_t start = p.ptr[parent];
-        code = start < p.ptr[parent + 1] ? p.children[start] : 0;
+  for (int32_t i = thread_offset / 32; i < retained_count; i += thread_stride / 32) {
+    const uint64_t winner_key = winner_keys[i];
+    const int32_t rank = winner_rank<true>(winner_keys, retained_count, i, winner_logit_keys, codebook_size);
+    if (device::get_lane_id() == 0 && rank < beam_width) {
+      const int32_t flat_id = static_cast<int32_t>(~static_cast<uint32_t>(winner_key));
+      const int32_t parent_id = flat_id / codebook_size;
+      int32_t child_code = flat_id % codebook_size;
+      if (winner_logit_keys[i] == neg_inf_key) {
+        const int32_t trie_row =
+            trie_parent_row<Final, Sparse>(req.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
+        const int32_t child_offset = p.child_offsets[trie_row];
+        child_code = child_offset < p.child_offsets[trie_row + 1] ? p.children[child_offset] : 0;
       }
-      const int32_t dest = offset + rank;
-      p.tokens[dest] = p.token_start + code;
-      p.parents[dest] = row;
-      p.scores[dest] = decode(static_cast<uint32_t>(winner >> 32));
+      const int32_t output_idx = output_offset + rank;
+      p.tokens[output_idx] = p.token_start + child_code;
+      p.parents[output_idx] = parent_id;
+      p.scores[output_idx] = decode_sortable(static_cast<uint32_t>(winner_key >> 32));
       if constexpr (!Final) {
-        p.out_prefix[2 * dest] = req.prefix[row];
-        p.out_prefix[2 * dest + 1] = code;
-        const int32_t slot = p.old_kv[offset + row];
-        p.new_kv[dest] = slot;
-        p.req_to_token[req.kv_rows[rank] * p.kv_pitch + req.kv_start] = slot;
+        p.out_prefix[2 * output_idx] = req.prefix_codes[parent_id];
+        p.out_prefix[2 * output_idx + 1] = child_code;
+        const int32_t kv_slot = p.old_kv[output_offset + parent_id];
+        p.new_kv[output_idx] = kv_slot;
+        p.req_to_token[req.kv_rows[rank] * p.kv_pitch + req.kv_start] = kv_slot;
       }
     }
   }
@@ -351,43 +387,44 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_c
   // Inline launches use one grid row per request. A device table partitions
   // a flat grid into CTA groups and queues requests beyond resident capacity.
   const bool use_request_table = !MultiRow && p.request_table != nullptr;
-  const int32_t capacity = gridDim.x;
+  const int32_t cta_capacity = gridDim.x;
   int32_t request_idx = blockIdx.y;
   CTAGroup ctas{};
   if (use_request_table) {
-    // Locate this CTA in the half-open intervals [starts[i], starts[i + 1]).
-    const int32_t block = blockIdx.x;
-    const auto* starts = p.cta_group_offsets();  // [min(num_requests, capacity) + 1] CTA offsets
-    int32_t lo = 0, hi = min(p.num_requests, capacity);
+    // Locate this CTA between consecutive group boundaries.
+    const int32_t cta = blockIdx.x;
+    const auto* cta_group_offsets = p.cta_group_offsets();  // [min(num_requests, cta_capacity) + 1] CTA offsets
+    int32_t lo = 0, hi = min(p.num_requests, cta_capacity);
     while (lo + 1 < hi) {
       const int32_t mid = (lo + hi) / 2;
-      if (starts[mid] <= block) {
+      if (cta_group_offsets[mid] <= cta) {
         lo = mid;
       } else {
         hi = mid;
       }
     }
-    const int32_t begin = static_cast<int32_t>(starts[lo]);
-    ctas = CTAGroup{block - begin, static_cast<int32_t>(starts[hi]) - begin};
+    const int32_t first_cta = static_cast<int32_t>(cta_group_offsets[lo]);
+    ctas = CTAGroup{cta - first_cta, static_cast<int32_t>(cta_group_offsets[hi]) - first_cta};
     request_idx = lo;
 
     // One grid-wide initialization per replay, even when a CTA processes several requests.
-    for (int64_t i = block * THREADS_PER_CTA + threadIdx.x; i < static_cast<int64_t>(p.num_requests) * RADIX_STATE_INTS;
-         i += capacity * THREADS_PER_CTA) {
-      p.state[i] = 0;
+    for (int64_t i = cta * THREADS_PER_CTA + threadIdx.x;
+         i < static_cast<int64_t>(p.num_requests) * RADIX_STATE_I32_COUNT;
+         i += cta_capacity * THREADS_PER_CTA) {
+      p.selection_state[i] = 0;
     }
-    segment_sync(p.state, 0);
+    segment_sync(p.selection_state, 0);
   }
 
   // Above capacity each group has one CTA. Thread zero broadcasts the next
   // request index between barriers before the shared slot is reused.
-  __shared__ int32_t next;
+  __shared__ int32_t next_request_idx;
   while (request_idx < p.num_requests) {
     decode_request<Final, Sparse, MultiRow>(p, request_idx, ctas);
-    if (!use_request_table || p.num_requests <= capacity) break;
-    if (threadIdx.x == 0) next = capacity + atomicAdd(p.state + STATE_NEXT_REQUEST, 1);
+    if (!use_request_table || p.num_requests <= cta_capacity) break;
+    if (threadIdx.x == 0) next_request_idx = cta_capacity + atomicAdd(p.selection_state + STATE_NEXT_REQUEST, 1);
     __syncthreads();
-    request_idx = next;
+    request_idx = next_request_idx;
     __syncthreads();
   }
 }
