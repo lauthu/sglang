@@ -2,15 +2,15 @@
 #pragma once
 
 // G = num_beam_groups, X = gridDim.x.
-// Stage  Group storage  Grid    CTA scheduling             Candidate generation
-// D0     Inline         (X, G)  Rectangular                -
-// D0     Device table   (X, G)  Rectangular                -
-// D1/D2  Inline         (X, G)  Rectangular                CTAPerRow
-// D1/D2  Inline         (X, G)  Rectangular                WarpPerRow
-// D1/D2  Device table   (X, 1)  Width-weighted (G <= X)    CTAPerRow
-// D1/D2  Device table   (X, 1)  Queue (G > X)              CTAPerRow
 //
-// Rectangular grids use X CTAs per BeamGroup. Flat grids share X CTAs across all groups.
+// Stage  Group storage  Grid    CTA scheduling   Candidate generation
+// D0     Inline         (X, G)  Rectangular      -
+// D0     Device table   (X, G)  Rectangular      -
+// D1/D2  Inline         (X, G)  Rectangular      CTAPerRow
+// D1/D2  Inline         (X, G)  Rectangular      WarpPerRow
+// D1/D2  Device table   (X, 1)  Width-weighted   CTAPerRow
+//
+// Rectangular grids use X CTAs per BeamGroup. Flat grids share X CTAs across G <= X groups.
 // Python computes the group boundaries in mega/trie.py. See params.cuh for
 // their storage and trie_jit.cuh for the grid and WarpPerRow launch conditions.
 
@@ -50,14 +50,12 @@ SGL_DEVICE int cta_group_sync(
 // Example for widths [512, 1024, 2048] and offsets [0, 2, 5, 10]
 // CTA IDs    | 0 1 | 2 3 4 | 5 6 7 8 9 |
 // BeamGroup  |  0  |   1   |     2     |
-// When groups outnumber CTAs, each CTA starts with one group and claims more from the queue.
 SGL_DEVICE int32_t locate_beam_group(
-    const int64_t* cta_group_offsets,  // [min(num_beam_groups, gridDim.x) + 1] boundaries in CTA units
+    const int64_t* cta_group_offsets,  // [num_beam_groups + 1] boundaries in CTA units
     int32_t num_beam_groups,
     CTAGroup& ctas) {
   const int32_t cta = blockIdx.x;
-  const int32_t cta_capacity = gridDim.x;
-  int32_t lo = 0, hi = min(num_beam_groups, cta_capacity);
+  int32_t lo = 0, hi = num_beam_groups;
   while (lo + 1 < hi) {
     const int32_t mid = (lo + hi) / 2;
     if (cta_group_offsets[mid] <= cta) {
@@ -69,21 +67,6 @@ SGL_DEVICE int32_t locate_beam_group(
   const int32_t first_cta = static_cast<int32_t>(cta_group_offsets[lo]);
   ctas = CTAGroup{cta - first_cta, static_cast<int32_t>(cta_group_offsets[hi]) - first_cta};
   return lo;
-}
-
-// Only single-CTA groups can claim more work. The first gridDim.x groups
-// are already assigned. BeamGroup 0's queue counter counts subsequent claims.
-SGL_DEVICE int32_t claim_next_request(
-    int32_t* selection_state  // [num_beam_groups, RADIX_STATE_I32_COUNT] shared across the grid
-) {
-  __shared__ int32_t next_request_idx;
-  const int32_t cta_capacity = gridDim.x;
-  if (threadIdx.x == 0) next_request_idx = cta_capacity + atomicAdd(selection_state + STATE_NEXT_REQUEST, 1);
-  // Publish the index, then wait for every thread to read it before reuse.
-  __syncthreads();
-  const int32_t beam_group_idx = next_request_idx;
-  __syncthreads();
-  return beam_group_idx;
 }
 
 }  // namespace sglang::beam

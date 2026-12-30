@@ -12,7 +12,7 @@ import torch
 from sglang.kernels.arch import current_arch
 
 # Match params.cuh and workspace.cuh. Each state has two counters, one histogram per
-# radix pass, a queue slot and a barrier counter, all in int32 elements.
+# radix pass, one padding element and a barrier counter, all in int32 elements.
 MAX_INLINE_BEAM_GROUPS = 8
 THREADS_PER_CTA = 256
 RADIX_PASSES_PER_64_BITS = 6

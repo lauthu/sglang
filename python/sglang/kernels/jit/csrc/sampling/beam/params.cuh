@@ -42,7 +42,7 @@ static_assert(sizeof(TriePrefillBeamGroup) == 4 * sizeof(int64_t));
 // Storage                Layout in int64 elements (see schedule.cuh for CTA assignment)
 // Inline, all depths     | G records of 4 or 8 fields each |
 // Device table, D0       | G * 4 fields |
-// Device table, D1/D2    | G * 8 fields | min(G, X) + 1 CTA boundaries |
+// Device table, D1/D2    | G * 8 fields | G + 1 CTA boundaries |
 // A non-null beam_group_table selects the device table. Keep the table and all referenced buffers valid
 // through kernel completion on every launch and graph replay.
 template <typename BeamGroup>
@@ -53,7 +53,7 @@ struct BeamGroups {
   SGL_DEVICE const BeamGroup& beam_group(int i) const {
     return beam_group_table ? beam_group_table[i] : inline_beam_groups[i];
   }
-  // Decode table only. Offsets partition [0, X) among the first min(G, X) BeamGroups.
+  // Decode table only. Offsets partition [0, X) among G BeamGroups.
   SGL_DEVICE const int64_t* cta_group_offsets() const {
     return reinterpret_cast<const int64_t*>(beam_group_table + num_beam_groups);
   }

@@ -29,10 +29,11 @@ static_assert(offsetof(TrieDecodeBeamGroup, kv_start) == 6 * sizeof(int64_t));
 static_assert(offsetof(TrieDecodeBeamGroup, output_offset) ==
               7 * sizeof(int64_t));
 
-// Keep the original per-CTA and per-round footprints, including the queue
-// slot and the cumulative barrier at the end of every state.
+// Each group state ends with one int32 of padding and the cumulative barrier.
 static_assert(CTA_AUX_I32_COUNT == 11);
 static_assert(RADIX_STATE_I32_COUNT == 12292);
+static_assert(STATE_BARRIER_ARRIVALS ==
+              STATE_HISTOGRAMS + RADIX_PASSES_PER_64_BITS * RADIX_BINS + 1);
 static_assert(STATE_BARRIER_ARRIVALS == RADIX_STATE_I32_COUNT - 1);
 
 // The CTA reuses its histogram storage for cached winner score keys.

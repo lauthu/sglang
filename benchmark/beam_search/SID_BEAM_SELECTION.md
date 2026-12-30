@@ -66,7 +66,7 @@ Incompatible layouts or insufficient workspace can trigger fallback before launc
 | Path | Mega eligibility and work | Mega off or declined |
 |---|---|---|
 | Trie D0 | [Root selection](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) from contiguous FP32 full logits. `33 <= W <= 2048`, `33 <= C <= 16384`, `2048 <= V <= 2^21`. | [Constrained row Top-K](../../python/sglang/srt/beam_search/trie_constraint.py) and ordinary selection. Spawn members after choosing A. |
-| Dense trie D1, full projection | [Fused K1](../../python/sglang/kernels/ops/gemm/beam/trie_head_projection.py), persistent K2 and one remapped KV slot per parent. `33 <= W <= 2048`, `33 <= C <= 8192`. | Compact SID logits with merged normalizers or full logits. Select and remap KV per request. |
+| Dense trie D1, full projection | [Fused K1](../../python/sglang/kernels/ops/gemm/beam/trie_head_projection.py), cooperative K2 and one remapped KV slot per parent. `33 <= W <= 2048`, `33 <= C <= 8192`. | Compact SID logits with merged normalizers or full logits. Select and remap KV per request. |
 | Final trie D2 | Same decode limits as full D1. [Dense children or CSR index](../../python/sglang/kernels/ops/sampling/beam/trie_metadata.py), full K1 and final K2 without KV remap. | Ordinary dense or CSR constrained selection and final Top-W. |
 
 ## Follow one SID request
@@ -125,15 +125,17 @@ device pointers. Its beam width is independent of the record count.
 
 ## How K2 assigns CTAs
 
-A **CTAGroup** cooperates on one BeamGroup until ranking completes.
-D0 and inline decode use a rectangular grid with the same number of CTAs per group.
-Only Trie decode with a device table appends group boundaries to the records.
-The [launcher](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) puts
-`min(num_beam_groups, gridDim.x) + 1` int64 offsets at the end of the table.
-They start at zero and end at `gridDim.x`. Consecutive offsets delimit each
-CTAGroup's range of CTA indices. Each active group gets one CTA, then the
-remaining CTAs are divided in proportion to beam width. Above capacity,
-each CTA claims another group from the queue as it finishes.
+A **CTAGroup** cooperates on one BeamGroup for the entire launch. With `G`
+BeamGroups and `X = gridDim.x`, D0 and inline decode use a rectangular
+`(X, G)` grid. Each group has X CTAs, so G can exceed X.
+
+Device-table decode uses a flat `(X, 1)` grid. The
+[launcher](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) reserves
+one CTA per BeamGroup and divides the remaining CTAs in proportion to beam
+width. Only this path appends `G + 1` strictly increasing int64 offsets to the
+table. They partition `[0, X)` into fixed CTAGroups. When `G > X`, the selector
+returns `None` before launching K2 or writing KV. SRT can split the declined
+segment using its existing retry logic.
 
 Trie decode reserves 12 bytes per candidate across `sum(widths) * min(C, max_degree + 2)`
 slots, plus per-group state and retained keys. Device-table decode reuses the shared

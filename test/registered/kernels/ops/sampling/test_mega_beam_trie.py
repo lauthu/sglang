@@ -456,6 +456,7 @@ class TestMegaBeamTrie(CustomTestCase):
         subset=False,
         tiles=_FIXTURE_TILES,
         wide_parent=False,
+        expect_decline=False,
     ):
         # K1 retains groups in other chunks and at other depths.
         # Neither the leaders nor the tails in this launch need be adjacent.
@@ -558,6 +559,17 @@ class TestMegaBeamTrie(CustomTestCase):
             tail_tile_stats=tile_stats[num_leaders:],
             req_to_token=None if final else req_to_token,
         )
+
+        if expect_decline:
+            with (
+                patch.object(mega_trie, "_cta_group_offsets") as offsets,
+                patch.object(mega_trie, "_launch_trie") as launch,
+            ):
+                self.assertIsNone(try_select_trie(**candidate))
+                offsets.assert_not_called()
+                launch.assert_not_called()
+            self.assertTrue(torch.equal(req_to_token, reference_req_to_token))
+            return
 
         def compare(out):
             self.assertIsNotNone(out)
@@ -768,15 +780,13 @@ class TestMegaBeamTrie(CustomTestCase):
         self._check(1, widths, 256, subset=True)
         self._check(2, widths, 8192, sparse=True, subset=True)
 
-    def test_persistent_cta_group_boundaries(self):
+    def test_cta_group_boundaries(self):
         # Missing even one CTA from the final CTA group would deadlock its barrier.
         for num_beam_groups in (4, 9, 32):
             widths = ([512, 1024, 2000] * 11)[:num_beam_groups]
-            for cta_capacity in (1, 3, 9, 37, 528, 592):
+            for cta_capacity in (num_beam_groups, 37, 528, 592):
                 cta_offsets = mega_trie._cta_group_offsets(widths, cta_capacity)
-                self.assertEqual(
-                    len(cta_offsets), min(cta_capacity, num_beam_groups) + 1
-                )
+                self.assertEqual(len(cta_offsets), num_beam_groups + 1)
                 self.assertEqual((cta_offsets[0], cta_offsets[-1]), (0, cta_capacity))
                 self.assertTrue(
                     all(
@@ -784,6 +794,7 @@ class TestMegaBeamTrie(CustomTestCase):
                         for a, b in zip(cta_offsets[:-1], cta_offsets[1:], strict=True)
                     )
                 )
+        self.assertEqual(mega_trie._cta_group_offsets([33, 257, 67], 3), [0, 1, 2, 3])
         # After reserving one CTA per group, distribute seven in a 1:2:4 ratio.
         self.assertEqual(
             list(mega_trie._cta_group_offsets([512, 1024, 2048], 10)), [0, 2, 5, 10]
@@ -802,22 +813,41 @@ class TestMegaBeamTrie(CustomTestCase):
                 self._check(2, widths, 256)
                 offsets.assert_called_with(widths, min(kernel.capacity, target))
 
-    def test_persistent_reuses_resident_ctas(self):
-        # Three mixed-width groups exactly fill the grid. Further groups
-        # reuse individual CTAs without re-entering the grid barrier.
-        compile_module = mega_trie._trie_module
+    def test_device_table_decode_grid_limit(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        modules = mega_trie._trie_module.modules
+        widths = [33, 257, 67, 65]
+        for depth, sparse in ((1, False), (2, False), (2, True)):
+            key = (device, depth, sparse, True)
+            kernel = mega_trie._trie_module(
+                device, depth, sparse, use_beam_group_table=True
+            )
+            with patch.dict(modules, {key: kernel._replace(capacity=3)}):
+                for groups in (2, 3, 4):
+                    with self.subTest(depth=depth, sparse=sparse, groups=groups):
+                        self._check(
+                            depth,
+                            widths[:groups],
+                            8192 if sparse else 256,
+                            sparse=sparse,
+                            subset=True,
+                            expect_decline=groups > 3,
+                        )
 
-        def limited(*args, **kwargs):
-            module = compile_module(*args, **kwargs)
-            return Mock(capacity=3, launch=module.launch)
-
-        with patch.object(mega_trie, "_trie_module", side_effect=limited):
-            widths = [33, 257, 67, 65, 128, 513, 32]
-            for batch in (widths[:3], widths):
-                with self.subTest(num_beam_groups=len(batch)):
-                    self._check(1, batch, 256, subset=True)
-                    self._check(2, batch, 256, subset=True)
-                    self._check(2, batch, 8192, sparse=True, subset=True)
+    def test_rectangular_grid_allows_more_groups_than_grid_x(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        modules = mega_trie._trie_module.modules
+        # D0 table with G=9, X=8. Inline D1 with G=4, X=1.
+        table = mega_trie._trie_module(device, 0, False, use_beam_group_table=True)
+        inline = mega_trie._trie_module(device, 1, False)
+        with patch.dict(
+            modules, {(device, 0, False, True): table._replace(capacity=9 * 8)}
+        ):
+            self._check_root(256, [64] * 9, vocab_size=65536)
+        with patch.dict(
+            modules, {(device, 1, False, False): inline._replace(capacity=4)}
+        ):
+            self._check(1, [64] * 4, 256)
 
     def test_decode_ffi_checks_table_and_tiles(self):
         device = torch.device("cuda", torch.cuda.current_device())
@@ -840,10 +870,13 @@ class TestMegaBeamTrie(CustomTestCase):
                     kernel.launch(logits, invalid, *args)
             with self.assertRaises(RuntimeError):
                 kernel.launch(logits, tile_stats, *args[:-1], table.cpu())
+            # Bypass Python admission with G=4, X=3 and a full table.
+            with self.assertRaisesRegex(RuntimeError, "at least one CTA per BeamGroup"):
+                kernel.launch(logits, tile_stats, *args[:-3], 3, *args[-2:])
             return kernel.launch(logits, tile_stats, *args)
 
         with patch.dict(modules, {key: kernel._replace(launch=check_launch)}):
-            self._check(2, [64, 128], 256)
+            self._check(2, [33, 257, 67, 65], 256)
             self.assertIs(modules[key], kernel)
 
     def test_uniform_decode_falls_back_to_table(self):

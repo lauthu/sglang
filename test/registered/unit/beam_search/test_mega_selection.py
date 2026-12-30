@@ -424,6 +424,60 @@ class TestMegaSelection(CustomTestCase):
         self.assertIs(csr[2], original.values)
         self.assertEqual(csr[3], original.max_children)
 
+    def test_oversized_d1_segment_preserves_physical_rows_and_kv(self):
+        self._require_cooperative()
+        from sglang.kernels.ops.sampling.beam.mega import trie as mega_trie
+
+        widths = (33, 257, 67, 65, 128, 513, 37)
+        coord, batch = _decode_batch(_make_trie(), widths, (1,) * len(widths))
+        rows = sum(widths)
+        # Code 0 is valid for every parent. Give it the physical row's score
+        # with zero LSE so each group reverses its KV rows. A second remap
+        # would undo the first.
+        logits = torch.full((rows, CODEBOOK), -torch.inf, device="cuda")
+        logits[:, 0] = torch.arange(-rows, 0, device="cuda")
+        pairs = torch.ones((rows, num_tiles(VOCAB), 2), device="cuda")
+        pairs[..., 0] = -1e6
+        pairs[:, 0, 0] = 0
+        out = LogitsProcessorOutput(
+            next_token_logits=logits,
+            beam_tile_stats=pairs.view(torch.int64).squeeze(-1),
+        )
+        fb = SimpleNamespace(positions=torch.zeros(rows, device="cuda"))
+        capture_pre_sample_logits(batch, fb, out)
+        table = coord.req_to_token_pool.req_to_token
+        expected = table.clone()
+
+        # Limit only the prepared D1 device table. The selector rejects
+        # oversized segments before launching the real K2 kernel.
+        modules = mega_trie._trie_module.modules
+        key = (logits.device, 1, False, True)
+        with (
+            patch.dict(modules, {key: modules[key]._replace(capacity=3)}),
+            _track(coord._mega_selector) as (calls, accepted),
+        ):
+            coord.select_and_relay_decode(batch, out)
+
+        self.assertEqual(
+            [c["leader_rows"] for c in calls],
+            [tuple(range(7)), (0, 1, 2), (3, 4, 5, 6), (3, 4), (5, 6)],
+        )
+        self.assertEqual(accepted, [(1, i) for i in range(len(widths))])
+        for req in batch.reqs:
+            group = req.beam_group
+            self.assertEqual(group.num_generated, 2)
+            (orphans,) = group.pending_orphans
+            # The fixture allocates KV rows in the projection's physical order.
+            ids = group.all_rows
+            old = expected[ids, group.prompt_len]
+            new = old.flip(0)
+            expected[ids, group.prompt_len] = new
+            self.assertTrue(torch.equal(orphans.old_mapping[:, 0], old))
+            self.assertTrue(torch.equal(orphans.new_mapping[:, 0], new))
+            scores = logits[ids.flip(0), 0]
+            self.assertTrue(torch.equal(group.frontier_cum_logprobs, scores))
+        self.assertTrue(torch.equal(table, expected))
+
     def test_batched_trie_mixed_depth_and_partial_fallback(self):
         self._require_cooperative()
         from sglang.kernels.ops.gemm.beam.trie_head_projection import merge_tile_stats

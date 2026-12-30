@@ -404,7 +404,7 @@ SGL_DEVICE void decode_beam_group(const TrieDecodeParams& p, int32_t beam_group_
   }
 }
 
-// Table decode clears all group states, including the queue counter, once per replay.
+// Table decode clears all group states once per replay.
 // Inline decode initializes its own state in decode_beam_group, including WarpPerRow reservations.
 SGL_DEVICE void initialize_table_selection_state(const TrieDecodeParams& p) {
   const int32_t cta = blockIdx.x;
@@ -428,12 +428,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_c
     cooperative_groups::this_grid().sync();
   }
 
-  while (beam_group_idx < p.num_beam_groups) {
-    decode_beam_group<Final, Sparse, WarpPerRow>(p, beam_group_idx, ctas);
-    const bool use_queue = flat_grid && p.num_beam_groups > static_cast<int32_t>(gridDim.x);
-    if (!use_queue) break;
-    beam_group_idx = claim_next_request(p.selection_state);
-  }
+  decode_beam_group<Final, Sparse, WarpPerRow>(p, beam_group_idx, ctas);
 }
 
 }  // namespace sglang::beam

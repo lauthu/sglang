@@ -28,15 +28,14 @@ constexpr int AUX_CUTOFF_BIN_COUNT = AUX_REMAINING_K + 1;
 constexpr int CTA_AUX_I32_COUNT = AUX_CUTOFF_BIN_COUNT + 1;
 
 // selection_state per BeamGroup (int32 indices).
-// | 0 candidate_count | 1 winner_count | 2..12289 histograms[6][2048] | 12290 next_request | 12291 barrier_arrivals |
+// | 0 candidate_count | 1 winner_count | 2..12289 histograms[6][2048] | 12290 padding | 12291 barrier_arrivals |
 // Decode counts candidates including padding. Radix selection counts reserved slots for retained candidates.
 // Logit passes reuse histogram rows. Barrier arrivals accumulate across rounds within each group.
-// Device-table decode shares BeamGroup 0's next_request counter when groups outnumber CTAs.
+// One int32 of padding before the barrier keeps each group state aligned to uint64_t.
 constexpr int STATE_CANDIDATE_COUNT = 0;
 constexpr int STATE_WINNER_COUNT = STATE_CANDIDATE_COUNT + 1;
 constexpr int STATE_HISTOGRAMS = STATE_WINNER_COUNT + 1;
-constexpr int STATE_NEXT_REQUEST = STATE_HISTOGRAMS + RADIX_PASSES_PER_64_BITS * RADIX_BINS;
-constexpr int STATE_BARRIER_ARRIVALS = STATE_NEXT_REQUEST + 1;
+constexpr int STATE_BARRIER_ARRIVALS = STATE_HISTOGRAMS + RADIX_PASSES_PER_64_BITS * RADIX_BINS + 1;
 constexpr int RADIX_STATE_I32_COUNT = STATE_BARRIER_ARRIVALS + 1;
 static_assert(RADIX_STATE_I32_COUNT % 2 == 0);
 constexpr int RADIX_STATE_U64_COUNT = RADIX_STATE_I32_COUNT / 2;
@@ -116,7 +115,7 @@ struct TrieWorkspaceLayout {
 // D1/D2 WarpPerRow, inline        false          8 KiB   global memory
 //
 // WarpPerRow reduces via warp_partials[8][8] and broadcasts offsets via warp shuffles.
-// trie.cuh allocates warp_partials and next_request_idx outside this struct.
+// trie.cuh allocates warp_partials outside this struct.
 template <bool CacheWinners>
 struct TrieSharedStorage {
   union {

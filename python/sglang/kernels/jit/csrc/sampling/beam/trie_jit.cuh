@@ -66,7 +66,7 @@ struct Trie {
       int32_t num_beam_groups,              // Number of BeamGroups in this launch
       int32_t grid_x_ctas,                  // CTAs per group, or total CTAs for decode with a device table
       BeamGroupRecords beam_group_records,  // [G * record_size_i64] up to 8 inline records, empty in table mode
-      OptionalTensor beam_group_table       // [G * record_size_i64] plus min(G, grid_x_ctas) + 1 offsets on decode
+      OptionalTensor beam_group_table       // [G * record_size_i64] plus G + 1 offsets on decode
   ) {
     using namespace host;
     auto dev = SymbolicDevice{};
@@ -76,13 +76,9 @@ struct Trie {
     std::conditional_t<Depth == 0, TriePrefillParams, TrieDecodeParams> p{};
     const bool use_beam_group_table = beam_group_table.has_value();
     const bool flat_grid = Depth > 0 && use_beam_group_table;
-    bind_beam_groups(
-        p,
-        dev,
-        num_beam_groups,
-        beam_group_records,
-        beam_group_table,
-        flat_grid ? std::min(num_beam_groups, grid_x_ctas) + 1 : 0);
+    CHECK_HOST(!flat_grid || num_beam_groups <= grid_x_ctas)
+        << "Device-table decode requires at least one CTA per BeamGroup";
+    bind_beam_groups(p, dev, num_beam_groups, beam_group_records, beam_group_table, flat_grid);
     p.logits = static_cast<const float*>(logits.data_ptr());
     p.children = static_cast<const int32_t*>(children.data_ptr());
     p.tokens = static_cast<int64_t*>(tokens.data_ptr());

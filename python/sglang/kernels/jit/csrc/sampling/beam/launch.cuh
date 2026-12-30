@@ -53,14 +53,14 @@ inline void bind_beam_groups(
     host::SymbolicDevice& dev,                   // Device bound to the projection logits
     int32_t num_beam_groups,                     // Number of records G, excluding CTA offsets
     const BeamGroupRecords& beam_group_records,  // Host [G * record_size_i64], empty in table mode
-    const OptionalTensor& beam_group_table,      // Device int64[G * record_size_i64 + num_cta_offsets]
-    int32_t num_cta_offsets = 0                  // Trailing int64 CTA boundaries for decode only
-) {
+    const OptionalTensor& beam_group_table,      // Device int64[G * record_size_i64] plus G + 1 offsets for flat decode
+    bool flat_grid) {
   constexpr int record_size_i64 = sizeof(BeamGroup) / sizeof(int64_t);
   static_assert(std::is_trivially_copyable_v<BeamGroup>);
   CHECK_HOST(num_beam_groups > 0 && num_beam_groups <= INT32_MAX / RADIX_STATE_I32_COUNT);
   p.num_beam_groups = num_beam_groups;
   if (beam_group_table.has_value()) {
+    const int32_t num_cta_offsets = flat_grid ? num_beam_groups + 1 : 0;
     auto device_records = beam_group_table.value();
     host::TensorMatcher({int64_t{num_beam_groups} * record_size_i64 + num_cta_offsets})  //
         .with_device(dev)

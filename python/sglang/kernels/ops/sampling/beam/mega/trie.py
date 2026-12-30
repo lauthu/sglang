@@ -78,13 +78,8 @@ def prepare_trie_selector(
 
 
 def _cta_group_offsets(widths: Sequence[int], cta_capacity: int) -> Sequence[int]:
-    """Partition the grid by beam width, with at least one CTA per group.
-
-    Above capacity each CTA processes one group at a time and claims
-    further groups from the shared queue.
-    """
-    if len(widths) >= cta_capacity:
-        return range(cta_capacity + 1)
+    """Reserve one CTA per BeamGroup and split the rest by cumulative beam width."""
+    assert 1 <= len(widths) <= cta_capacity
     total_beam_width = sum(widths)
     remaining_ctas = cta_capacity - len(widths)
     cta_offsets = [0]
@@ -218,6 +213,8 @@ def try_select_trie(
     D1/D2 take adjacent FP32 [R,C] views (2 <= C <= 8192) and packed int64
     tile stats [R,T] with 1 <= T <= 2**24 and R*max(C,T) < 2**31. R counts
     physical rows. D1 remaps one KV slot. D2 is final and accepts dense or CSR.
+    Device-table decode declines before launch if the grid cannot assign at
+    least one CTA to each BeamGroup.
     """
     c = codebook_size
     if (
@@ -342,8 +339,7 @@ def _select_trie(
         or logits.size(0) * max(codebook_size, tiles_per_row) >= 2**31
     ):
         return None
-    # Use a rectangular grid for small, uniform batches. A device table
-    # also supports uneven CTA groups and more BeamGroups than resident CTAs.
+    # Only small, uniform batches can use a rectangular decode grid.
     mixed_widths = num_beam_groups > 1 and min(beam_widths) != max(beam_widths)
     use_beam_group_table = num_beam_groups > MAX_INLINE_BEAM_GROUPS or mixed_widths
     spec = device, depth, metadata.csr is not None
@@ -372,6 +368,9 @@ def _select_trie(
         ):
             target_ctas = sum(max(_MIN_DECODE_CTAS, width) for width in beam_widths)
             grid_x_ctas = min(grid_x_ctas, target_ctas)
+        # A flat grid needs at least one CTA per BeamGroup.
+        if num_beam_groups > grid_x_ctas:
+            return None
         cta_group_offsets = _cta_group_offsets(beam_widths, grid_x_ctas)
     else:
         # Surplus CTAs mostly wait at barriers unless a parent has many children.

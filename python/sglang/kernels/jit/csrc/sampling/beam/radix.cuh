@@ -53,6 +53,10 @@ SGL_DEVICE int winner_rank(
     tie_break_key = combine_key_bits(winner_logit_keys[winner_idx], winner_score_key);
   }
   int num_ahead = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+  // On SM100, four-way unrolling keeps score loads ahead of their comparisons.
+#pragma unroll 4
+#endif
   for (int i = device::get_lane_id(); i < retained_count; i += 32) {
     const auto other_score_key = winner_score_keys[i];
     bool ahead = other_score_key > winner_score_key;
