@@ -18,18 +18,20 @@ constexpr int RADIX_DIGIT_BITS = (32 + RADIX_PASSES_PER_32_BITS - 1) / RADIX_PAS
 constexpr int RADIX_BINS = 1 << RADIX_DIGIT_BITS;
 constexpr int MAX_WINNERS = RADIX_BINS;  // The parent tie-break pass needs one bin per parent.
 
-// CTA-local int32 scratch starts with one sum per warp.
+// scan_scratch per CTA (int32 indices, descending digit scan).
+// | 0..7 warp totals | 8 cutoff digit | 9 remaining_k | 10 cutoff_bin_count |
+// Each warp sums 256 bin counts. The cutoff digit selects the bin containing the kth candidate.
+// remaining_k is the 1-based rank in that bin. cutoff_bin_count is its size.
 constexpr int AUX_CUTOFF_DIGIT = WARPS_PER_CTA;
 constexpr int AUX_REMAINING_K = AUX_CUTOFF_DIGIT + 1;
 constexpr int AUX_CUTOFF_BIN_COUNT = AUX_REMAINING_K + 1;
 constexpr int CTA_AUX_I32_COUNT = AUX_CUTOFF_BIN_COUNT + 1;
 
-// Global state for one request and selection round, in int32 elements.
-// | candidates | winners | histograms[passes][bins] | queue | arrivals |
-// The first two slots count compacted candidates and reserved winner slots.
-// Each pass owns RADIX_BINS entries. Logit tie breaks may recycle a histogram
-// after clearing it and synchronizing the request. The grid shares only
-// request zero's queue counter. Arrivals accumulate until this round ends.
+// selection_state per request (int32 indices).
+// | 0 candidate_count | 1 winner_count | 2..12289 histograms[6][2048] | 12290 next_request | 12291 barrier_arrivals |
+// Decode counts candidates including padding. Radix selection counts reserved winner slots.
+// Logit passes reuse histogram rows. Barrier arrivals accumulate across phases.
+// Device-table decode shares request 0's next_request counter when requests outnumber CTAs.
 constexpr int STATE_CANDIDATE_COUNT = 0;
 constexpr int STATE_WINNER_COUNT = STATE_CANDIDATE_COUNT + 1;
 constexpr int STATE_HISTOGRAMS = STATE_WINNER_COUNT + 1;
@@ -39,39 +41,32 @@ constexpr int RADIX_STATE_I32_COUNT = STATE_BARRIER_ARRIVALS + 1;
 static_assert(RADIX_STATE_I32_COUNT % 2 == 0);
 constexpr int RADIX_STATE_U64_COUNT = RADIX_STATE_I32_COUNT / 2;
 
-// Python allocates one contiguous int64 scratch tensor per launch. The views
-// below borrow global memory until the kernel completes on the launch stream.
-// Inputs (logits and K1 stats), packed outputs and KV snapshots live separately.
-// All layout offsets and workspace_size_u64 count uint64_t elements.
-// After a cast, pointer increments count elements of the new type.
-// Views are contiguous, row-major and non-null unless marked otherwise.
-
-// R = num_requests, W = total_beam_width, M = MAX_WINNERS, K = candidate_capacity.
-// Each request owns one state row and one unsorted winner row.
+// One contiguous global buffer per launch. Inactive tail pointers are null.
+// Inputs, outputs and D1 KV snapshots are separate.
+// All stages    | selection_state | winner_score_keys | candidate_score_keys |
+// D0 tail       | lse_partials |
+// D1/D2 tail    | candidate_logit_keys | winner_logit_keys | optional 4 B pad |
+// For candidate_count <= MAX_WINNERS, D0 skips radix selection and fills winner_score_keys directly.
 //
-// D0    | selection_state | winner_score_keys | candidate_score_keys | lse_partials
-// D1/D2 | selection_state | winner_score_keys | candidate_score_keys | candidate_logit_keys | winner_logit_keys | pad?
+// Packed score keys   high 32 bits                   low 32 bits
+// D0    (prefill)   | sortable(logit)              | ~child_code |
+// D1/D2 (decode)    | sortable(cumulative_score)   | ~flat_id    |
+// flat_id = parent_id * codebook_size + child_code. Logit keys break score ties within a parent.
 //
-// The high 32 bits of both score key arrays hold sortable(logit) at D0
-// and sortable(cumulative_score) at D1/D2. The low bits hold ~child_code
-// and ~flat_id, respectively. Decode also saves sortable(logit) per slot.
-//
-// D0 reserves K = R * codebook_size. Decode reserves K = W * candidate_slots_per_beam.
-// The two uint32_t logit key arrays share one final rounding to 64 bits.
-// winner_logit_keys may start in the upper half of a uint64_t.
+// R = num_requests, M = MAX_WINNERS, K = candidate_capacity.
+// K = R * codebook_size at D0 or total_beam_width * candidate_slots_per_beam at D1/D2.
 struct TrieWorkspaceView {
   int32_t* selection_state;        // [R, RADIX_STATE_I32_COUNT]
-  uint64_t* winner_score_keys;     // [R, M] cutoff survivors awaiting exact ranking
-  uint64_t* candidate_score_keys;  // [K] packed keys, compacted per request on decode
-  float* lse_partials;             // [R, 2, THREADS_PER_CTA] D0 only, else null
-  uint32_t* candidate_logit_keys;  // [K] sortable logit bits on decode, else null
-  uint32_t* winner_logit_keys;     // [R, M] decode only, else null
+  uint64_t* winner_score_keys;     // [R, M] unsorted keys awaiting exact ranking
+  uint64_t* candidate_score_keys;  // [K] unused on the direct D0 path
+  float* lse_partials;             // [R, 2, THREADS_PER_CTA] D0 per request | CTA maxima | shifted exp sums |
+  uint32_t* candidate_logit_keys;  // [K] sortable(logit) in candidate slot order
+  uint32_t* winner_logit_keys;     // [R, M] logit keys in winner slot order
 };
 
 struct TrieWorkspaceLayout {
-  // For a request of beam_width B and codebook_size C, each parent has at most max_degree children.
-  // The first ceil(B / C) parents can pad up to min(B, C) slots each,
-  // adding fewer than 2 * B slots. atomicAdd assigns compact spans with variable offsets.
+  // Decode pads up to ceil(B / C) parents to min(B, C) slots for beam width B and codebook size C.
+  // Padding costs < 2 * B extra slots per request. Parent spans vary in length.
   int32_t candidate_slots_per_beam;  // Amortized capacity per beam.
   int64_t candidate_capacity;        // Total reserved slots. Each request tracks its live candidate_count.
 
@@ -95,7 +90,8 @@ struct TrieWorkspaceLayout {
             is_prefill ? lse_partials_offset_u64 + num_requests * THREADS_PER_CTA
                        : candidate_logit_keys_offset_u64 + (candidate_capacity + num_requests * MAX_WINNERS + 1) / 2) {}
 
-  // base[workspace_size_u64] spans the launch. Bind only the active tail.
+  // Offsets and size count uint64_t elements. Each view uses its own element type.
+  // For odd K, the last candidate and first winner logit keys share one uint64_t.
   TrieWorkspaceView view(uint64_t* base) const {
     TrieWorkspaceView ws;
     ws.selection_state = reinterpret_cast<int32_t*>(base);
@@ -109,19 +105,26 @@ struct TrieWorkspaceLayout {
   }
 };
 
-// Static shared memory per CTA. D0 and table-based decode reuse the histogram
-// for winner score keys after the cutoff barrier. Inline single-row decode leaves
-// the cache unused. Multi-row reductions and the queue broadcast have separate
-// storage in trie.cuh.
+// Per CTA, the histogram and cached winner score keys overlap.
+// | union | warp_scratch (64 B) | scan_scratch (44 B) | padding_code_or_offset (4 B) |
+//
+// Path                            CacheWinners  Union    Winner score keys during ranking
+// D0    prefill                   true          16 KiB   shared memory
+// D1/D2 single-row, device table  true          16 KiB   shared memory
+// D1/D2 single-row, inline        true          16 KiB   global memory (cache reserved but unused)
+// D1/D2 MultiRow, inline          false          8 KiB   global memory
+//
+// MultiRow reduces via warp_partials[8][8] and broadcasts offsets via warp shuffles.
+// trie.cuh allocates warp_partials and next_request_idx outside this struct.
 template <bool CacheWinners>
 struct TrieSharedStorage {
   union {
     int32_t cta_histogram[RADIX_BINS];                                  // [RADIX_BINS] per-pass histogram
-    uint64_t cached_winner_score_keys[CacheWinners ? MAX_WINNERS : 1];  // Cache for exact ranking
+    uint64_t cached_winner_score_keys[CacheWinners ? MAX_WINNERS : 1];  // Score keys only.
   };
-  float warp_scratch[2 * WARPS_PER_CTA];    // [WARPS_PER_CTA, 2] decode pairs, D0 uses the first WARPS_PER_CTA scalars
-  int32_t scan_scratch[CTA_AUX_I32_COUNT];  // Warp sums and cutoff fields
-  int32_t padding_code_or_offset;           // D0 padding code or decode write offset in candidate slots.
+  float warp_scratch[2 * WARPS_PER_CTA];    // D0 uses [0..7], then [0] for LSE. Single-row decode uses 8 LSE pairs.
+  int32_t scan_scratch[CTA_AUX_I32_COUNT];  // Warp totals and cutoff fields.
+  int32_t padding_code_or_offset;           // D0 padding code or single-row candidate offset.
 };
 
 }  // namespace sglang::beam
