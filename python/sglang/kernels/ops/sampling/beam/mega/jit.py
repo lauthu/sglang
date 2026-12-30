@@ -47,13 +47,13 @@ def _jit_selector():
     )
 
 
-def trie_kernel(device, depth, sparse, use_request_table):
+def trie_kernel(device, depth, sparse, use_beam_group_table):
     mod = _jit_selector()
     if mod is None:
         return None
     # Both layouts share run, but Trie can budget different CTA counts.
     suffix = "_".join(make_cpp_args(depth, sparse))
-    capacity = getattr(mod, f"capacity_{suffix}")(device.index, use_request_table)
+    capacity = getattr(mod, f"capacity_{suffix}")(device.index, use_beam_group_table)
     return Kernel(capacity, getattr(mod, f"run_{suffix}")) if capacity else None
 
 

@@ -2,11 +2,17 @@
 
 Depth counts generated semantic ID (SID) codes. D0 chooses A at prefill, D1 chooses B
 given A, and D2 chooses C given AB. **K1** projects the LM head. **K2** selects
-ordered winners per request and remaps KV for continuing decode.
+ordered winners per BeamGroup and remaps KV for continuing decode.
 
-A group is one request. `W` is its beam width, `C` the codebook size, `V` the vocabulary
-size, `H` the hidden dimension, `R` the batch's physical rows and `T = ceil(V / 128)`
-the number of vocabulary tiles per row.
+A **BeamGroup** shares one Top-K. Its width is `W`, the codebook size is `C`,
+the vocabulary size is `V` and the hidden dimension is `H`. Each **BeamRow** is
+one logical input to the step. A **VocabTile** covers up to 128 vocabulary
+entries, with `T = ceil(V / 128)` tiles per row.
+
+A segment contains `G` BeamGroups and `N` BeamRows. At D0, `N = G` root rows.
+At D1/D2, `N = total_beam_width = sum(W_g)` parent rows. Both emit
+`total_beam_width` outputs. Several segments can share a projection with
+`R` physical rows, so `R` can exceed `N`.
 
 ## Predict the route
 
@@ -34,7 +40,7 @@ flowchart TD
   G -->|Yes| H[Group by kernel, final step and KV length]
   H --> I{Segment accepted before launch?}
   I -->|Yes| J[Mega K2]
-  I -->|No, multiple requests| K[Retry smaller segments]
+  I -->|No, multiple groups| K[Retry smaller segments]
   K --> I
   I -->|Declined singleton| L[Merge tile statistics if present]
   G -->|No| L
@@ -71,7 +77,7 @@ flowchart TD
   B --> C["D1 hidden [W,H]"]
   C --> D["K1 active logits [W,C] and packed tile statistics [W,T]"]
   D --> K[Score legal children and snapshot old KV]
-  K --> L[Find global cutoff and rank winners within the request]
+  K --> L[Find global cutoff and rank winners within the BeamGroup]
   L --> M["AB prefixes [W,2] and KV by winning parent"]
   M --> N[Full K1 and dense or CSR selection at D2]
   N --> O[Final ordered ABC beams, no KV remap]
@@ -101,36 +107,45 @@ Low score bits and close ties can change. Exact NaN ordering is unspecified.
 See the [precision tests](../../test/registered/kernels/ops/sampling/test_mega_beam_reduction.py)
 and [trie replay and KV tests](../../test/registered/kernels/ops/sampling/test_mega_beam_trie.py).
 
-## How K2 reads requests
+## How K2 reads BeamGroups
 
 Each arithmetic specialization has one CUDA entry point for both
-[request layouts](../../python/sglang/kernels/jit/csrc/sampling/beam/params.cuh).
-A request describes the physical logit rows, output offset and any borrowed
+[group layouts](../../python/sglang/kernels/jit/csrc/sampling/beam/params.cuh).
+Each group record describes the physical logit rows, output offset and any borrowed
 device pointers. Its beam width is independent of the record count.
 
 * **Inline.** The launcher copies up to eight records into the kernel arguments
-  by value and passes a null `request_table`. Inline Trie decode requires equal
-  beam widths and enough resident CTAs for every request.
+  by value and passes a null `beam_group_table`. Inline Trie decode requires equal
+  beam widths and enough resident CTAs for every group.
 * **Device table.** The launcher uploads one contiguous array of records and
-  passes its device address. More than eight requests require this layout.
+  passes its device address. More than eight groups require this layout.
   Trie decode also uses it for mixed widths or an unavailable inline launch.
   The table and the tensors it references must stay alive through execution.
   A captured launch reuses its recorded addresses on every replay.
 
 ## How K2 assigns CTAs
 
-D0 uses a fixed CTA team per request.
+A **CTAGroup** cooperates on one BeamGroup until ranking completes.
+D0 and inline decode use a rectangular grid with the same number of CTAs per group.
 Only Trie decode with a device table appends group boundaries to the records.
 The [launcher](../../python/sglang/kernels/ops/sampling/beam/mega/trie.py) puts
-`min(num_requests, gridDim.x) + 1` int64 offsets at the end of the table.
+`min(num_beam_groups, gridDim.x) + 1` int64 offsets at the end of the table.
 They start at zero and end at `gridDim.x`. Consecutive offsets delimit each
-team's range of CTA indices. Every resident team gets one CTA, then the
+CTAGroup's range of CTA indices. Each active group gets one CTA, then the
 remaining CTAs are divided in proportion to beam width. Above capacity,
-each CTA claims another request from the queue as it finishes.
+each CTA claims another group from the queue as it finishes.
 
 Trie decode reserves 12 bytes per candidate across `sum(widths) * min(C, max_degree + 2)`
-slots, plus per-request state and winners. Teams using the table reuse histogram
-storage for winner keys. The graph pool owns pinned descriptors through replay.
+slots, plus per-group state and retained keys. Device-table decode reuses the shared
+histogram storage for retained score keys. The graph pool owns pinned descriptors through replay.
+
+The [candidate generation paths](../../python/sglang/kernels/jit/csrc/sampling/beam/schedule.cuh)
+name the threads generating **valid** children. CTAPerRow uses a CTA per BeamRow.
+WarpPerRow uses one warp per BeamRow, up to eight rows per iteration. All warps
+still participate in the first LSE reduction for every row. The CTAGroup shares
+padding for parent 0 in WarpPerRow and selects the top k in both paths.
+The radix cutoff may retain more than `W` candidates. Exact ranking determines
+which of them win.
 
 ## Two independent graph decisions
 

@@ -12,7 +12,7 @@ from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.gemm.beam.trie_head_projection import merge_tile_stats
 from sglang.kernels.ops.sampling.beam import common
 from sglang.kernels.ops.sampling.beam.common import (
-    MAX_INLINE_REQUESTS,
+    MAX_INLINE_BEAM_GROUPS,
     MAX_WINNERS,
     RADIX_BINS,
     RADIX_PASSES_PER_64_BITS,
@@ -61,7 +61,7 @@ class TestBeamLaunchArguments(CustomTestCase):
     def test_decode_segment_retains_prefixes_across_upload_retry(self):
         widths = [2, 3]
         logits = torch.empty(sum(widths), 8)
-        prefixes = common.request_tensors(
+        prefixes = common.beam_group_tensors(
             torch.zeros(sum(widths), 2, dtype=torch.int64),
             widths,
             logits.device,
@@ -106,13 +106,13 @@ class TestBeamLaunchArguments(CustomTestCase):
         # without ever treating a corrupt descriptor as a device pointer.
         count = 97
         payload = torch.arange(count, dtype=torch.int64)
-        request_records = payload.tolist()
+        beam_group_records = payload.tolist()
         with torch.cuda.stream(torch.cuda.Stream()):
-            warm = common.upload_records(request_records, "cuda")
+            warm = common.upload_records(beam_group_records, "cuda")
             self.assertTrue(torch.equal(warm.cpu(), payload))
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                device_records = common.upload_records(request_records, "cuda")
+                device_records = common.upload_records(beam_group_records, "cuda")
             for poison in (-2, -3):
                 buffers = [
                     torch.empty(count, dtype=torch.int64, pin_memory=True).fill_(poison)
@@ -160,7 +160,7 @@ class TestMegaBeamTrie(CustomTestCase):
         )
         self.assertTrue(
             layout.records(
-                MAX_INLINE_REQUESTS,
+                MAX_INLINE_BEAM_GROUPS,
                 THREADS_PER_CTA,
                 RADIX_PASSES_PER_64_BITS,
                 RADIX_BINS,
@@ -168,9 +168,9 @@ class TestMegaBeamTrie(CustomTestCase):
                 RADIX_STATE_I32_COUNT,
             )
         )
-        # D0 uses one full codebook per request. D1 and D2 share a layout
+        # D0 uses one full codebook per group. D1 and D2 share a layout
         # for both dense and CSR indices. Exercise even and odd candidate logit
-        # key counts, including compact batches with multiple requests.
+        # key counts, including compact batches with multiple groups.
         for args, candidate_capacity in (
             ((9, 171, 8192, 31, True), 9 * 8192),
             ((1, 37, 256, 37, False), 37 * 39),
@@ -210,7 +210,7 @@ class TestMegaBeamTrie(CustomTestCase):
         empty=False,
         vocab_size=_FIXTURE_VOCAB,
     ):
-        # Include leaders outside this launch, in reverse request order.
+        # Include leaders outside this launch, in reverse group order.
         leaders = [11, 1, *range(10, 1, -1)][: len(widths)]
         token_start = 32000
         gen = torch.Generator(device="cuda").manual_seed(1219)
@@ -376,12 +376,12 @@ class TestMegaBeamTrie(CustomTestCase):
 
     def test_prefill_table_residency(self):
         # D0 merges one FP32 pair per CTA. A smaller table grid can change
-        # the addition order, or reject a batch of wide requests outright.
+        # the addition order, or reject a batch of wide groups outright.
         device = torch.device("cuda", torch.cuda.current_device())
         self.assertTrue(mega_trie.prepare_trie_selector(device, _FIXTURE_VOCAB))
         inline = mega_trie._trie_module(device, 0, False, prepared_only=True)
         table = mega_trie._trie_module(
-            device, 0, False, use_request_table=True, prepared_only=True
+            device, 0, False, use_beam_group_table=True, prepared_only=True
         )
         props = torch.cuda.get_device_properties(device)
         inline_ctas_per_sm = 5 if props.major == 12 else 4
@@ -391,7 +391,7 @@ class TestMegaBeamTrie(CustomTestCase):
         self.assertEqual(table.capacity, 5 * props.multi_processor_count)
 
     def test_prefill_inline_and_table_bits(self):
-        # At V=65536 both grids use 32 CTAs per row. Crossing the eight-request
+        # At V=65536 both grids use 32 CTAs per row. Crossing the eight-group
         # boundary must keep the same FP32 reduction order, even on graph replay.
         device = torch.device("cuda", torch.cuda.current_device())
         self.assertTrue(prepare_trie_prefill(device, 65536))
@@ -457,7 +457,7 @@ class TestMegaBeamTrie(CustomTestCase):
         tiles=_FIXTURE_TILES,
         wide_parent=False,
     ):
-        # K1 retains requests in other chunks and at other depths.
+        # K1 retains groups in other chunks and at other depths.
         # Neither the leaders nor the tails in this launch need be adjacent.
         total_beam_width = sum(widths)
         num_logit_rows = total_beam_width + 4 * int(subset)
@@ -590,13 +590,13 @@ class TestMegaBeamTrie(CustomTestCase):
         )
         if len(widths) > 1:
             # Reject an out-of-range member of an otherwise valid bucket
-            # before any request has written back its KV remap.
+            # before any group has written back its KV remap.
             invalid = [*tail_starts[:-1], num_logit_rows]
             self.assertIsNone(try_select_trie(**dict(candidate, tail_starts=invalid)))
         self.assertTrue(torch.equal(req_to_token, reference_req_to_token))
         compare(try_select_trie(**candidate))
         if len(widths) > 1:
-            # Each request owns its frontier in the scheduler. Separate backing
+            # Each group owns its frontier in the scheduler. Separate backing
             # allocations and a nonzero offset expose assumptions of contiguity.
             def pieces(packed_tensor):
                 parts = []
@@ -634,7 +634,7 @@ class TestMegaBeamTrie(CustomTestCase):
         replay()
 
         if len(widths) > 1:
-            # Only the first request needs to refine tied scores into the
+            # Only the first group needs to refine tied scores into the
             # logical flat ID. Independent barriers must tolerate extra passes.
             parent_scores[: widths[0]].zero_()
             for rs in (slice(0, 1), slice(num_leaders, num_leaders + widths[0] - 1)):
@@ -763,18 +763,20 @@ class TestMegaBeamTrie(CustomTestCase):
             with self.subTest(widths=widths):
                 self._check(1, widths, 8192, wide_parent=True)
 
-    def test_persistent_decode_more_than_eight_requests(self):
+    def test_decode_more_than_eight_beam_groups(self):
         widths = [64, 37, 51, 129, 255, 256, 257, 67, 65, 128, 513]
         self._check(1, widths, 256, subset=True)
         self._check(2, widths, 8192, sparse=True, subset=True)
 
     def test_persistent_cta_group_boundaries(self):
         # Missing even one CTA from the final CTA group would deadlock its barrier.
-        for num_requests in (4, 9, 32):
-            widths = ([512, 1024, 2000] * 11)[:num_requests]
+        for num_beam_groups in (4, 9, 32):
+            widths = ([512, 1024, 2000] * 11)[:num_beam_groups]
             for cta_capacity in (1, 3, 9, 37, 528, 592):
                 cta_offsets = mega_trie._cta_group_offsets(widths, cta_capacity)
-                self.assertEqual(len(cta_offsets), min(cta_capacity, num_requests) + 1)
+                self.assertEqual(
+                    len(cta_offsets), min(cta_capacity, num_beam_groups) + 1
+                )
                 self.assertEqual((cta_offsets[0], cta_offsets[-1]), (0, cta_capacity))
                 self.assertTrue(
                     all(
@@ -789,7 +791,7 @@ class TestMegaBeamTrie(CustomTestCase):
 
     def test_mixed_width_cta_budget(self):
         device = torch.device("cuda", torch.cuda.current_device())
-        kernel = mega_trie._trie_module(device, 2, False, use_request_table=True)
+        kernel = mega_trie._trie_module(device, 2, False, use_beam_group_table=True)
         for widths, target in (([32, 128], 192), ([64] * 9, kernel.capacity)):
             with (
                 self.subTest(widths=widths),
@@ -801,7 +803,7 @@ class TestMegaBeamTrie(CustomTestCase):
                 offsets.assert_called_with(widths, min(kernel.capacity, target))
 
     def test_persistent_reuses_resident_ctas(self):
-        # Three mixed-width requests exactly fill the grid. Further requests
+        # Three mixed-width groups exactly fill the grid. Further groups
         # reuse individual CTAs without re-entering the grid barrier.
         compile_module = mega_trie._trie_module
 
@@ -812,14 +814,14 @@ class TestMegaBeamTrie(CustomTestCase):
         with patch.object(mega_trie, "_trie_module", side_effect=limited):
             widths = [33, 257, 67, 65, 128, 513, 32]
             for batch in (widths[:3], widths):
-                with self.subTest(num_requests=len(batch)):
+                with self.subTest(num_beam_groups=len(batch)):
                     self._check(1, batch, 256, subset=True)
                     self._check(2, batch, 256, subset=True)
                     self._check(2, batch, 8192, sparse=True, subset=True)
 
     def test_decode_ffi_checks_table_and_tiles(self):
         device = torch.device("cuda", torch.cuda.current_device())
-        kernel = mega_trie._trie_module(device, 2, False, use_request_table=True)
+        kernel = mega_trie._trie_module(device, 2, False, use_beam_group_table=True)
         key = (device, 2, False, True)
         modules = mega_trie._trie_module.modules
 

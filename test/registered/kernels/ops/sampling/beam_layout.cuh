@@ -7,23 +7,26 @@
 
 namespace sglang::beam {
 
-static_assert(offsetof(TriePrefillRequest, parent_scores) ==
+static_assert(offsetof(TriePrefillBeamGroup, parent_scores) ==
               0 * sizeof(int64_t));
-static_assert(offsetof(TriePrefillRequest, leader_row) == 1 * sizeof(int64_t));
-static_assert(offsetof(TriePrefillRequest, beam_width) == 2 * sizeof(int64_t));
-static_assert(offsetof(TriePrefillRequest, output_offset) ==
+static_assert(offsetof(TriePrefillBeamGroup, leader_row) ==
+              1 * sizeof(int64_t));
+static_assert(offsetof(TriePrefillBeamGroup, beam_width) ==
+              2 * sizeof(int64_t));
+static_assert(offsetof(TriePrefillBeamGroup, output_offset) ==
               3 * sizeof(int64_t));
 
-static_assert(offsetof(TrieDecodeRequest, prefix_codes) == 0 * sizeof(int64_t));
-static_assert(offsetof(TrieDecodeRequest, parent_scores) ==
+static_assert(offsetof(TrieDecodeBeamGroup, prefix_codes) ==
+              0 * sizeof(int64_t));
+static_assert(offsetof(TrieDecodeBeamGroup, parent_scores) ==
               1 * sizeof(int64_t));
-static_assert(offsetof(TrieDecodeRequest, kv_rows) == 2 * sizeof(int64_t));
-static_assert(offsetof(TrieDecodeRequest, beam_width) == 3 * sizeof(int64_t));
-static_assert(offsetof(TrieDecodeRequest, leader_row) == 4 * sizeof(int64_t));
-static_assert(offsetof(TrieDecodeRequest, tail_start_row) ==
+static_assert(offsetof(TrieDecodeBeamGroup, kv_rows) == 2 * sizeof(int64_t));
+static_assert(offsetof(TrieDecodeBeamGroup, beam_width) == 3 * sizeof(int64_t));
+static_assert(offsetof(TrieDecodeBeamGroup, leader_row) == 4 * sizeof(int64_t));
+static_assert(offsetof(TrieDecodeBeamGroup, tail_start_row) ==
               5 * sizeof(int64_t));
-static_assert(offsetof(TrieDecodeRequest, kv_start) == 6 * sizeof(int64_t));
-static_assert(offsetof(TrieDecodeRequest, output_offset) ==
+static_assert(offsetof(TrieDecodeBeamGroup, kv_start) == 6 * sizeof(int64_t));
+static_assert(offsetof(TrieDecodeBeamGroup, output_offset) ==
               7 * sizeof(int64_t));
 
 // Keep the original per-CTA and per-round footprints, including the queue
@@ -42,10 +45,11 @@ static_assert(sizeof(TrieSharedStorage<false>) ==
               histogram_bytes + trie_tail_bytes);
 static_assert(sizeof(TrieSharedStorage<true>) ==
               MAX_WINNERS * sizeof(uint64_t) + trie_tail_bytes);
-inline bool check_constants(int inline_requests, int threads,
+inline bool check_constants(int inline_beam_groups, int threads,
                             int passes_per_64_bits, int bins, int max_winners,
                             int state_i32_count) {
-  return MAX_INLINE_REQUESTS == inline_requests && THREADS_PER_CTA == threads &&
+  return MAX_INLINE_BEAM_GROUPS == inline_beam_groups &&
+         THREADS_PER_CTA == threads &&
          RADIX_PASSES_PER_64_BITS == passes_per_64_bits && RADIX_BINS == bins &&
          MAX_WINNERS == max_winners && RADIX_STATE_I32_COUNT == state_i32_count;
 }
@@ -76,11 +80,11 @@ struct PackedRegions {
 // Check the entire launch, including the boundary between the two uint32_t
 // arrays.
 inline int64_t trie_workspace_size_u64(tvm::ffi::TensorView scratch,
-                                       int num_requests, int total_beam_width,
-                                       int codebook_size, int max_degree,
-                                       bool is_prefill,
+                                       int num_beam_groups,
+                                       int total_beam_width, int codebook_size,
+                                       int max_degree, bool is_prefill,
                                        int64_t candidate_capacity) {
-  const TrieWorkspaceLayout layout(num_requests, total_beam_width,
+  const TrieWorkspaceLayout layout(num_beam_groups, total_beam_width,
                                    codebook_size, max_degree, is_prefill);
   CHECK_HOST(layout.workspace_size_u64 == scratch.size(0));
   CHECK_HOST(layout.candidate_capacity == candidate_capacity);
@@ -88,16 +92,16 @@ inline int64_t trie_workspace_size_u64(tvm::ffi::TensorView scratch,
       static_cast<uint64_t *>(scratch.data_ptr()); // [workspace_size_u64]
   const auto view = layout.view(base);
   PackedRegions regions(base);
-  regions.expect(view.selection_state, num_requests * RADIX_STATE_I32_COUNT);
-  regions.expect(view.winner_score_keys, num_requests * MAX_WINNERS);
+  regions.expect(view.selection_state, num_beam_groups * RADIX_STATE_I32_COUNT);
+  regions.expect(view.winner_score_keys, num_beam_groups * MAX_WINNERS);
   regions.expect(view.candidate_score_keys, candidate_capacity);
   if (is_prefill) {
     CHECK_HOST(!view.candidate_logit_keys && !view.winner_logit_keys);
-    regions.expect(view.lse_partials, num_requests * 2 * THREADS_PER_CTA);
+    regions.expect(view.lse_partials, num_beam_groups * 2 * THREADS_PER_CTA);
   } else {
     CHECK_HOST(!view.lse_partials);
     regions.expect(view.candidate_logit_keys, candidate_capacity);
-    regions.expect(view.winner_logit_keys, num_requests * MAX_WINNERS);
+    regions.expect(view.winner_logit_keys, num_beam_groups * MAX_WINNERS);
   }
   return regions.workspace_size_u64();
 }

@@ -9,7 +9,7 @@
 namespace sglang::beam {
 
 // All spans below are contiguous, indexed in elements and non-null unless
-// marked optional. Each request owns disjoint global slices for a selection
+// marked optional. Each group owns disjoint global slices for a selection
 // round. Each CTA reuses its own shared scratch between passes.
 
 SGL_DEVICE uint32_t sortable(float value) {
@@ -133,7 +133,7 @@ SGL_DEVICE int choose_cutoff_digit(
   return scan_scratch[AUX_CUTOFF_DIGIT];
 }
 
-// All CTAs in a request scan the same combined histogram and agree on the cutoff prefix.
+// All CTAs in a CTAGroup scan the same combined histogram and agree on the cutoff prefix.
 struct Radix {
   int* selection_state;                  // Global [RADIX_STATE_I32_COUNT] counters, histograms and barrier.
   int* cta_histogram;                    // Shared [RADIX_BINS] counts by digit.
@@ -203,11 +203,11 @@ struct Radix {
 // Each recycled row is cleared before reuse. The final barrier publishes unsorted keys for exact ranking.
 template <bool UseLogitTieBreak, int MinPasses = 2>
 SGL_DEVICE int select_topk(
-    int* selection_state,                  // Global [RADIX_STATE_I32_COUNT] for this request.
+    int* selection_state,                  // Global [RADIX_STATE_I32_COUNT] for this group.
     uint64_t* winner_score_keys,           // Global [MAX_WINNERS] unsorted cutoff survivors.
     const uint64_t* candidate_score_keys,  // Global [candidate_count] packed keys.
     const uint32_t* candidate_logit_keys,  // Global [candidate_count] sortable logits, null at D0.
-    uint32_t* winner_logit_keys,           // Global [MAX_WINNERS] in winner slot order, null at D0.
+    uint32_t* winner_logit_keys,           // Global [MAX_WINNERS] in retained slot order, null at D0.
     int* cta_histogram,                    // Shared [RADIX_BINS] seeded by the producer.
     int* scan_scratch,                     // Shared [CTA_AUX_I32_COUNT] for the cutoff scan.
     int candidate_count,

@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Trie execution paths. R = num_requests, X = gridDim.x.
-// Stage  Request storage  Grid    Request scheduling                         Candidate generation
-// D0     Inline           (X, R)  Rectangular, X CTAs per request           -
-// D0     Device table     (X, R)  Rectangular, X CTAs per request           -
-// D1/D2  Inline           (X, R)  Rectangular, X CTAs per request           CTAPerRow
-// D1/D2  Inline           (X, R)  Rectangular, X CTAs per request           WarpPerRow
-// D1/D2  Device table     (X, 1)  Flat, width-weighted groups (R <= X)      CTAPerRow
-// D1/D2  Device table     (X, 1)  Queue, one CTA per active request (R > X) CTAPerRow
+// G = num_beam_groups, X = gridDim.x.
+// Stage  Group storage  Grid    CTA scheduling             Candidate generation
+// D0     Inline         (X, G)  Rectangular                -
+// D0     Device table   (X, G)  Rectangular                -
+// D1/D2  Inline         (X, G)  Rectangular                CTAPerRow
+// D1/D2  Inline         (X, G)  Rectangular                WarpPerRow
+// D1/D2  Device table   (X, 1)  Width-weighted (G <= X)    CTAPerRow
+// D1/D2  Device table   (X, 1)  Queue (G > X)              CTAPerRow
 //
+// Rectangular grids use X CTAs per BeamGroup. Flat grids share X CTAs across all groups.
 // Python computes the group boundaries in mega/trie.py. See params.cuh for
 // their storage and trie_jit.cuh for the grid and WarpPerRow launch conditions.
 
@@ -19,19 +20,19 @@
 
 namespace sglang::beam {
 
-// Rank and size within the CTAs cooperating on one request. Membership stays
-// fixed through the last barrier for that request. A grid row is the default group.
+// Rank and size within the CTAs cooperating on one BeamGroup. Membership stays
+// fixed through the last barrier for that group. A grid row is the default group.
 struct CTAGroup {
   int32_t rank = static_cast<int32_t>(blockIdx.x);
   int32_t size = static_cast<int32_t>(gridDim.x);
 };
 
-// Each request starts at round 1 with zero arrivals. All CTAs in the group
+// Each BeamGroup starts at round 1 with zero arrivals. All CTAs in the CTAGroup
 // visit the same rounds in order. Each contributes one arrival per round,
 // so the counter never needs resetting between barriers. A lone CTA uses
 // only the block barriers.
 SGL_DEVICE int cta_group_sync(
-    int* selection_state,  // [RADIX_STATE_I32_COUNT] for this request
+    int* selection_state,  // [RADIX_STATE_I32_COUNT] for this group
     int barrier_round,
     CTAGroup ctas = {}) {
   __syncthreads();
@@ -48,15 +49,15 @@ SGL_DEVICE int cta_group_sync(
 // Device-table decode partitions gridDim.x CTAs by consecutive group boundaries.
 // Example for widths [512, 1024, 2048] and offsets [0, 2, 5, 10]
 // CTA IDs    | 0 1 | 2 3 4 | 5 6 7 8 9 |
-// Request    |  0  |   1   |     2     |
-// When requests outnumber CTAs, each CTA starts with one request and claims more from the queue.
-SGL_DEVICE int32_t locate_request(
-    const int64_t* cta_group_offsets,  // [min(num_requests, gridDim.x) + 1] boundaries in CTA units
-    int32_t num_requests,
+// BeamGroup  |  0  |   1   |     2     |
+// When groups outnumber CTAs, each CTA starts with one group and claims more from the queue.
+SGL_DEVICE int32_t locate_beam_group(
+    const int64_t* cta_group_offsets,  // [min(num_beam_groups, gridDim.x) + 1] boundaries in CTA units
+    int32_t num_beam_groups,
     CTAGroup& ctas) {
   const int32_t cta = blockIdx.x;
   const int32_t cta_capacity = gridDim.x;
-  int32_t lo = 0, hi = min(num_requests, cta_capacity);
+  int32_t lo = 0, hi = min(num_beam_groups, cta_capacity);
   while (lo + 1 < hi) {
     const int32_t mid = (lo + hi) / 2;
     if (cta_group_offsets[mid] <= cta) {
@@ -70,19 +71,19 @@ SGL_DEVICE int32_t locate_request(
   return lo;
 }
 
-// Only single-CTA groups can claim more work. The first gridDim.x requests
-// are already assigned. Request 0's queue counter counts subsequent claims.
+// Only single-CTA groups can claim more work. The first gridDim.x groups
+// are already assigned. BeamGroup 0's queue counter counts subsequent claims.
 SGL_DEVICE int32_t claim_next_request(
-    int32_t* selection_state  // [num_requests, RADIX_STATE_I32_COUNT] shared across the grid
+    int32_t* selection_state  // [num_beam_groups, RADIX_STATE_I32_COUNT] shared across the grid
 ) {
   __shared__ int32_t next_request_idx;
   const int32_t cta_capacity = gridDim.x;
   if (threadIdx.x == 0) next_request_idx = cta_capacity + atomicAdd(selection_state + STATE_NEXT_REQUEST, 1);
   // Publish the index, then wait for every thread to read it before reuse.
   __syncthreads();
-  const int32_t request_idx = next_request_idx;
+  const int32_t beam_group_idx = next_request_idx;
   __syncthreads();
-  return request_idx;
+  return beam_group_idx;
 }
 
 }  // namespace sglang::beam

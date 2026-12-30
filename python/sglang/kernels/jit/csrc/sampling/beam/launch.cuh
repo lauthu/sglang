@@ -14,7 +14,7 @@
 namespace sglang::beam {
 using Tensor = tvm::ffi::TensorView;
 using OptionalTensor = tvm::ffi::Optional<Tensor>;
-using RequestRecords = tvm::ffi::Array<int64_t>;
+using BeamGroupRecords = tvm::ffi::Array<int64_t>;
 
 // The compiler chooses static shared memory and register allocation per
 // specialization. Use the same kernel for the occupancy query and launch.
@@ -47,35 +47,36 @@ inline T* optional_ptr(const OptionalTensor& t) {
 }
 
 // Copy inline records by value or borrow the device table described in params.cuh.
-template <typename Request>
-inline void bind_requests(
-    Requests<Request>& p,                   // Kernel parameters passed by value
-    host::SymbolicDevice& dev,              // Device bound to the projection logits
-    int32_t num_requests,                   // Number of records R, excluding CTA offsets
-    const RequestRecords& request_records,  // Host [R * record_size_i64], empty in table mode
-    const OptionalTensor& request_table,    // Device int64[R * record_size_i64 + num_cta_offsets]
-    int32_t num_cta_offsets = 0             // Trailing int64 CTA boundaries for decode only
+template <typename BeamGroup>
+inline void bind_beam_groups(
+    BeamGroups<BeamGroup>& p,                    // Kernel parameters passed by value
+    host::SymbolicDevice& dev,                   // Device bound to the projection logits
+    int32_t num_beam_groups,                     // Number of records G, excluding CTA offsets
+    const BeamGroupRecords& beam_group_records,  // Host [G * record_size_i64], empty in table mode
+    const OptionalTensor& beam_group_table,      // Device int64[G * record_size_i64 + num_cta_offsets]
+    int32_t num_cta_offsets = 0                  // Trailing int64 CTA boundaries for decode only
 ) {
-  constexpr int record_size_i64 = sizeof(Request) / sizeof(int64_t);
-  static_assert(std::is_trivially_copyable_v<Request>);
-  CHECK_HOST(num_requests > 0 && num_requests <= INT32_MAX / RADIX_STATE_I32_COUNT);
-  p.num_requests = num_requests;
-  if (request_table.has_value()) {
-    auto device_records = request_table.value();
-    host::TensorMatcher({int64_t{num_requests} * record_size_i64 + num_cta_offsets})  //
+  constexpr int record_size_i64 = sizeof(BeamGroup) / sizeof(int64_t);
+  static_assert(std::is_trivially_copyable_v<BeamGroup>);
+  CHECK_HOST(num_beam_groups > 0 && num_beam_groups <= INT32_MAX / RADIX_STATE_I32_COUNT);
+  p.num_beam_groups = num_beam_groups;
+  if (beam_group_table.has_value()) {
+    auto device_records = beam_group_table.value();
+    host::TensorMatcher({int64_t{num_beam_groups} * record_size_i64 + num_cta_offsets})  //
         .with_device(dev)
         .with_dtype<int64_t>()
         .verify(device_records);
-    p.request_table = static_cast<const Request*>(device_records.data_ptr());
-    CHECK_HOST(p.request_table != nullptr);
+    p.beam_group_table = static_cast<const BeamGroup*>(device_records.data_ptr());
+    CHECK_HOST(p.beam_group_table != nullptr);
   } else {
-    p.request_table = nullptr;
-    CHECK_HOST(num_requests <= MAX_INLINE_REQUESTS && request_records.size() == num_requests * record_size_i64);
-    for (int i = 0; i < num_requests; i++) {
-      int64_t record[record_size_i64];  // Host staging for one request, copied before the next iteration.
+    p.beam_group_table = nullptr;
+    CHECK_HOST(
+        num_beam_groups <= MAX_INLINE_BEAM_GROUPS && beam_group_records.size() == num_beam_groups * record_size_i64);
+    for (int i = 0; i < num_beam_groups; i++) {
+      int64_t record[record_size_i64];  // Host staging for one group, copied before the next iteration.
       for (int j = 0; j < record_size_i64; j++)
-        record[j] = request_records[i * record_size_i64 + j];
-      std::memcpy(&p.inline_requests[i], record, sizeof(Request));
+        record[j] = beam_group_records[i * record_size_i64 + j];
+      std::memcpy(&p.inline_beam_groups[i], record, sizeof(BeamGroup));
     }
   }
 }

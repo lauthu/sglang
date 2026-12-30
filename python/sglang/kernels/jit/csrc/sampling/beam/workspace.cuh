@@ -27,11 +27,11 @@ constexpr int AUX_REMAINING_K = AUX_CUTOFF_DIGIT + 1;
 constexpr int AUX_CUTOFF_BIN_COUNT = AUX_REMAINING_K + 1;
 constexpr int CTA_AUX_I32_COUNT = AUX_CUTOFF_BIN_COUNT + 1;
 
-// selection_state per request (int32 indices).
+// selection_state per BeamGroup (int32 indices).
 // | 0 candidate_count | 1 winner_count | 2..12289 histograms[6][2048] | 12290 next_request | 12291 barrier_arrivals |
-// Decode counts candidates including padding. Radix selection counts reserved winner slots.
-// Logit passes reuse histogram rows. Barrier arrivals accumulate across rounds within each request.
-// Device-table decode shares request 0's next_request counter when requests outnumber CTAs.
+// Decode counts candidates including padding. Radix selection counts reserved slots for retained candidates.
+// Logit passes reuse histogram rows. Barrier arrivals accumulate across rounds within each group.
+// Device-table decode shares BeamGroup 0's next_request counter when groups outnumber CTAs.
 constexpr int STATE_CANDIDATE_COUNT = 0;
 constexpr int STATE_WINNER_COUNT = STATE_CANDIDATE_COUNT + 1;
 constexpr int STATE_HISTOGRAMS = STATE_WINNER_COUNT + 1;
@@ -53,22 +53,22 @@ constexpr int RADIX_STATE_U64_COUNT = RADIX_STATE_I32_COUNT / 2;
 // D1/D2 (decode)    | sortable(cumulative_score)   | ~flat_id    |
 // flat_id = parent_id * codebook_size + child_code. Logit keys break score ties within a parent.
 //
-// R = num_requests, M = MAX_WINNERS, K = candidate_capacity.
-// K = R * codebook_size at D0 or total_beam_width * candidate_slots_per_beam at D1/D2.
+// G = num_beam_groups, M = MAX_WINNERS, K = candidate_capacity.
+// K = G * codebook_size at D0 or total_beam_width * candidate_slots_per_beam at D1/D2.
 struct TrieWorkspaceView {
-  int32_t* selection_state;        // [R, RADIX_STATE_I32_COUNT]
-  uint64_t* winner_score_keys;     // [R, M] unsorted keys awaiting exact ranking
+  int32_t* selection_state;        // [G, RADIX_STATE_I32_COUNT]
+  uint64_t* winner_score_keys;     // [G, M] unsorted keys awaiting exact ranking
   uint64_t* candidate_score_keys;  // [K] unused on the direct D0 path
-  float* lse_partials;             // [R, 2, THREADS_PER_CTA] D0 per request | CTA maxima | shifted exp sums |
+  float* lse_partials;             // [G, 2, THREADS_PER_CTA] D0 per group | CTA maxima | shifted exp sums |
   uint32_t* candidate_logit_keys;  // [K] sortable(logit) in candidate slot order
-  uint32_t* winner_logit_keys;     // [R, M] logit keys in winner slot order
+  uint32_t* winner_logit_keys;     // [G, M] logit keys in retained slot order
 };
 
 struct TrieWorkspaceLayout {
-  // Decode pads up to ceil(B / C) parents to min(B, C) slots for beam width B and codebook size C.
-  // Padding costs < 2 * B extra slots per request. Parent spans vary in length.
+  // Decode pads up to ceil(W / C) parents to min(W, C) slots for beam width W and codebook size C.
+  // Padding costs < 2 * W extra slots per group. Parent spans vary in length.
   int32_t candidate_slots_per_beam;  // Amortized capacity per beam.
-  int64_t candidate_capacity;        // Total reserved slots. Each request tracks its live candidate_count.
+  int64_t candidate_capacity;        // Total reserved slots. Each group tracks its live candidate_count.
 
   // selection_state starts at base. winner_logit_keys follows candidate_logit_keys without padding.
   int64_t winner_score_keys_offset_u64;
@@ -79,16 +79,17 @@ struct TrieWorkspaceLayout {
   int64_t workspace_size_u64;
 
   constexpr TrieWorkspaceLayout(
-      int64_t num_requests, int64_t total_beam_width, int32_t codebook_size, int32_t max_degree, bool is_prefill)
+      int64_t num_beam_groups, int64_t total_beam_width, int32_t codebook_size, int32_t max_degree, bool is_prefill)
       : candidate_slots_per_beam(is_prefill || codebook_size < max_degree + 2 ? codebook_size : max_degree + 2),
-        candidate_capacity((is_prefill ? num_requests : total_beam_width) * candidate_slots_per_beam),
-        winner_score_keys_offset_u64(num_requests * RADIX_STATE_U64_COUNT),
-        candidate_score_keys_offset_u64(winner_score_keys_offset_u64 + num_requests * MAX_WINNERS),
+        candidate_capacity((is_prefill ? num_beam_groups : total_beam_width) * candidate_slots_per_beam),
+        winner_score_keys_offset_u64(num_beam_groups * RADIX_STATE_U64_COUNT),
+        candidate_score_keys_offset_u64(winner_score_keys_offset_u64 + num_beam_groups * MAX_WINNERS),
         lse_partials_offset_u64(is_prefill ? candidate_score_keys_offset_u64 + candidate_capacity : 0),
         candidate_logit_keys_offset_u64(is_prefill ? 0 : candidate_score_keys_offset_u64 + candidate_capacity),
         workspace_size_u64(
-            is_prefill ? lse_partials_offset_u64 + num_requests * THREADS_PER_CTA
-                       : candidate_logit_keys_offset_u64 + (candidate_capacity + num_requests * MAX_WINNERS + 1) / 2) {}
+            is_prefill
+                ? lse_partials_offset_u64 + num_beam_groups * THREADS_PER_CTA
+                : candidate_logit_keys_offset_u64 + (candidate_capacity + num_beam_groups * MAX_WINNERS + 1) / 2) {}
 
   // Offsets and size count uint64_t elements. Each view uses its own element type.
   // For odd K, the last candidate and first winner logit keys share one uint64_t.

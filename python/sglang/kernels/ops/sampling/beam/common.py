@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared beam output types, launch eligibility and per-request descriptors."""
+"""Shared beam output types, launch eligibility and per-group descriptors."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from sglang.kernels.arch import current_arch
 
 # Match params.cuh and workspace.cuh. Each state has two counters, one histogram per
 # radix pass, a queue slot and a barrier counter, all in int32 elements.
-MAX_INLINE_REQUESTS = 8
+MAX_INLINE_BEAM_GROUPS = 8
 THREADS_PER_CTA = 256
 RADIX_PASSES_PER_64_BITS = 6
 RADIX_BINS = 1 << 11
@@ -33,14 +33,16 @@ TRIE_DECODE_STEPS = ((1, False, 1), (2, True, 0))  # depth, final, KV length
 # Mirror workspace.cuh in 64-bit elements. test_jit_workspace_layout checks
 # every C++ region against these allocations without a serving-time FFI call.
 def trie_workspace_size_u64(
-    num_requests, total_beam_width, codebook_size, max_degree, is_prefill
+    num_beam_groups, total_beam_width, codebook_size, max_degree, is_prefill
 ):
     """TrieWorkspaceLayout.workspace_size_u64 for one field-major launch."""
-    winner_slots = num_requests * MAX_WINNERS
-    state_and_winners_u64 = num_requests * RADIX_STATE_U64_COUNT + winner_slots
+    winner_slots = num_beam_groups * MAX_WINNERS
+    state_and_winners_u64 = num_beam_groups * RADIX_STATE_U64_COUNT + winner_slots
     if is_prefill:
         # One key per code and a pair of FP32 partials per possible CTA.
-        return state_and_winners_u64 + num_requests * (codebook_size + THREADS_PER_CTA)
+        return state_and_winners_u64 + num_beam_groups * (
+            codebook_size + THREADS_PER_CTA
+        )
     # Padding on the first ceil(beam_width / codebook_size) parents costs
     # less than two extra slots per beam on average. Writes are compact.
     candidate_slots_per_beam = min(codebook_size, max_degree + 2)
@@ -51,16 +53,16 @@ def trie_workspace_size_u64(
 
 
 class CuteTrieSelection(msgspec.Struct):
-    """Batched trie selection outputs across requests."""
+    """Ordered winners from G BeamGroups, packed by output offset."""
 
-    tokens: torch.Tensor
-    parent_idx: torch.Tensor
-    cum_logprobs: torch.Tensor
-    prefix_codes: torch.Tensor | None
-    old_kv: torch.Tensor | None
-    new_kv: torch.Tensor | None
-    offsets: list[int]
-    row_offsets: list[int]
+    tokens: torch.Tensor  # [total_beam_width] vocabulary IDs
+    parent_idx: torch.Tensor  # [total_beam_width] group-local parent IDs
+    cum_logprobs: torch.Tensor  # [total_beam_width] FP32 scores
+    prefix_codes: torch.Tensor | None  # [total_beam_width, depth + 1] unless final
+    old_kv: torch.Tensor | None  # [total_beam_width, 1] D1 snapshot
+    new_kv: torch.Tensor | None  # [total_beam_width, 1] D1 remap
+    offsets: list[int]  # [G + 1] output boundaries in beams
+    row_offsets: list[int]  # [G + 1] logical input boundaries in BeamRows
 
 
 def supported_arch() -> bool:
@@ -88,8 +90,8 @@ def valid(tensor, device, dtype, shape) -> bool:
     )
 
 
-class RequestTensors(msgspec.Struct, frozen=True):
-    """Device byte addresses[num_requests] and owners of the borrowed views.
+class BeamGroupTensors(msgspec.Struct, frozen=True):
+    """Device byte addresses[num_beam_groups] and owners of the borrowed views.
 
     Entry i points to contiguous [widths[i], *tail] in either its own tensor
     or a slice of [sum(widths), *tail]. Prefill priors use widths[i] = 1.
@@ -99,8 +101,8 @@ class RequestTensors(msgspec.Struct, frozen=True):
     addresses: list[int]
 
 
-def request_tensors(value, widths, device, dtype, tail=()):
-    """Keep a packed tensor intact instead of creating one view per request."""
+def beam_group_tensors(value, widths, device, dtype, tail=()):
+    """Borrow a packed tensor directly or one contiguous view per BeamGroup."""
     if isinstance(value, torch.Tensor):
         if not valid(value, device, dtype, (sum(widths), *tail)):
             return None
@@ -111,20 +113,20 @@ def request_tensors(value, widths, device, dtype, tail=()):
             for width in widths[:-1]:
                 address += width * row_stride_bytes
                 addresses.append(address)
-        return RequestTensors((value,), addresses)
+        return BeamGroupTensors((value,), addresses)
     if value is None or len(value) != len(widths):
         return None
     value = tuple(value)
     for t, w in zip(value, widths, strict=True):
         if not valid(t, device, dtype, (w, *tail)):
             return None
-    return RequestTensors(value, [t.data_ptr() for t in value])
+    return BeamGroupTensors(value, [t.data_ptr() for t in value])
 
 
 def kv_remap_rows(table, rows, starts, length, widths, device):
     """Validate int32 table[num_req_slots, kv_pitch] and spans of length KV slots.
 
-    Each request selects rows[width] and columns [start, start + length).
+    Each group selects rows[width] and columns [start, start + length).
     """
     if (
         starts is None
@@ -138,7 +140,7 @@ def kv_remap_rows(table, rows, starts, length, widths, device):
         )
     ):
         return None
-    return request_tensors(rows, widths, device, torch.int64)
+    return beam_group_tensors(rows, widths, device, torch.int64)
 
 
 def upload_records(params, device):
@@ -161,20 +163,21 @@ def upload_records(params, device):
 class BeamSegment(msgspec.Struct, frozen=True):
     """Validated launch arguments for a subset of the physical projection.
 
-    offsets and row_offsets are [num_requests + 1] prefix sums in output
-    beams and logical input rows, respectively.
+    For G BeamGroups, offsets and row_offsets are [G + 1] prefix sums in
+    output beams and logical input BeamRows. One BeamGroup consumes one
+    root row at D0 or beam_width parent rows at D1/D2.
 
     The ABI stores raw addresses. Retain the views, even for lazy sequences
     that create new CUDA tensors on each access, until the launch returns.
     """
 
-    logits: torch.Tensor
-    records: list[int]
-    offsets: list[int]
-    row_offsets: list[int]
-    priors: RequestTensors
-    prefixes: RequestTensors | None
-    kv_rows: RequestTensors | None
+    logits: torch.Tensor  # [R, V] at D0 or [R, C] on decode
+    records: list[int]  # [G * 4] at D0 or [G * 8] at D1/D2, before any CTA boundaries
+    offsets: list[int]  # [G + 1] output boundaries in beams
+    row_offsets: list[int]  # [G + 1] logical input boundaries in BeamRows
+    priors: BeamGroupTensors
+    prefixes: BeamGroupTensors | None
+    kv_rows: BeamGroupTensors | None
     kv_len: int
 
     def outputs(self, *, prefix_width):
@@ -198,37 +201,41 @@ class BeamSegment(msgspec.Struct, frozen=True):
         )
 
     def launch(self, module, blocks, *args, cta_group_offsets=None):
-        """Pass up to MAX_INLINE_REQUESTS records by value or upload a device table.
+        """Pass up to MAX_INLINE_BEAM_GROUPS records by value or upload a device table.
 
         Only Trie decode can append CTA group offsets, which always require a
         table even for a small batch. Only allocation and upload can decline.
         """
-        num_requests = len(self.offsets) - 1
-        request_records, request_table = self.records, None
-        if cta_group_offsets is not None or num_requests > MAX_INLINE_REQUESTS:
+        num_beam_groups = len(self.offsets) - 1
+        beam_group_records, beam_group_table = self.records, None
+        if cta_group_offsets is not None or num_beam_groups > MAX_INLINE_BEAM_GROUPS:
             if cta_group_offsets is not None:
-                request_records = [*self.records, *cta_group_offsets]
+                beam_group_records = [*self.records, *cta_group_offsets]
             try:
-                request_table = upload_records(request_records, self.logits.device)
+                beam_group_table = upload_records(
+                    beam_group_records, self.logits.device
+                )
             except torch.cuda.OutOfMemoryError:
                 return False
-            request_records = []
+            beam_group_records = []
         # A failed launch may already have modified KV. Propagate every error.
         module.launch(
-            self.logits, *args, num_requests, blocks, request_records, request_table
+            self.logits,
+            *args,
+            num_beam_groups,
+            blocks,
+            beam_group_records,
+            beam_group_table,
         )
         return True
 
 
 class BeamProjection(msgspec.Struct, frozen=True):
-    """Borrow logits[num_rows, vocab_size] with physical row IDs across segments.
+    """Borrow R physical rows shared by segments with N logical BeamRows each."""
 
-    Trie decode also borrows int64 tile_stats[num_rows, tiles_per_row].
-    """
-
-    logits: torch.Tensor
+    logits: torch.Tensor  # [R, V] at D0 or [R, C] on decode
     leaders: int
-    tile_stats: torch.Tensor | None = None
+    tile_stats: torch.Tensor | None = None  # [R, tiles_per_row] packed int64 on decode
 
     def segment_args(
         self,
@@ -243,33 +250,36 @@ class BeamProjection(msgspec.Struct, frozen=True):
         kv_len: int = 0,
         is_prefill: bool,
         limits: tuple[int, int],
-        prefixes: RequestTensors | None = None,
+        prefixes: BeamGroupTensors | None = None,
     ) -> BeamSegment | None:
-        """Preserve physical inputs and pack request-local output offsets."""
-        num_requests, device = len(widths), self.logits.device
-        if not 1 <= num_requests <= self.leaders or len(leader_rows) != num_requests:
+        """Preserve physical inputs and pack group-local output offsets."""
+        num_beam_groups, device = len(widths), self.logits.device
+        if (
+            not 1 <= num_beam_groups <= self.leaders
+            or len(leader_rows) != num_beam_groups
+        ):
             return None
         low, high = limits
         if min(widths) < low or max(widths) > high:
             return None
         if not is_prefill:
             rows = self.logits.size(0)
-            if tail_starts is None or len(tail_starts) != num_requests:
+            if tail_starts is None or len(tail_starts) != num_beam_groups:
                 return None
             if not sum(widths) <= rows < 2**31:
                 return None
         elif tail_starts is not None:
             return None
-        parent_scores = request_tensors(
+        parent_scores = beam_group_tensors(
             cum_logprobs,
-            [1] * num_requests if is_prefill else widths,
+            [1] * num_beam_groups if is_prefill else widths,
             device,
             torch.float32,
         )
         if parent_scores is None:
             return None
 
-        request_records = []
+        beam_group_records = []
         kv_views = None
         if kv_len:
             kv_views = kv_remap_rows(
@@ -292,15 +302,15 @@ class BeamProjection(msgspec.Struct, frozen=True):
             kv_rows_ptr = kv_views.addresses[i] if kv_views else 0  # D1 only
             parent_scores_ptr = parent_scores.addresses[i]  # float32[1 or beam_width]
             leader_row = leader_rows[i]
-            # Emit each request once, in the field order of beam/params.cuh.
+            # Emit each group once, in the field order of beam/params.cuh.
             if is_prefill:
-                request_records.extend(
+                beam_group_records.extend(
                     (parent_scores_ptr, leader_row, beam_width, offsets[-1])
                 )
             else:
                 kv_start = kv_starts[i] if kv_views else 0
                 prefix_codes_ptr = prefixes.addresses[i]  # int64[beam_width, depth]
-                request_records.extend(
+                beam_group_records.extend(
                     (
                         prefix_codes_ptr,
                         parent_scores_ptr,
@@ -313,10 +323,10 @@ class BeamProjection(msgspec.Struct, frozen=True):
                     )
                 )
             offsets.append(offsets[-1] + beam_width)
-        row_offsets = list(range(num_requests + 1)) if is_prefill else offsets
+        row_offsets = list(range(num_beam_groups + 1)) if is_prefill else offsets
         return BeamSegment(
             self.logits,
-            request_records,
+            beam_group_records,
             offsets,
             row_offsets,
             parent_scores,
@@ -372,21 +382,21 @@ def projection_pair(leader, tail) -> torch.Tensor | None:
 
 
 class KernelVariants:
-    """Cache a launch handle or None per device, spec and request storage mode."""
+    """Cache a launch handle or None per device, spec and group storage mode."""
 
     def __init__(self, build):
         self.build = build
         self.modules = {}
 
-    def __call__(self, device, *spec, use_request_table=False, prepared_only=False):
-        cache_key = device, *spec, use_request_table
+    def __call__(self, device, *spec, use_beam_group_table=False, prepared_only=False):
+        cache_key = device, *spec, use_beam_group_table
         if prepared_only or cache_key in self.modules:
             return self.modules.get(cache_key)
         if torch.cuda.is_current_stream_capturing():
             return None
 
         try:
-            self.modules[cache_key] = self.build(device, *spec, use_request_table)
+            self.modules[cache_key] = self.build(device, *spec, use_beam_group_table)
         except (ImportError, OSError, RuntimeError):
             logging.getLogger(__name__).warning(
                 "Cannot prepare %s for %s",
@@ -401,5 +411,5 @@ class KernelVariants:
         if device is None or torch.cuda.is_current_stream_capturing():
             return False
         inline = self(device, *spec)
-        table = self(device, *spec, use_request_table=True)
+        table = self(device, *spec, use_beam_group_table=True)
         return inline is not None or (allow_table_only and table is not None)

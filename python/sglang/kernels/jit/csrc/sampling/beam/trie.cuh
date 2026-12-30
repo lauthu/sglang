@@ -50,23 +50,23 @@ SGL_DEVICE void rank_root(
 // Target five CTAs per SM for D0 and four for decode. The launcher checks actual residency.
 __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_constant__ TriePrefillParams p) {
   __shared__ TrieSharedStorage<true> s;
-  const int32_t request_idx = blockIdx.y;
+  const int32_t beam_group_idx = blockIdx.y;
   const int32_t cta = blockIdx.x;
-  const int32_t ctas_per_request = gridDim.x;
+  const int32_t ctas_per_beam_group = gridDim.x;
   const int32_t tid = threadIdx.x;
   const int32_t thread_offset = cta * THREADS_PER_CTA + tid;
-  const int32_t thread_stride = ctas_per_request * THREADS_PER_CTA;
-  const auto& req = p.request(request_idx);
-  const int32_t beam_width = static_cast<int32_t>(req.beam_width);
+  const int32_t thread_stride = ctas_per_beam_group * THREADS_PER_CTA;
+  const auto& group = p.beam_group(beam_group_idx);
+  const int32_t beam_width = static_cast<int32_t>(group.beam_width);
   const int32_t top_k = min(beam_width, p.codebook_size);
   const int32_t candidate_count = max(top_k, p.max_degree);
-  // Current request's contiguous global slices. Each CTA writes one column
+  // Current BeamGroup's contiguous global slices. Each CTA writes one column
   // of lse_partials[2, THREADS_PER_CTA], first the maximum, then the shifted sum.
-  const float* row_logits = p.logits + req.leader_row * p.vocab_size;                   // [vocab_size]
-  auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;      // [RADIX_STATE_I32_COUNT]
-  auto* candidate_score_keys = p.candidate_score_keys + request_idx * p.codebook_size;  // [codebook_size]
-  auto* winner_score_keys = p.winner_score_keys + request_idx * MAX_WINNERS;            // [MAX_WINNERS]
-  auto* lse_partials = p.lse_partials + request_idx * (2 * THREADS_PER_CTA);
+  const float* row_logits = p.logits + group.leader_row * p.vocab_size;                    // [vocab_size]
+  auto* selection_state = p.selection_state + beam_group_idx * RADIX_STATE_I32_COUNT;      // [RADIX_STATE_I32_COUNT]
+  auto* candidate_score_keys = p.candidate_score_keys + beam_group_idx * p.codebook_size;  // [codebook_size]
+  auto* winner_score_keys = p.winner_score_keys + beam_group_idx * MAX_WINNERS;            // [MAX_WINNERS]
+  auto* lse_partials = p.lse_partials + beam_group_idx * (2 * THREADS_PER_CTA);
   const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
 
   if (candidate_count > MAX_WINNERS) {
@@ -98,7 +98,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
     s.padding_code_or_offset = -1;
   }
   cooperative_groups::this_grid().sync();
-  float row_max = block_reduce<false>(tid < ctas_per_request ? lse_partials[tid] : -CUDART_INF_F, s.warp_scratch);
+  float row_max = block_reduce<false>(tid < ctas_per_beam_group ? lse_partials[tid] : -CUDART_INF_F, s.warp_scratch);
   if (isinf(row_max)) row_max = 0.f;
   float cta_exp_sum = 0.f;
   for (int32_t i = thread_offset; i < p.vocab_size; i += thread_stride) {
@@ -123,7 +123,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   }
 
   const float row_exp_sum =
-      block_reduce<true>(tid < ctas_per_request ? lse_partials[THREADS_PER_CTA + tid] : 0.f, s.warp_scratch);
+      block_reduce<true>(tid < ctas_per_beam_group ? lse_partials[THREADS_PER_CTA + tid] : 0.f, s.warp_scratch);
   if (tid == 0) s.warp_scratch[0] = __fadd_rn(logf(row_exp_sum), row_max);
   __syncthreads();
 
@@ -140,11 +140,11 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
     p.scores[output_idx] = cumulative_score;
     if (p.out_prefix) p.out_prefix[output_idx] = child_code;
   };
-  const int32_t output_offset = static_cast<int32_t>(req.output_offset);
+  const int32_t output_offset = static_cast<int32_t>(group.output_offset);
   if (rank >= 0 && rank < top_k) {
     const uint32_t logit_key = static_cast<uint32_t>(packed_logit_key >> 32);
     int32_t child_code = static_cast<int32_t>(~static_cast<uint32_t>(packed_logit_key));
-    const float parent_score = req.parent_scores[0];
+    const float parent_score = group.parent_scores[0];
     float cumulative_score = -CUDART_INF_F;
     if (parent_score != -CUDART_INF_F && logit_key != neg_inf_key)
       cumulative_score = __fadd_rn(parent_score, __fsub_rn(decode_sortable(logit_key), s.warp_scratch[0]));
@@ -165,7 +165,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   }
 }
 
-// Map request-local prefix_codes[beam_width, depth] to a row in child_offsets (C = codebook_size).
+// Map group-local prefix_codes[beam_width, depth] to a row in child_offsets (C = codebook_size).
 // D1 dense   | A    | A
 // D2 dense   | A, B | prefix_id = A * C + B
 // D2 sparse  | A, B | base_rank + popcount(lower bits) + 1 if present, else sentinel row 0
@@ -210,17 +210,17 @@ SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t child_offset, i
 // Row j maps to parent first_parent + j * parent_stride. Each warp writes one column.
 // After the CTA barrier, warp j merges row j if present and broadcasts lane 0's result
 // to preserve the operand order of the CTAPerRow reduction.
-SGL_DEVICE float2
-reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_t first_parent, int32_t parent_stride) {
+SGL_DEVICE float2 reduce_trie_rows(
+    const TrieDecodeParams& p, const TrieDecodeBeamGroup& group, int32_t first_parent, int32_t parent_stride) {
   // The caller's end-of-iteration barrier protects this array before reuse.
   __shared__ float2 warp_partials[WARPS_PER_CTA][WARPS_PER_CTA];
   const int32_t lane = device::get_lane_id();
   const int32_t warp = threadIdx.x / 32;
 #pragma unroll 1
-  for (int32_t j = 0, parent_id = first_parent; j < WARPS_PER_CTA && parent_id < req.beam_width;
+  for (int32_t j = 0, parent_id = first_parent; j < WARPS_PER_CTA && parent_id < group.beam_width;
        ++j, parent_id += parent_stride) {
     const int32_t logit_row =
-        static_cast<int32_t>(parent_id == 0 ? req.leader_row : req.tail_start_row + parent_id - 1);
+        static_cast<int32_t>(parent_id == 0 ? group.leader_row : group.tail_start_row + parent_id - 1);
     // The physical row is a contiguous [tiles_per_row] slice of K1 pairs.
     const float2 warp_partial = row_warp_partial(p.tile_stats + logit_row * p.tiles_per_row, p.tiles_per_row);
     if (lane == 0) warp_partials[j][warp] = warp_partial;
@@ -228,7 +228,7 @@ reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_
   __syncthreads();
 
   float2 normalizer{-CUDART_INF_F, 0.f};
-  if (first_parent + warp * parent_stride < req.beam_width) {
+  if (first_parent + warp * parent_stride < group.beam_width) {
     if (lane < WARPS_PER_CTA) normalizer = warp_partials[warp][lane];
     normalizer = butterfly<WARPS_PER_CTA>(normalizer);
     normalizer.x = __shfl_sync(0xffffffff, normalizer.x, 0);
@@ -238,27 +238,27 @@ reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_
   return normalizer;
 }
 
-// D1 KV remap for one request (O = output_offset, column = kv_start).
+// D1 KV remap for one group (O = output_offset, column = kv_start).
 // Snapshot | req_to_token[kv_rows[parent_id], column] -> old_kv[O + parent_id]
 // Remap    | old_kv[O + parent_id] -> new_kv[O + rank] and req_to_token[kv_rows[rank], column]
 // Winners can share a parent or overwrite another winner's source. The radix barriers separate
 // all snapshots from the first write to req_to_token. D2 emits final results without remapping KV.
 template <bool Final, bool Sparse, bool WarpPerRow>
-SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, CTAGroup ctas) {
+SGL_DEVICE void decode_beam_group(const TrieDecodeParams& p, int32_t beam_group_idx, CTAGroup ctas) {
   // CTAPerRow decode reserves a winner cache for the device table path.
   __shared__ TrieSharedStorage<!WarpPerRow> s;
   // WarpPerRow reuses the inline descriptor across warp reductions. Copy it once
   // to avoid reloading its fields. CTAPerRow can also borrow a device table row.
-  using Request = std::conditional_t<WarpPerRow, TrieDecodeRequest, const TrieDecodeRequest&>;
-  const Request req = p.request(request_idx);
+  using BeamGroup = std::conditional_t<WarpPerRow, TrieDecodeBeamGroup, const TrieDecodeBeamGroup&>;
+  const BeamGroup group = p.beam_group(beam_group_idx);
   const int32_t tid = threadIdx.x;
-  const int32_t beam_width = static_cast<int32_t>(req.beam_width);
-  const int32_t output_offset = static_cast<int32_t>(req.output_offset);
+  const int32_t beam_width = static_cast<int32_t>(group.beam_width);
+  const int32_t output_offset = static_cast<int32_t>(group.output_offset);
   const int32_t codebook_size = p.codebook_size;
   const int32_t padding_width = min(beam_width, codebook_size);
   const int64_t candidate_offset = static_cast<int64_t>(output_offset) * p.candidate_slots_per_beam;
-  auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
-  // Each request reserves beam_width * candidate_slots_per_beam slots in both arrays.
+  auto* selection_state = p.selection_state + beam_group_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
+  // Each BeamGroup reserves beam_width * candidate_slots_per_beam slots in both arrays.
   // candidate_score_keys | variable-length parent spans in reservation order | unused capacity |
   // candidate_logit_keys | matching logit keys in the same slots            | unused capacity |
   // The packed flat_id preserves logical order regardless of which CTA reserves a span first.
@@ -267,19 +267,20 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
   const int32_t thread_offset = ctas.rank * THREADS_PER_CTA + tid;
   const int32_t thread_stride = ctas.size * THREADS_PER_CTA;
-  if (WarpPerRow || !p.request_table) {
+  if (WarpPerRow || !p.beam_group_table) {
     for (int32_t i = thread_offset; i < RADIX_STATE_I32_COUNT; i += thread_stride)
       selection_state[i] = WarpPerRow && i == STATE_CANDIDATE_COUNT ? beam_width : 0;
   }
   reset_histogram(s.cta_histogram);
-  if (WarpPerRow || !p.request_table) cooperative_groups::this_grid().sync();
+  if (WarpPerRow || !p.beam_group_table) cooperative_groups::this_grid().sync();
 
   // WarpPerRow reserves [0, beam_width) for parent 0 before any atomic reservations.
   // With max_degree <= beam_width <= codebook_size, only parent 0 may need padding.
   // All CTAs in the group share that work.
   if constexpr (WarpPerRow) {
     for (int32_t i = thread_offset; i < beam_width; i += thread_stride) {
-      const int32_t trie_row = trie_parent_row<Final, Sparse>(req.prefix_codes, 0, codebook_size, p.prefix_rank_bitmap);
+      const int32_t trie_row =
+          trie_parent_row<Final, Sparse>(group.prefix_codes, 0, codebook_size, p.prefix_rank_bitmap);
       const int32_t child_offset = p.child_offsets[trie_row];
       const int32_t child_count = p.child_offsets[trie_row + 1] - child_offset;
       if (i >= child_count) {
@@ -291,9 +292,9 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
     }
   }
 
-  // CTA r visits parent IDs r, r + ctas.size, and so on. CTAPerRow generates valid children
+  // CTA r visits BeamRows with parent IDs r, r + ctas.size, and so on. CTAPerRow generates valid children
   // for one row per iteration. WarpPerRow assigns one row per warp. Both accumulate
-  // the first radix digit across all iterations before the group selects its top k.
+  // the first radix digit across all iterations before the CTAGroup selects its top k.
   constexpr int rows_per_iteration = WarpPerRow ? WARPS_PER_CTA : 1;
   constexpr int threads_per_row = THREADS_PER_CTA / rows_per_iteration;
   const int32_t row_in_iteration = WarpPerRow ? tid / threads_per_row : 0;
@@ -303,15 +304,15 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
     int32_t logit_row = 0, child_offset = 0, child_count = 0, slots_to_write = 0, write_offset = 0;
     float parent_score = 0.f;
     if (!WarpPerRow || parent_id < beam_width) {
-      logit_row = static_cast<int32_t>(parent_id == 0 ? req.leader_row : req.tail_start_row + parent_id - 1);
+      logit_row = static_cast<int32_t>(parent_id == 0 ? group.leader_row : group.tail_start_row + parent_id - 1);
       const int32_t trie_row =
-          trie_parent_row<Final, Sparse>(req.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
+          trie_parent_row<Final, Sparse>(group.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
       child_offset = p.child_offsets[trie_row];
       child_count = p.child_offsets[trie_row + 1] - child_offset;
       // Once earlier parents cover beam_width slots, their IDs outrank any later -inf padding.
       slots_to_write =
           !WarpPerRow && parent_id * padding_width < beam_width ? max(child_count, padding_width) : child_count;
-      parent_score = req.parent_scores[parent_id];
+      parent_score = group.parent_scores[parent_id];
       if (thread_in_row == 0) {
         if constexpr (WarpPerRow) {
           if (parent_id != 0) write_offset = atomicAdd(selection_state + STATE_CANDIDATE_COUNT, slots_to_write);
@@ -319,13 +320,13 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
           s.padding_code_or_offset = atomicAdd(selection_state + STATE_CANDIDATE_COUNT, slots_to_write);
         }
         if constexpr (!Final)
-          p.old_kv[output_offset + parent_id] = p.req_to_token[req.kv_rows[parent_id] * p.kv_pitch + req.kv_start];
+          p.old_kv[output_offset + parent_id] = p.req_to_token[group.kv_rows[parent_id] * p.kv_pitch + group.kv_start];
       }
     }
     // Incomplete iterations must still participate in every first-level reduction.
     float2 normalizer;
     if constexpr (WarpPerRow) {
-      normalizer = reduce_trie_rows(p, req, first_parent, ctas.size);
+      normalizer = reduce_trie_rows(p, group, first_parent, ctas.size);
       write_offset = __shfl_sync(0xffffffff, write_offset, 0);
     } else {
       // The physical logit row has tiles_per_row K1 pairs.
@@ -353,8 +354,8 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
     __syncthreads();
   }
 
-  auto* winner_score_keys = p.winner_score_keys + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
-  auto* winner_logit_keys = p.winner_logit_keys + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
+  auto* winner_score_keys = p.winner_score_keys + beam_group_idx * MAX_WINNERS;  // [MAX_WINNERS]
+  auto* winner_logit_keys = p.winner_logit_keys + beam_group_idx * MAX_WINNERS;  // [MAX_WINNERS]
   const int32_t retained_count = select_topk<true>(
       selection_state,
       winner_score_keys,
@@ -367,7 +368,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       beam_width,
       codebook_size,
       ctas);
-  if (!WarpPerRow && p.request_table) {
+  if (!WarpPerRow && p.beam_group_table) {
     for (int32_t i = tid; i < retained_count; i += THREADS_PER_CTA)
       s.cached_winner_score_keys[i] = winner_score_keys[i];
     __syncthreads();
@@ -384,7 +385,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       // A parent score of -inf alone does not change the child code.
       if (winner_logit_keys[i] == neg_inf_key) {
         const int32_t trie_row =
-            trie_parent_row<Final, Sparse>(req.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
+            trie_parent_row<Final, Sparse>(group.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
         const int32_t child_offset = p.child_offsets[trie_row];
         child_code = child_offset < p.child_offsets[trie_row + 1] ? p.children[child_offset] : 0;
       }
@@ -393,23 +394,23 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       p.parents[output_idx] = parent_id;
       p.scores[output_idx] = decode_sortable(static_cast<uint32_t>(winner_score_key >> 32));
       if constexpr (!Final) {
-        p.out_prefix[2 * output_idx] = req.prefix_codes[parent_id];
+        p.out_prefix[2 * output_idx] = group.prefix_codes[parent_id];
         p.out_prefix[2 * output_idx + 1] = child_code;
         const int32_t kv_slot = p.old_kv[output_offset + parent_id];
         p.new_kv[output_idx] = kv_slot;
-        p.req_to_token[req.kv_rows[rank] * p.kv_pitch + req.kv_start] = kv_slot;
+        p.req_to_token[group.kv_rows[rank] * p.kv_pitch + group.kv_start] = kv_slot;
       }
     }
   }
 }
 
-// Table decode clears all request states, including the queue counter, once per replay.
-// Inline decode initializes its own state in decode_request, including WarpPerRow reservations.
+// Table decode clears all group states, including the queue counter, once per replay.
+// Inline decode initializes its own state in decode_beam_group, including WarpPerRow reservations.
 SGL_DEVICE void initialize_table_selection_state(const TrieDecodeParams& p) {
   const int32_t cta = blockIdx.x;
   const int32_t cta_capacity = gridDim.x;
   for (int64_t i = cta * THREADS_PER_CTA + threadIdx.x;
-       i < static_cast<int64_t>(p.num_requests) * RADIX_STATE_I32_COUNT;
+       i < static_cast<int64_t>(p.num_beam_groups) * RADIX_STATE_I32_COUNT;
        i += cta_capacity * THREADS_PER_CTA) {
     p.selection_state[i] = 0;
   }
@@ -418,20 +419,20 @@ SGL_DEVICE void initialize_table_selection_state(const TrieDecodeParams& p) {
 template <bool Final, bool Sparse, bool WarpPerRow>
 __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_constant__ TrieDecodeParams p) {
   static_assert(!Sparse || Final);
-  const bool flat_grid = !WarpPerRow && p.request_table != nullptr;
-  int32_t request_idx = blockIdx.y;
+  const bool flat_grid = !WarpPerRow && p.beam_group_table != nullptr;
+  int32_t beam_group_idx = blockIdx.y;
   CTAGroup ctas{};
   if (flat_grid) {
-    request_idx = locate_request(p.cta_group_offsets(), p.num_requests, ctas);
+    beam_group_idx = locate_beam_group(p.cta_group_offsets(), p.num_beam_groups, ctas);
     initialize_table_selection_state(p);
     cooperative_groups::this_grid().sync();
   }
 
-  while (request_idx < p.num_requests) {
-    decode_request<Final, Sparse, WarpPerRow>(p, request_idx, ctas);
-    const bool use_queue = flat_grid && p.num_requests > static_cast<int32_t>(gridDim.x);
+  while (beam_group_idx < p.num_beam_groups) {
+    decode_beam_group<Final, Sparse, WarpPerRow>(p, beam_group_idx, ctas);
+    const bool use_queue = flat_grid && p.num_beam_groups > static_cast<int32_t>(gridDim.x);
     if (!use_queue) break;
-    request_idx = claim_next_request(p.selection_state);
+    beam_group_idx = claim_next_request(p.selection_state);
   }
 }
 

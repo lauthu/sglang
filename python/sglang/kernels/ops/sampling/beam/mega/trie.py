@@ -11,7 +11,7 @@ from sglang.kernels.ops.gemm.beam.tiles import num_tiles
 from sglang.kernels.ops.sampling.beam.common import (
     MAX_BEAM_WIDTH,
     MAX_DECODE_CODES,
-    MAX_INLINE_REQUESTS,
+    MAX_INLINE_BEAM_GROUPS,
     MAX_ROOT_CODES,
     MAX_WINNERS,
     RADIX_STATE_I32_COUNT,
@@ -20,9 +20,9 @@ from sglang.kernels.ops.sampling.beam.common import (
     BeamProjection,
     CuteTrieSelection,
     KernelVariants,
+    beam_group_tensors,
     current_device,
     projection_pair,
-    request_tensors,
     trie_workspace_size_u64,
     valid,
 )
@@ -37,10 +37,10 @@ _MAX_TILES_PER_ROW = num_tiles(2**31 - 1)
 
 
 @KernelVariants
-def _trie_module(device, depth, sparse, use_request_table):
+def _trie_module(device, depth, sparse, use_beam_group_table):
     from sglang.kernels.ops.sampling.beam.mega.jit import trie_kernel
 
-    return trie_kernel(device, depth, sparse, use_request_table)
+    return trie_kernel(device, depth, sparse, use_beam_group_table)
 
 
 def prepare_trie_decode(device: torch.device, *, final: bool, sparse: bool) -> bool:
@@ -80,8 +80,8 @@ def prepare_trie_selector(
 def _cta_group_offsets(widths: Sequence[int], cta_capacity: int) -> Sequence[int]:
     """Partition the grid by beam width, with at least one CTA per group.
 
-    Above capacity each CTA processes one request at a time and claims
-    further requests from the shared queue.
+    Above capacity each CTA processes one group at a time and claims
+    further groups from the shared queue.
     """
     if len(widths) >= cta_capacity:
         return range(cta_capacity + 1)
@@ -110,10 +110,14 @@ def _launch_trie(
     req_to_token=None,
 ):
     """Allocate the output views and private scratch for one cooperative launch."""
-    total_beam_width, num_requests = segment.offsets[-1], len(segment.offsets) - 1
+    total_beam_width, num_beam_groups = segment.offsets[-1], len(segment.offsets) - 1
     depth, codebook_size = metadata.depth, metadata.codebook_size
     workspace_size_u64 = trie_workspace_size_u64(
-        num_requests, total_beam_width, codebook_size, metadata.max_degree, depth == 0
+        num_beam_groups,
+        total_beam_width,
+        codebook_size,
+        metadata.max_degree,
+        depth == 0,
     )
     try:
         out = segment.outputs(prefix_width=0 if final else depth + 1)
@@ -150,7 +154,7 @@ def _try_select_prefill(metadata, segment, token_start, final):
     logits = segment.logits
     device = logits.device
     codebook_size = metadata.codebook_size
-    num_requests = len(segment.offsets) - 1
+    num_beam_groups = len(segment.offsets) - 1
     rows, vocab_size = logits.shape
     if (
         not valid(metadata.source, device, torch.bool, (1, codebook_size))
@@ -166,7 +170,7 @@ def _try_select_prefill(metadata, segment, token_start, final):
         device,
         0,
         False,
-        use_request_table=num_requests > MAX_INLINE_REQUESTS,
+        use_beam_group_table=num_beam_groups > MAX_INLINE_BEAM_GROUPS,
         prepared_only=True,
     )
     # Cover every root winner even if the vocabulary reduction needs fewer CTAs.
@@ -174,7 +178,7 @@ def _try_select_prefill(metadata, segment, token_start, final):
     min_ctas = (
         min(codebook_size, MAX_WINNERS) + winners_per_cta - 1
     ) // winners_per_cta
-    if module is None or min_ctas * num_requests > module.capacity:
+    if module is None or min_ctas * num_beam_groups > module.capacity:
         return None
     # Keep the reference FP32 partitioning at eight logits per thread.
     logits_per_cta = 8 * THREADS_PER_CTA
@@ -182,9 +186,13 @@ def _try_select_prefill(metadata, segment, token_start, final):
         MAX_WINNERS // winners_per_cta,
         (vocab_size + logits_per_cta - 1) // logits_per_cta,
     )
-    ctas_per_request = max(min_ctas, min(target_ctas, module.capacity // num_requests))
+    ctas_per_beam_group = max(
+        min_ctas, min(target_ctas, module.capacity // num_beam_groups)
+    )
 
-    return _launch_trie(module, ctas_per_request, segment, metadata, token_start, final)
+    return _launch_trie(
+        module, ctas_per_beam_group, segment, metadata, token_start, final
+    )
 
 
 def try_select_trie(
@@ -201,10 +209,10 @@ def try_select_trie(
     prepared_only: bool = False,
     **inputs,
 ) -> CuteTrieSelection | None:
-    """Select W=2..2048 per request on SM90/100/120. Serving requires W,C > 32.
+    """Select W=2..2048 per BeamGroup on SM90/100/120. Serving requires W,C > 32.
 
     D0 takes contiguous FP32 [R,V] with 2048 <= V <= 2**21, 2 <= C <= 16384,
-    V > C, token_start+C <= V and R*V < 2**31. Each request needs at least
+    V > C, token_start+C <= V and R*V < 2**31. Each group needs at least
     ceil(min(C,2048)/32) resident CTAs.
 
     D1/D2 take adjacent FP32 [R,C] views (2 <= C <= 8192) and packed int64
@@ -293,9 +301,9 @@ def _select_trie(
     logits = projection.logits
     device = logits.device
     codebook_size, depth = metadata.codebook_size, metadata.depth
-    num_requests = len(beam_widths)
+    num_beam_groups = len(beam_widths)
     # The launch views can address at most INT32_MAX int32 state elements.
-    if num_requests * RADIX_STATE_I32_COUNT >= 2**31:
+    if num_beam_groups * RADIX_STATE_I32_COUNT >= 2**31:
         return None
     if (
         metadata.source.device != device
@@ -310,7 +318,7 @@ def _select_trie(
         return None
     prefixes = None
     if depth:
-        prefixes = request_tensors(
+        prefixes = beam_group_tensors(
             prefix_codes, beam_widths, device, torch.int64, tail=(depth,)
         )
         if prefixes is None:
@@ -335,24 +343,26 @@ def _select_trie(
     ):
         return None
     # Use a rectangular grid for small, uniform batches. A device table
-    # also supports uneven CTA groups and more requests than resident CTAs.
-    mixed_widths = num_requests > 1 and min(beam_widths) != max(beam_widths)
-    use_request_table = num_requests > MAX_INLINE_REQUESTS or mixed_widths
+    # also supports uneven CTA groups and more BeamGroups than resident CTAs.
+    mixed_widths = num_beam_groups > 1 and min(beam_widths) != max(beam_widths)
+    use_beam_group_table = num_beam_groups > MAX_INLINE_BEAM_GROUPS or mixed_widths
     spec = device, depth, metadata.csr is not None
     module = _trie_module(
-        *spec, prepared_only=prepared_only, use_request_table=use_request_table
+        *spec, prepared_only=prepared_only, use_beam_group_table=use_beam_group_table
     )
-    if not use_request_table and (module is None or module.capacity < num_requests):
-        use_request_table = True
+    if not use_beam_group_table and (
+        module is None or module.capacity < num_beam_groups
+    ):
+        use_beam_group_table = True
         module = _trie_module(
-            *spec, prepared_only=prepared_only, use_request_table=True
+            *spec, prepared_only=prepared_only, use_beam_group_table=True
         )
     if module is None:
         return None
 
     grid_x_ctas = module.capacity
     cta_group_offsets = None
-    if use_request_table:
+    if use_beam_group_table:
         # For small mixed batches, cap the grid before partitioning it. Extra
         # CTAs beyond the parent rows still participate in every group barrier.
         if (
@@ -365,7 +375,7 @@ def _select_trie(
         cta_group_offsets = _cta_group_offsets(beam_widths, grid_x_ctas)
     else:
         # Surplus CTAs mostly wait at barriers unless a parent has many children.
-        grid_x_ctas //= num_requests
+        grid_x_ctas //= num_beam_groups
         if metadata.max_degree <= MAX_WINNERS:
             grid_x_ctas = min(grid_x_ctas, max(_MIN_DECODE_CTAS, beam_widths[0]))
     return _launch_trie(
