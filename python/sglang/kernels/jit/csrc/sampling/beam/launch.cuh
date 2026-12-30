@@ -39,22 +39,21 @@ struct Cooperative {
   }
 };
 
-// Borrow T[t.shape...] with the caller-supplied logical shape and strides,
-// or return null for an absent tensor. Casting preserves the base address
-// and exposes t's storage in units of T (e.g. one float2 per packed int64).
+// Borrow the data address as T* or return nullptr if absent. The caller must
+// ensure a compatible dtype and layout. The pointer carries no shape or strides.
 template <typename T>
 inline T* optional_ptr(const OptionalTensor& t) {
   return t.has_value() ? static_cast<T*>(t.value().data_ptr()) : nullptr;
 }
 
-// Each record field and each optional CTA boundary occupies one int64_t.
+// Copy inline records by value or borrow the device table described in params.cuh.
 template <typename Request>
 inline void bind_requests(
     Requests<Request>& p,                   // Kernel parameters passed by value
     int32_t num_requests,                   // Number of records R, excluding CTA offsets
     const RequestRecords& request_records,  // Host [R * record_size_i64], empty in table mode
     const OptionalTensor& request_table,    // Device int64[R * record_size_i64 + num_cta_offsets]
-    int32_t num_cta_offsets = 0             // Trailing CTA group boundaries for table-based Trie decode only
+    int32_t num_cta_offsets = 0             // Trailing int64 CTA boundaries for decode only
 ) {
   constexpr int record_size_i64 = sizeof(Request) / sizeof(int64_t);
   static_assert(std::is_trivially_copyable_v<Request>);

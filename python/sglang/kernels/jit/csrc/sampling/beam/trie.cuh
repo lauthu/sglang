@@ -10,10 +10,9 @@
 
 namespace sglang::beam {
 
-// D0 ranks raw logits before subtracting the full-vocabulary normalizer.
-// Its shared score key format uses sortable(logit) in the high 32 bits.
-// Eight lanes rank one key, so a CTA can emit 32 winners. Stage all retained
-// keys in shared memory, reusing the histogram and zero-filling the unused tail.
+// D0 ranks raw logits because all children share one root and one full-vocabulary normalizer.
+// Each active CTA copies winner_score_keys[0..retained_count) to shared cached_winner_score_keys[Limit]
+// and zero-fills the tail. Eight lanes rank one key, so each CTA ranks up to 32 keys.
 template <int Limit>
 SGL_DEVICE void rank_root(
     const uint64_t* winner_score_keys,
@@ -85,7 +84,8 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
     }
   }
 
-  // Piggyback the two full-row reductions on the initialization and radix barriers.
+  // The grid barrier publishes CTA maxima. The first radix barrier (or an explicit
+  // group barrier on the direct path) publishes the shifted sums for the full vocabulary.
   float peak = -CUDART_INF_F;
   for (int32_t i = thread_offset; i < p.vocab_size; i += thread_stride)
     peak = max_nan(peak, row_logits[i]);
@@ -146,13 +146,15 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
     float cumulative_score = -CUDART_INF_F;
     if (parent_score != -CUDART_INF_F && logit_key != neg_inf_key)
       cumulative_score = __fadd_rn(parent_score, __fsub_rn(decode_sortable(logit_key), s.warp_scratch[0]));
-    // A dead parent retains a legal child. A padding slot uses the first child.
+    // For logits of -inf, keep the code only if the root score is -inf and the code is valid.
+    // Otherwise children[0] supplies the first valid code, or 0 for an empty root.
     if (logit_key == neg_inf_key && (parent_score != -CUDART_INF_F || !p.mask[child_code])) child_code = p.children[0];
     write_output(output_offset + rank, child_code, cumulative_score);
     if (rank == 0) s.padding_code_or_offset = child_code;
   }
   if (top_k < beam_width) {
-    // Only the block that found rank zero pads the excess beam slots.
+    // When beam_width exceeds the codebook size, only the CTA owning rank 0
+    // fills the extra output slots with that winner's code and a score of -inf.
     __syncthreads();
     if (s.padding_code_or_offset >= 0) {
       for (int32_t i = top_k + tid; i < beam_width; i += THREADS_PER_CTA)
@@ -161,8 +163,12 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   }
 }
 
-// prefix_codes[beam_width, Final ? 2 : 1] is request-local. Only sparse D2
-// uses the shared rank and bitmap index to map a prefix to a child-list row.
+// Map request-local prefix_codes[beam_width, depth] to a row in child_offsets (C = codebook_size).
+// D1 dense   | A    | A
+// D2 dense   | A, B | prefix_id = A * C + B
+// D2 sparse  | A, B | base_rank + popcount(lower bits) + 1 if present, else sentinel row 0
+// Each prefix_rank_bitmap[ceil(C*C/32), 2] row holds a base_rank and a bitmap for 32 consecutive prefix IDs.
+// base_rank counts stored prefixes in earlier groups. Only set bits below the prefix bit contribute to popcount.
 template <bool Final, bool Sparse>
 SGL_DEVICE int32_t trie_parent_row(
     const int64_t* prefix_codes, int32_t parent_id, int32_t codebook_size, const int32_t* prefix_rank_bitmap) {
@@ -170,7 +176,6 @@ SGL_DEVICE int32_t trie_parent_row(
   const int32_t prefix_id = static_cast<int32_t>(prefix_codes[2 * parent_id]) * codebook_size +
                             static_cast<int32_t>(prefix_codes[2 * parent_id + 1]);
   if constexpr (!Sparse) return prefix_id;
-  // Each int32 pair stores a prefix rank and a bitmap. Absent AB uses the empty sentinel at row zero.
   const int32_t rank_offset_i32 = 2 * (prefix_id >> 5);
   const uint32_t bitmap = static_cast<uint32_t>(prefix_rank_bitmap[rank_offset_i32 + 1]);
   const uint32_t prefix_bit = 1u << (prefix_id & 31);
@@ -194,14 +199,18 @@ SGL_DEVICE int32_t padding_code(const int32_t* children, int32_t child_offset, i
   return lo + gap_idx;
 }
 
-// Reduce up to eight parents with one CTA barrier. Each warp finishes
-// one row and consumes its own result. Only lane zero has the reference
-// butterfly order because merge_pair rounds its two operands differently.
+// MultiRow reduces up to eight parents in shared warp_partials[parent_in_batch][source_warp].
+//          warp 0   warp 1   ...   warp 7
+// Row 0    [0][0]   [0][1]         [0][7]   -> warp 0
+// Row 1    [1][0]   [1][1]         [1][7]   -> warp 1
+// ...
+// Row 7    [7][0]   [7][1]         [7][7]   -> warp 7
+// Row j maps to parent first_parent + j * parent_stride. Each warp writes one column.
+// After the CTA barrier, warp j merges row j if present and broadcasts lane 0's result
+// to preserve the operand order of the single-row reduction.
 SGL_DEVICE float2
 reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_t first_parent, int32_t parent_stride) {
-  // MultiRow-only CTA storage, WARPS_PER_CTA squared float2 pairs.
-  // [parent within batch, source warp] is published at the barrier below
-  // and reused after the caller's end-of-batch barrier.
+  // The caller's end-of-batch barrier protects this array before reuse.
   __shared__ float2 warp_partials[WARPS_PER_CTA][WARPS_PER_CTA];
   const int32_t lane = device::get_lane_id();
   const int32_t warp = threadIdx.x / 32;
@@ -227,9 +236,11 @@ reduce_trie_rows(const TrieDecodeParams& p, const TrieDecodeRequest& req, int32_
   return normalizer;
 }
 
-// Compact legal children and the padding that can still reach the top beam_width positions.
-// The request's CTAs finish scoring and snapshotting D1 slots before the
-// radix barriers release winners to update KV. D2 only emits the final ranking.
+// D1 KV remap for one request (O = output_offset, column = kv_start).
+// Snapshot | req_to_token[kv_rows[parent_id], column] -> old_kv[O + parent_id]
+// Remap    | old_kv[O + parent_id] -> new_kv[O + rank] and req_to_token[kv_rows[rank], column]
+// Winners can share a parent or overwrite another winner's source. The radix barriers separate
+// all snapshots from the first write to req_to_token. D2 emits final results without remapping KV.
 template <bool Final, bool Sparse, bool MultiRow>
 SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, CTAGroup ctas) {
   // Single-row decode reserves a winner cache for the device table path.
@@ -242,7 +253,10 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   const int32_t padding_width = min(beam_width, codebook_size);
   const int64_t candidate_offset = static_cast<int64_t>(output_offset) * p.candidate_slots_per_beam;
   auto* selection_state = p.selection_state + request_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
-  // Both arrays use the same compact slots. Only the score key includes ~flat_id.
+  // Each request reserves beam_width * candidate_slots_per_beam slots in both arrays.
+  // candidate_score_keys | variable-length parent spans in reservation order | unused capacity |
+  // candidate_logit_keys | matching logit keys in the same slots            | unused capacity |
+  // The packed flat_id preserves logical order regardless of which CTA reserves a span first.
   auto* candidate_score_keys = p.candidate_score_keys + candidate_offset;  // [beam_width * candidate_slots_per_beam]
   auto* candidate_logit_keys = p.candidate_logit_keys + candidate_offset;  // Matching sortable logit keys
   const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
@@ -255,9 +269,9 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   reset_histogram(s.cta_histogram);
   if (MultiRow || !p.request_table) segment_sync(selection_state, 0);
 
-  // Multi-row decode has max_degree <= beam_width <= codebook_size. Reserve [0, beam_width)
-  // for parent zero during initialization and share its padding across
-  // the CTA group so a single warp never has to fill the entire beam.
+  // MultiRow reserves [0, beam_width) for parent 0 before any atomic reservations.
+  // With max_degree <= beam_width <= codebook_size, only parent 0 may need padding.
+  // All CTAs in the group share that work.
   if constexpr (MultiRow) {
     for (int32_t i = thread_offset; i < beam_width; i += thread_stride) {
       const int32_t trie_row = trie_parent_row<Final, Sparse>(req.prefix_codes, 0, codebook_size, p.prefix_rank_bitmap);
@@ -286,7 +300,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
           trie_parent_row<Final, Sparse>(req.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
       child_offset = p.child_offsets[trie_row];
       child_count = p.child_offsets[trie_row + 1] - child_offset;
-      // Later padding loses to earlier parents on the inverted flat ID tie-break.
+      // Once earlier parents cover beam_width slots, their IDs outrank any later -inf padding.
       slots_to_write =
           !MultiRow && parent_id * padding_width < beam_width ? max(child_count, padding_width) : child_count;
       parent_score = req.parent_scores[parent_id];
@@ -296,7 +310,6 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
         } else {
           s.padding_code_or_offset = atomicAdd(selection_state + STATE_CANDIDATE_COUNT, slots_to_write);
         }
-        // Snapshot D1 KV before any winner can overwrite it.
         if constexpr (!Final)
           p.old_kv[output_offset + parent_id] = p.req_to_token[req.kv_rows[parent_id] * p.kv_pitch + req.kv_start];
       }
@@ -324,7 +337,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       } else {
         child_code = padding_code(p.children, child_offset, child_count, i - child_count);
       }
-      // The dense and CSR references both rank a C-wide masked row.
+      // The logical flat_id uses the full codebook width even for compacted child lists.
       candidate_score_keys[write_offset + i] = pack_candidate_key(score_key, parent_id * codebook_size + child_code);
       candidate_logit_keys[write_offset + i] = logit_key;
       count_digit(s.cta_histogram, first_digit(score_key));
@@ -361,6 +374,8 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       const int32_t flat_id = static_cast<int32_t>(~static_cast<uint32_t>(winner_score_key));
       const int32_t parent_id = flat_id / codebook_size;
       int32_t child_code = flat_id % codebook_size;
+      // A logit of -inf (including padding) falls back to the first valid child, or 0 for an empty row.
+      // A parent score of -inf alone does not change the child code.
       if (winner_logit_keys[i] == neg_inf_key) {
         const int32_t trie_row =
             trie_parent_row<Final, Sparse>(req.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
@@ -382,11 +397,14 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
   }
 }
 
+// Device-table decode partitions gridDim.x CTAs by consecutive group boundaries.
+// Example for widths [512, 1024, 2048] and offsets [0, 2, 5, 10]
+// CTA IDs    | 0 1 | 2 3 4 | 5 6 7 8 9 |
+// Request    |  0  |   1   |     2     |
+// When requests outnumber CTAs, each CTA starts with one request and claims more from the queue.
 template <bool Final, bool Sparse, bool MultiRow>
 __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_constant__ TrieDecodeParams p) {
   static_assert(!Sparse || Final);
-  // Inline launches use one grid row per request. A device table partitions
-  // a flat grid into CTA groups and queues requests beyond resident capacity.
   const bool use_request_table = !MultiRow && p.request_table != nullptr;
   const int32_t cta_capacity = gridDim.x;
   int32_t request_idx = blockIdx.y;
@@ -417,8 +435,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_c
     segment_sync(p.selection_state, 0);
   }
 
-  // Above capacity each group has one CTA. Thread zero broadcasts the next
-  // request index between barriers before the shared slot is reused.
+  // The two CTA barriers publish the next request index and protect it until all threads have read it.
   __shared__ int32_t next_request_idx;
   while (request_idx < p.num_requests) {
     decode_request<Final, Sparse, MultiRow>(p, request_idx, ctas);

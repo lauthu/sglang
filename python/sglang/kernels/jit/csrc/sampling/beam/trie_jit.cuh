@@ -5,7 +5,12 @@
 #include "trie.cuh"
 
 namespace sglang::beam {
-// Select a depth-specific kernel and bind the validated tensor views to its workspace.
+// JIT specializations exported by mega/jit.py.
+// Depth  Sparse  Kernel         Projection input            Parent lookup
+// D0     false   trie_prefill   Full-vocabulary logits      Root
+// D1     false   trie_decode    SID logits + K1 tile stats  A
+// D2     false   trie_decode    SID logits + K1 tile stats  A * codebook_size + B
+// D2     true    trie_decode    SID logits + K1 tile stats  Rank and bitmap for (A, B)
 template <int Depth, bool Sparse>
 struct Trie {
   static constexpr auto kernel = [] {
@@ -25,16 +30,16 @@ struct Trie {
       const int reference_ctas_per_sm = use_request_table || host::runtime::get_cc_major(device) == 12 ? 5 : 4;
       return std::min(resident_ctas, reference_ctas_per_sm * static_cast<int>(host::runtime::get_sm_count(device)));
     } else {
-      // Only inline decode may choose MultiRow after the grid is prepared.
+      // Inline decode chooses single-row or MultiRow after sizing the grid, so both must fit.
       return use_request_table ? resident_ctas : std::min(resident_ctas, MultiRowLauncher::capacity(device));
     }
   }
 
-  // Tensors are contiguous. Absent optional views bind to null.
-  // W = total_beam_width. Each request uses 4 int64 elements at D0 and 8 on decode.
+  // The caller supplies contiguous tensors for the selected depth. Unused optional views bind to null.
+  // W = total_beam_width. See params.cuh for the request record and grid layouts.
   static void
   run(Tensor logits,                       // [num_rows, vocab_size] at D0, [num_rows, C] on decode
-      OptionalTensor tile_stats,           // [num_rows, tiles_per_row] packed K1 pairs on decode
+      OptionalTensor tile_stats,           // [num_rows, tiles_per_row] packed K1 pairs, required on decode
       Tensor child_offsets,                // [num_parent_rows + 1] child offsets on decode, unused at D0
       Tensor children,                     // [C] valid then masked root codes at D0, [num_edges] child codes on decode
       OptionalTensor mask_or_rank_bitmap,  // [1, C] mask at D0, [ceil(C*C/32), 2] rank and bitmap for sparse D2
@@ -47,7 +52,7 @@ struct Trie {
       OptionalTensor new_kv,               // [W, 1] D1 slots after remapping
       Tensor scratch,                      // [layout.workspace_size_u64] int64 workspace for the launch
       int32_t codebook_size,               // Codebook size C, at most 16384 at D0 and 8192 on decode
-      int32_t max_degree,                  // Upper bound on children per parent
+      int32_t max_degree,                  // Exact valid child count at D0, upper bound per parent on decode
       int32_t token_start,                 // Vocabulary ID of local code zero
       int32_t num_requests,                // Number of requests R in this launch
       int32_t grid_x_ctas,                 // CTAs per request, or total CTAs for decode with a device table
@@ -97,8 +102,8 @@ struct Trie {
       p.candidate_logit_keys = workspace.candidate_logit_keys;
       p.winner_logit_keys = workspace.winner_logit_keys;
       if (!use_request_table) {
-        // Inline requests have equal widths. Batch rows only when CTAs have
-        // multiple parents, at most two warp loads each, and only row 0 pads.
+        // Inline decode has uniform widths. MultiRow batches parents when they outnumber the CTAs.
+        // Each warp processes one parent's valid children in at most two iterations. Only parent 0 may need padding.
         const int64_t beam_width = p.inline_requests[0].beam_width;
         if (beam_width > grid_x_ctas && beam_width <= codebook_size && max_degree <= beam_width && max_degree <= 64) {
           return MultiRowLauncher::launch(p, logits.device(), grid_x_ctas, num_requests);

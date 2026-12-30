@@ -21,10 +21,10 @@ struct CTAGroup {
   int32_t size = static_cast<int32_t>(gridDim.x);
 };
 
-// Phase zero publishes initialization across the resident grid and ignores
-// selection_state. Later phases use selection_state[RADIX_STATE_I32_COUNT].
-// Requests can take different numbers of passes. In a multi-CTA group each
-// CTA contributes one arrival per local phase, so the counter needs no reset.
+// Phase 0 synchronizes the grid after initialization. Later phases are request-local.
+// Single CTA | block barriers only
+// Multi-CTA  | one arrival per CTA per phase, wait for ctas.size * phase arrivals
+// STATE_BARRIER_ARRIVALS accumulates across phases so requests can refine independently.
 SGL_DEVICE int segment_sync(int* selection_state, int phase, CTAGroup ctas = {}) {
   if (phase == 0) {
     cooperative_groups::this_grid().sync();
@@ -57,8 +57,7 @@ SGL_DEVICE float decode_sortable(uint32_t sortable_bits) {
 SGL_DEVICE uint64_t combine_key_bits(uint32_t high_bits, uint64_t low_bits) {
   return (uint64_t{high_bits} << 32) | static_cast<uint32_t>(low_bits);
 }
-// D0 packs sortable(logit) above ~child_code. Decode packs sortable(cumulative_score)
-// above ~flat_id, where flat_id = parent_id * codebook_size + child_code.
+// Inverting the logical ID gives smaller IDs priority in descending key order.
 SGL_DEVICE uint64_t pack_candidate_key(uint32_t primary_key, int flat_id) {
   return combine_key_bits(primary_key, ~static_cast<uint32_t>(flat_id));
 }
@@ -95,7 +94,6 @@ SGL_DEVICE int winner_rank(
   return device::warp::reduce_sum<32>(num_ahead);
 }
 
-// Clear this CTA's digit counts before the next pass.
 SGL_DEVICE void reset_histogram(int* cta_histogram) {
 #pragma unroll
   for (int j = 0; j < RADIX_BINS; j += THREADS_PER_CTA)
@@ -105,7 +103,6 @@ SGL_DEVICE void reset_histogram(int* cta_histogram) {
 SGL_DEVICE int first_digit(uint32_t primary_key) {
   return primary_key >> (32 - RADIX_DIGIT_BITS);
 }
-// Each digit indexes one bin in the CTA histogram.
 SGL_DEVICE void count_digit(int* cta_histogram, int digit) {
   atomicAdd(cta_histogram + digit, 1);
 }
@@ -121,8 +118,9 @@ SGL_DEVICE void publish_histogram(int* cta_histogram, int* pass_histogram) {
   }
 }
 
-// Scan the global histogram in descending digit order using CTA scratch.
-// remaining_k becomes the number still needed within the cutoff bin.
+// Scan bins in descending digit order. Only the cutoff bin may need another pass.
+// | higher digits (keep) | cutoff bin (keep all for now) | lower digits (discard) |
+// remaining_k becomes the 1-based rank within the cutoff bin.
 SGL_DEVICE int choose_cutoff_digit(
     const int* pass_histogram, int& remaining_k, int& cutoff_bin_count, int* cta_histogram, int* scan_scratch) {
   constexpr int bins_per_thread = RADIX_BINS / THREADS_PER_CTA;
@@ -164,9 +162,7 @@ SGL_DEVICE int choose_cutoff_digit(
   return scan_scratch[AUX_CUTOFF_DIGIT];
 }
 
-// A request shares selection state and packed candidate keys across CTAs.
-// Each CTA builds a private histogram and scans the combined counts in the
-// same order. Only the cutoff bin needs another digit when too many keys tie.
+// All CTAs in a request scan the same combined histogram and agree on the cutoff prefix.
 struct Radix {
   int* selection_state;                  // Global [RADIX_STATE_I32_COUNT] counters, histograms and barrier.
   int* cta_histogram;                    // Shared [RADIX_BINS] counts by digit.
@@ -176,7 +172,8 @@ struct Radix {
   int candidate_count, beam_width;       // Candidate count and requested top-k.
   CTAGroup ctas;
 
-  // The producer counts the first primary digit. Refine until all ties fit the rank buffer.
+  // The producer counts the first primary digit. A shared prefix can cover distinct scores.
+  // After MinPasses, stop if retained_count <= MAX_WINNERS. MaxPasses caps this stage.
   template <int MinPasses, int MaxPasses, bool RefineByLogit = false>
   SGL_DEVICE uint64_t
   refine(int& phase, int& remaining_k, int& retained_count, uint64_t parent_key_min = 0, uint64_t parent_key_max = 0)
@@ -189,7 +186,6 @@ struct Radix {
       const int shift = (RADIX_PASSES_PER_64_BITS - pass - 1) * 32 / RADIX_PASSES_PER_32_BITS;
       const int prefix_shift = (RADIX_PASSES_PER_64_BITS - pass) * 32 / RADIX_PASSES_PER_32_BITS;
       constexpr int logit_pass_start = RADIX_PASSES_PER_32_BITS + 1;  // After the score digits and the parent.
-      // Each pass uses one global histogram in selection_state.
       int* pass_histogram = selection_state + STATE_HISTOGRAMS +
                             (RefineByLogit ? (pass + logit_pass_start) % RADIX_PASSES_PER_64_BITS : pass) * RADIX_BINS;
       if constexpr (RefineByLogit) {
@@ -219,15 +215,18 @@ struct Radix {
       int cutoff_bin_count;
       const int digit = choose_cutoff_digit(pass_histogram, remaining_k, cutoff_bin_count, cta_histogram, scan_scratch);
       radix_prefix |= static_cast<uint64_t>(digit) << shift;
+      // beam_width - remaining_k keys are already ahead. Retain the entire cutoff bin too.
       retained_count = beam_width - remaining_k + cutoff_bin_count;
     }
     return radix_prefix;
   }
 };
 
-// Decode passes candidate_count = -1 until the first barrier publishes
-// the number of compacted candidates. The final barrier publishes the
-// cutoff survivors in insertion order. Exact ranking follows separately.
+// Global histogram rows in pass order. Early exit can skip trailing passes.
+// D0    | logit [0,1,2] | ~child_code [3,4,5] |
+// D1/D2 | score [0,1,2] | reversed parent ID [3] | logit [4,5,0] | ~flat_id [1,2,3] |
+// Decode refines only the cutoff score by parent, then only the cutoff parent by logit and ID.
+// Each recycled row is cleared before reuse. The final barrier publishes unsorted keys for exact ranking.
 template <bool UseLogitTieBreak, int MinPasses = 2>
 SGL_DEVICE int select_topk(
     int* selection_state,                  // Global [RADIX_STATE_I32_COUNT] for this request.
@@ -244,6 +243,7 @@ SGL_DEVICE int select_topk(
     CTAGroup ctas = {}) {
   publish_histogram(cta_histogram, selection_state + STATE_HISTOGRAMS);
   phase = segment_sync(selection_state, phase, ctas);
+  // Decode passes -1 until the first histogram barrier publishes the compacted count.
   if (candidate_count < 0) candidate_count = selection_state[STATE_CANDIDATE_COUNT];
   const int thread_offset = ctas.rank * THREADS_PER_CTA + threadIdx.x;
   const int thread_stride = ctas.size * THREADS_PER_CTA;
@@ -262,8 +262,7 @@ SGL_DEVICE int select_topk(
   uint64_t parent_key_max = 0, logit_cutoff = 0;
   if constexpr (UseLogitTieBreak) {
     if (retained_count > MAX_WINNERS) {
-      // Isolate the cutoff parent before refining ties by original logit.
-      // The parent histogram follows the score histograms.
+      // Reverse parent IDs so the descending scan visits smaller parent IDs first.
       int* pass_histogram = selection_state + STATE_HISTOGRAMS + RADIX_PASSES_PER_32_BITS * RADIX_BINS;
       reset_histogram(cta_histogram);
       for (int i = thread_offset; i < candidate_count; i += thread_stride) {

@@ -19,8 +19,7 @@ SGL_DEVICE float max_nan(float a, float b) {
 
 namespace sglang::beam {
 
-// Reduction buffers are required, disjoint and contiguous. Indices count
-// elements of the pointed-to type. Each CTA owns its shared storage.
+// Reduction buffers are contiguous and disjoint. Each CTA owns its shared storage.
 
 using device::beam::ptx::max_nan;
 SGL_DEVICE float exp_fast(float x) {
@@ -53,12 +52,15 @@ SGL_DEVICE float block_reduce(float x, float* warp_scratch) {
   return x;
 }
 
-// Each K1 pair holds (peak, sum(exp(logit - peak))). Rescale both sums
-// to the higher peak before combining them in the reference operand order.
+// LSE pairs for decode and standalone merge, with one FP32 value per column.
+// K1 tile      | tile_peak | sum(exp(logit - tile_peak)) |
+// Merged row   | row_peak  | sum(exp(logit - row_peak))  |
+// Normalizer   | row_peak  | log(shifted_sum)            |
+// Rescale both shifted sums to the higher peak before merging. An all-masked row returns (-inf, 0).
 SGL_DEVICE float2 merge_pair(float2 accumulated, float2 incoming) {
   const float merged_peak = fmaxf(accumulated.x, incoming.x);
   const float shift = merged_peak == -CUDART_INF_F ? 0.f : merged_peak;
-  // Round the incoming mass before fusing the accumulated product.
+  // Round the scaled incoming sum before the FMA. Swapping the two pairs can change rounding.
   const float accumulated_scale = exp_fast(__fsub_rn(accumulated.x, shift));
   const float incoming_scale = exp_fast(__fsub_rn(incoming.x, shift));
   return {merged_peak, __fmaf_rn(accumulated.y, accumulated_scale, __fmul_rn(incoming.y, incoming_scale))};
@@ -74,7 +76,7 @@ SGL_DEVICE float2 butterfly(float2 lse_pair) {
 }
 
 // Keep the 256-thread tile assignment and warp butterfly identical for
-// standalone merge, single-row decode and multi-row decode.
+// standalone merge, single-row decode and MultiRow decode.
 // Global tile_stats[tiles_per_row] holds one row of K1 float2 pairs in tile order.
 SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ tile_stats, int tiles_per_row) {
   float2 lse_pair{-CUDART_INF_F, 0.f};
@@ -83,11 +85,9 @@ SGL_DEVICE float2 row_warp_partial(const float2* __restrict__ tile_stats, int ti
   return butterfly<32>(lse_pair);
 }
 
-// Both the standalone merge and D1/D2 consume the same packed K1 partials.
-// Global tile_stats holds one row. Shared warp_scratch[WARPS_PER_CTA, 2] stores
-// consecutive FP32 (peak, shifted sum) pairs at stride two per warp.
-// Warp zero merges the warp leaders' pairs and broadcasts (peak, log mass)
-// through warp_scratch[0:2]. All threads must read it before the next row.
+// Standalone merge and single-row decode reduce one global tile_stats[tiles_per_row] slice.
+// Each warp writes its pair to shared warp_scratch[WARPS_PER_CTA, 2]. Warp 0 merges the pairs
+// and broadcasts the normalizer through warp_scratch[0:2]. The last barrier protects readers before reuse.
 SGL_DEVICE float2 reduce_row(const float2* __restrict__ tile_stats, int tiles_per_row, float* warp_scratch) {
   const int tid = threadIdx.x;
   float2 row_stats = row_warp_partial(tile_stats, tiles_per_row);
