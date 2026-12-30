@@ -787,6 +787,19 @@ class TestMegaBeamTrie(CustomTestCase):
             list(mega_trie._cta_group_offsets([512, 1024, 2048], 10)), [0, 2, 5, 10]
         )
 
+    def test_mixed_width_cta_budget(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        kernel = mega_trie._trie_module(device, 2, False, use_request_table=True)
+        for widths, target in (([32, 128], 192), ([64] * 9, kernel.capacity)):
+            with (
+                self.subTest(widths=widths),
+                patch.object(
+                    mega_trie, "_cta_group_offsets", wraps=mega_trie._cta_group_offsets
+                ) as offsets,
+            ):
+                self._check(2, widths, 256)
+                offsets.assert_called_with(widths, min(kernel.capacity, target))
+
     def test_persistent_reuses_resident_ctas(self):
         # Three mixed-width requests exactly fill the grid. Further requests
         # reuse individual CTAs without re-entering the grid barrier.

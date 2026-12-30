@@ -336,9 +336,8 @@ def _select_trie(
         return None
     # Use a rectangular grid for small, uniform batches. A device table
     # also supports uneven CTA groups and more requests than resident CTAs.
-    use_request_table = num_requests > MAX_INLINE_REQUESTS or (
-        num_requests > 1 and min(beam_widths) != max(beam_widths)
-    )
+    mixed_widths = num_requests > 1 and min(beam_widths) != max(beam_widths)
+    use_request_table = num_requests > MAX_INLINE_REQUESTS or mixed_widths
     spec = device, depth, metadata.csr is not None
     module = _trie_module(
         *spec, prepared_only=prepared_only, use_request_table=use_request_table
@@ -354,6 +353,15 @@ def _select_trie(
     grid_x_ctas = module.capacity
     cta_group_offsets = None
     if use_request_table:
+        # For small mixed batches, cap the grid before partitioning it. Extra
+        # CTAs beyond the parent rows still participate in every group barrier.
+        if (
+            mixed_widths
+            and metadata.max_degree <= MAX_WINNERS
+            and segment.offsets[-1] < grid_x_ctas
+        ):
+            target_ctas = sum(max(_MIN_DECODE_CTAS, width) for width in beam_widths)
+            grid_x_ctas = min(grid_x_ctas, target_ctas)
         cta_group_offsets = _cta_group_offsets(beam_widths, grid_x_ctas)
     else:
         # Surplus CTAs mostly wait at barriers unless a parent has many children.
