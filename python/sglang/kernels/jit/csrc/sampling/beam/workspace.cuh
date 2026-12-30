@@ -73,10 +73,14 @@ struct TrieWorkspaceLayout {
   // The first ceil(B / C) parents can pad up to min(B, C) slots each,
   // adding fewer than 2 * B slots. atomicAdd assigns compact spans with variable offsets.
   int32_t candidate_slots_per_beam;  // Amortized capacity per beam.
-  // Reserved slots across requests. Each request tracks its live candidate_count.
-  int64_t candidate_capacity;
-  int64_t winner_score_keys_offset_u64, candidate_score_keys_offset_u64;
-  int64_t lse_partials_offset_u64, logit_keys_offset_u64;  // The unused region has offset zero.
+  int64_t candidate_capacity;        // Total reserved slots. Each request tracks its live candidate_count.
+
+  // selection_state starts at base. winner_logit_keys follows candidate_logit_keys without padding.
+  int64_t winner_score_keys_offset_u64;
+  int64_t candidate_score_keys_offset_u64;
+  int64_t lse_partials_offset_u64;          // D0 only, zero on decode.
+  int64_t candidate_logit_keys_offset_u64;  // Decode only, zero at D0.
+
   int64_t workspace_size_u64;
 
   constexpr TrieWorkspaceLayout(
@@ -86,10 +90,10 @@ struct TrieWorkspaceLayout {
         winner_score_keys_offset_u64(num_requests * RADIX_STATE_U64_COUNT),
         candidate_score_keys_offset_u64(winner_score_keys_offset_u64 + num_requests * MAX_WINNERS),
         lse_partials_offset_u64(is_prefill ? candidate_score_keys_offset_u64 + candidate_capacity : 0),
-        logit_keys_offset_u64(is_prefill ? 0 : candidate_score_keys_offset_u64 + candidate_capacity),
+        candidate_logit_keys_offset_u64(is_prefill ? 0 : candidate_score_keys_offset_u64 + candidate_capacity),
         workspace_size_u64(
             is_prefill ? lse_partials_offset_u64 + num_requests * THREADS_PER_CTA
-                       : logit_keys_offset_u64 + (candidate_capacity + num_requests * MAX_WINNERS + 1) / 2) {}
+                       : candidate_logit_keys_offset_u64 + (candidate_capacity + num_requests * MAX_WINNERS + 1) / 2) {}
 
   // base[workspace_size_u64] spans the launch. Bind only the active tail.
   TrieWorkspaceView view(uint64_t* base) const {
@@ -99,7 +103,7 @@ struct TrieWorkspaceLayout {
     ws.candidate_score_keys = base + candidate_score_keys_offset_u64;
     ws.lse_partials = lse_partials_offset_u64 ? reinterpret_cast<float*>(base + lse_partials_offset_u64) : nullptr;
     ws.candidate_logit_keys =
-        logit_keys_offset_u64 ? reinterpret_cast<uint32_t*>(base + logit_keys_offset_u64) : nullptr;
+        candidate_logit_keys_offset_u64 ? reinterpret_cast<uint32_t*>(base + candidate_logit_keys_offset_u64) : nullptr;
     ws.winner_logit_keys = ws.candidate_logit_keys ? ws.candidate_logit_keys + candidate_capacity : nullptr;
     return ws;
   }
