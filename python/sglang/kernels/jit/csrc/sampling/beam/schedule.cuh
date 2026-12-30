@@ -16,7 +16,6 @@
 #include <cuda/atomic>
 
 #include "workspace.cuh"
-#include <cooperative_groups.h>
 
 namespace sglang::beam {
 
@@ -27,27 +26,23 @@ struct CTAGroup {
   int32_t size = static_cast<int32_t>(gridDim.x);
 };
 
-// Phase 0 synchronizes the grid after initialization. Later phases are request-local.
-// Single CTA | block barriers only
-// Multi-CTA  | one arrival per CTA per phase, wait for ctas.size * phase arrivals
-// STATE_BARRIER_ARRIVALS accumulates across phases so requests can refine independently.
-SGL_DEVICE int segment_sync(
-    int* selection_state,  // [RADIX_STATE_I32_COUNT] for this request, unused in phase 0
-    int phase,
+// Each request starts at round 1 with zero arrivals. All CTAs in the group
+// visit the same rounds in order. Each contributes one arrival per round,
+// so the counter never needs resetting between barriers. A lone CTA uses
+// only the block barriers.
+SGL_DEVICE int cta_group_sync(
+    int* selection_state,  // [RADIX_STATE_I32_COUNT] for this request
+    int barrier_round,
     CTAGroup ctas = {}) {
-  if (phase == 0) {
-    cooperative_groups::this_grid().sync();
-  } else {
-    __syncthreads();
-    if (threadIdx.x == 0 && ctas.size > 1) {
-      cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(selection_state[STATE_BARRIER_ARRIVALS]);
-      arrivals.fetch_add(1, cuda::memory_order_acq_rel);
-      while (arrivals.load(cuda::memory_order_acquire) < ctas.size * phase) {
-      }
+  __syncthreads();
+  if (threadIdx.x == 0 && ctas.size > 1) {
+    cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(selection_state[STATE_BARRIER_ARRIVALS]);
+    arrivals.fetch_add(1, cuda::memory_order_acq_rel);
+    while (arrivals.load(cuda::memory_order_acquire) < ctas.size * barrier_round) {
     }
-    __syncthreads();
   }
-  return phase + 1;
+  __syncthreads();
+  return barrier_round + 1;
 }
 
 // Device-table decode partitions gridDim.x CTAs by consecutive group boundaries.

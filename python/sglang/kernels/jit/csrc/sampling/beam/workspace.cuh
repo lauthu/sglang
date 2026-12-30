@@ -30,7 +30,7 @@ constexpr int CTA_AUX_I32_COUNT = AUX_CUTOFF_BIN_COUNT + 1;
 // selection_state per request (int32 indices).
 // | 0 candidate_count | 1 winner_count | 2..12289 histograms[6][2048] | 12290 next_request | 12291 barrier_arrivals |
 // Decode counts candidates including padding. Radix selection counts reserved winner slots.
-// Logit passes reuse histogram rows. Barrier arrivals accumulate across phases.
+// Logit passes reuse histogram rows. Barrier arrivals accumulate across rounds within each request.
 // Device-table decode shares request 0's next_request counter when requests outnumber CTAs.
 constexpr int STATE_CANDIDATE_COUNT = 0;
 constexpr int STATE_WINNER_COUNT = STATE_CANDIDATE_COUNT + 1;

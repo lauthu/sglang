@@ -146,9 +146,12 @@ struct Radix {
   // The producer counts the first primary digit. A shared prefix can cover distinct scores.
   // After MinPasses, stop if retained_count <= MAX_WINNERS. MaxPasses caps this stage.
   template <int MinPasses, int MaxPasses, bool RefineByLogit = false>
-  SGL_DEVICE uint64_t
-  refine(int& phase, int& remaining_k, int& retained_count, uint64_t parent_key_min = 0, uint64_t parent_key_max = 0)
-      const {
+  SGL_DEVICE uint64_t refine(
+      int& barrier_round,
+      int& remaining_k,
+      int& retained_count,
+      uint64_t parent_key_min = 0,
+      uint64_t parent_key_max = 0) const {
     const int thread_offset = ctas.rank * THREADS_PER_CTA + threadIdx.x;
     const int thread_stride = ctas.size * THREADS_PER_CTA;
     uint64_t radix_prefix = 0;
@@ -164,7 +167,7 @@ struct Radix {
         if (pass >= RADIX_PASSES_PER_64_BITS - logit_pass_start) {
           for (int i = thread_offset; i < RADIX_BINS; i += thread_stride)
             pass_histogram[i] = 0;
-          phase = segment_sync(selection_state, phase, ctas);
+          barrier_round = cta_group_sync(selection_state, barrier_round, ctas);
         }
       }
       if (RefineByLogit || pass > 0) {
@@ -181,7 +184,7 @@ struct Radix {
             count_digit(cta_histogram, static_cast<int>(radix_key >> shift) & digit_mask);
         }
         publish_histogram(cta_histogram, pass_histogram);
-        phase = segment_sync(selection_state, phase, ctas);
+        barrier_round = cta_group_sync(selection_state, barrier_round, ctas);
       }
       int cutoff_bin_count;
       const int digit = choose_cutoff_digit(pass_histogram, remaining_k, cutoff_bin_count, cta_histogram, scan_scratch);
@@ -209,11 +212,11 @@ SGL_DEVICE int select_topk(
     int* scan_scratch,                     // Shared [CTA_AUX_I32_COUNT] for the cutoff scan.
     int candidate_count,
     int beam_width,
-    int& phase,
     int codebook_size = 0,
     CTAGroup ctas = {}) {
+  int barrier_round = 1;
   publish_histogram(cta_histogram, selection_state + STATE_HISTOGRAMS);
-  phase = segment_sync(selection_state, phase, ctas);
+  barrier_round = cta_group_sync(selection_state, barrier_round, ctas);
   // Decode passes -1 until the first histogram barrier publishes the compacted count.
   if (candidate_count < 0) candidate_count = selection_state[STATE_CANDIDATE_COUNT];
   const int thread_offset = ctas.rank * THREADS_PER_CTA + threadIdx.x;
@@ -229,7 +232,7 @@ SGL_DEVICE int select_topk(
       ctas};
   int remaining_k = beam_width, retained_count = beam_width;
   auto key_cutoff = radix.refine<MinPasses, UseLogitTieBreak ? RADIX_PASSES_PER_32_BITS : RADIX_PASSES_PER_64_BITS>(
-      phase, remaining_k, retained_count);
+      barrier_round, remaining_k, retained_count);
   uint64_t parent_key_max = 0, logit_cutoff = 0;
   if constexpr (UseLogitTieBreak) {
     if (retained_count > MAX_WINNERS) {
@@ -244,14 +247,14 @@ SGL_DEVICE int select_topk(
         }
       }
       publish_histogram(cta_histogram, pass_histogram);
-      phase = segment_sync(selection_state, phase, ctas);
+      barrier_round = cta_group_sync(selection_state, barrier_round, ctas);
       int cutoff_bin_count;
       const int digit = choose_cutoff_digit(pass_histogram, remaining_k, cutoff_bin_count, cta_histogram, scan_scratch);
       retained_count = beam_width - remaining_k + cutoff_bin_count;
       parent_key_max = key_cutoff | ~static_cast<uint32_t>((RADIX_BINS - 1 - digit) * codebook_size);
       key_cutoff = parent_key_max - (codebook_size - 1);
       logit_cutoff = radix.refine<0, RADIX_PASSES_PER_64_BITS, true>(
-          phase, remaining_k, retained_count, key_cutoff, parent_key_max);
+          barrier_round, remaining_k, retained_count, key_cutoff, parent_key_max);
     }
   }
   for (int i = thread_offset; i < candidate_count; i += thread_stride) {
@@ -268,7 +271,7 @@ SGL_DEVICE int select_topk(
       if constexpr (UseLogitTieBreak) winner_logit_keys[winner_slot] = candidate_logit_keys[i];
     }
   }
-  phase = segment_sync(selection_state, phase, ctas);
+  cta_group_sync(selection_state, barrier_round, ctas);
   return retained_count;
 }
 

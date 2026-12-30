@@ -5,6 +5,7 @@
 
 #include "radix.cuh"
 #include "schedule.cuh"
+#include <cooperative_groups.h>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -96,7 +97,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
     lse_partials[cta] = peak;
     s.padding_code_or_offset = -1;
   }
-  int32_t phase = segment_sync(selection_state, 0);
+  cooperative_groups::this_grid().sync();
   float row_max = block_reduce<false>(tid < ctas_per_request ? lse_partials[tid] : -CUDART_INF_F, s.warp_scratch);
   if (isinf(row_max)) row_max = 0.f;
   float cta_exp_sum = 0.f;
@@ -116,10 +117,9 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
         s.cta_histogram,
         s.scan_scratch,
         candidate_count,
-        top_k,
-        phase);
+        top_k);
   } else {
-    segment_sync(selection_state, phase);
+    cta_group_sync(selection_state, 1);
   }
 
   const float row_exp_sum =
@@ -272,7 +272,7 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       selection_state[i] = MultiRow && i == STATE_CANDIDATE_COUNT ? beam_width : 0;
   }
   reset_histogram(s.cta_histogram);
-  if (MultiRow || !p.request_table) segment_sync(selection_state, 0);
+  if (MultiRow || !p.request_table) cooperative_groups::this_grid().sync();
 
   // MultiRow reserves [0, beam_width) for parent 0 before any atomic reservations.
   // With max_degree <= beam_width <= codebook_size, only parent 0 may need padding.
@@ -352,7 +352,6 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
 
   auto* winner_score_keys = p.winner_score_keys + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
   auto* winner_logit_keys = p.winner_logit_keys + request_idx * MAX_WINNERS;  // [MAX_WINNERS]
-  int32_t phase = 1;
   const int32_t retained_count = select_topk<true>(
       selection_state,
       winner_score_keys,
@@ -363,7 +362,6 @@ SGL_DEVICE void decode_request(const TrieDecodeParams& p, int32_t request_idx, C
       s.scan_scratch,
       -1,
       beam_width,
-      phase,
       codebook_size,
       ctas);
   if (!MultiRow && p.request_table) {
@@ -423,7 +421,7 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 4) void trie_decode(const __grid_c
   if (flat_grid) {
     request_idx = locate_request(p.cta_group_offsets(), p.num_requests, ctas);
     initialize_table_selection_state(p);
-    segment_sync(p.selection_state, 0);
+    cooperative_groups::this_grid().sync();
   }
 
   while (request_idx < p.num_requests) {
