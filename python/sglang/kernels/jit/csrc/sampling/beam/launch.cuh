@@ -50,6 +50,7 @@ inline T* optional_ptr(const OptionalTensor& t) {
 template <typename Request>
 inline void bind_requests(
     Requests<Request>& p,                   // Kernel parameters passed by value
+    host::SymbolicDevice& dev,              // Device bound to the projection logits
     int32_t num_requests,                   // Number of records R, excluding CTA offsets
     const RequestRecords& request_records,  // Host [R * record_size_i64], empty in table mode
     const OptionalTensor& request_table,    // Device int64[R * record_size_i64 + num_cta_offsets]
@@ -62,7 +63,7 @@ inline void bind_requests(
   if (request_table.has_value()) {
     auto device_records = request_table.value();
     host::TensorMatcher({int64_t{num_requests} * record_size_i64 + num_cta_offsets})  //
-        .with_device<kDLCUDA>()
+        .with_device(dev)
         .with_dtype<int64_t>()
         .verify(device_records);
     p.request_table = static_cast<const Request*>(device_records.data_ptr());

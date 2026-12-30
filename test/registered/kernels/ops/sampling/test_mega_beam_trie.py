@@ -2,6 +2,7 @@
 """Replay checks for cooperative D0, dense D1 and dense or CSR D2."""
 
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -56,6 +57,47 @@ class TestBeamLaunchArguments(CustomTestCase):
             with self.assertRaises(torch.AcceleratorError) as caught:
                 common.upload_records([], "cuda")
             self.assertIs(caught.exception, error)
+
+    def test_decode_segment_retains_prefixes_across_upload_retry(self):
+        widths = [2, 3]
+        logits = torch.empty(sum(widths), 8)
+        prefixes = common.request_tensors(
+            torch.zeros(sum(widths), 2, dtype=torch.int64),
+            widths,
+            logits.device,
+            torch.int64,
+            tail=(2,),
+        )
+        owner = weakref.ref(prefixes.owners[0])
+        segment = common.BeamProjection(logits, 2).segment_args(
+            widths,
+            leader_rows=[0, 1],
+            tail_starts=[0, 1],
+            cum_logprobs=torch.zeros(sum(widths)),
+            is_prefill=False,
+            limits=(2, 8),
+            prefixes=prefixes,
+        )
+        del prefixes
+        self.assertIsNotNone(owner())
+        records = segment.records.copy()
+        module = Mock()
+        with patch.object(
+            common,
+            "upload_records",
+            side_effect=[torch.cuda.OutOfMemoryError(), Mock()],
+        ) as upload:
+            self.assertFalse(segment.launch(module, 4, cta_group_offsets=[0, 2, 4]))
+            self.assertTrue(segment.launch(module, 3, cta_group_offsets=[0, 1, 3]))
+        self.assertEqual(segment.records, records)
+        self.assertEqual(
+            upload.call_args_list,
+            [
+                call([*records, 0, 2, 4], logits.device),
+                call([*records, 0, 1, 3], logits.device),
+            ],
+        )
+        module.launch.assert_called_once()
 
     def test_record_upload_survives_pinned_buffer_reuse(self):
         if not torch.cuda.is_available():
@@ -761,6 +803,33 @@ class TestMegaBeamTrie(CustomTestCase):
                     self._check(1, batch, 256, subset=True)
                     self._check(2, batch, 256, subset=True)
                     self._check(2, batch, 8192, sparse=True, subset=True)
+
+    def test_decode_ffi_checks_table_and_tiles(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        kernel = mega_trie._trie_module(device, 2, False, use_request_table=True)
+        key = (device, 2, False, True)
+        modules = mega_trie._trie_module.modules
+
+        def check_launch(logits, tile_stats, *args):
+            # Intercept one real launch while the descriptor owners are alive.
+            modules[key] = kernel
+            table = args[-1]
+            self.assertIsNotNone(table)
+            for invalid in (
+                None,
+                tile_stats[:-1],
+                tile_stats.float(),
+                tile_stats.cpu(),
+            ):
+                with self.assertRaises(RuntimeError):
+                    kernel.launch(logits, invalid, *args)
+            with self.assertRaises(RuntimeError):
+                kernel.launch(logits, tile_stats, *args[:-1], table.cpu())
+            return kernel.launch(logits, tile_stats, *args)
+
+        with patch.dict(modules, {key: kernel._replace(launch=check_launch)}):
+            self._check(2, [64, 128], 256)
+            self.assertIs(modules[key], kernel)
 
     def test_uniform_decode_falls_back_to_table(self):
         device = torch.device("cuda", torch.cuda.current_device())

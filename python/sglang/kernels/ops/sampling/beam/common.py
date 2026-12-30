@@ -173,6 +173,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
     offsets: list[int]
     row_offsets: list[int]
     priors: RequestTensors
+    prefixes: RequestTensors | None
     kv_rows: RequestTensors | None
     kv_len: int
 
@@ -206,7 +207,7 @@ class BeamSegment(msgspec.Struct, frozen=True):
         request_records, request_table = self.records, None
         if cta_group_offsets is not None or num_requests > MAX_INLINE_REQUESTS:
             if cta_group_offsets is not None:
-                request_records.extend(cta_group_offsets)
+                request_records = [*self.records, *cta_group_offsets]
             try:
                 request_table = upload_records(request_records, self.logits.device)
             except torch.cuda.OutOfMemoryError:
@@ -319,6 +320,7 @@ class BeamProjection(msgspec.Struct, frozen=True):
             offsets,
             row_offsets,
             parent_scores,
+            prefixes,
             kv_views,
             kv_len,
         )

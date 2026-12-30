@@ -77,7 +77,7 @@ struct Trie {
     const bool use_request_table = request_table.has_value();
     const bool flat_grid = Depth > 0 && use_request_table;
     bind_requests(
-        p, num_requests, request_records, request_table, flat_grid ? std::min(num_requests, grid_x_ctas) + 1 : 0);
+        p, dev, num_requests, request_records, request_table, flat_grid ? std::min(num_requests, grid_x_ctas) + 1 : 0);
     p.logits = static_cast<const float*>(logits.data_ptr());
     p.children = static_cast<const int32_t*>(children.data_ptr());
     p.tokens = static_cast<int64_t*>(tokens.data_ptr());
@@ -99,8 +99,12 @@ struct Trie {
       p.mask = optional_ptr<uint8_t>(mask_or_rank_bitmap);
       p.lse_partials = workspace.lse_partials;
     } else {
-      p.tile_stats = optional_ptr<float2>(tile_stats);
-      p.tiles_per_row = static_cast<int32_t>(tile_stats.value().size(1));
+      CHECK_HOST(tile_stats.has_value());
+      const auto stats = tile_stats.value();
+      TensorMatcher({logits.size(0), -1}).with_device(dev).with_dtype<int64_t>().verify(stats);
+      CHECK_HOST(logits.size(0) > 0 && stats.size(1) > 0 && stats.size(1) <= INT32_MAX / logits.size(0));
+      p.tile_stats = static_cast<const float2*>(stats.data_ptr());
+      p.tiles_per_row = static_cast<int32_t>(stats.size(1));
       p.child_offsets = static_cast<const int32_t*>(child_offsets.data_ptr());
       p.prefix_rank_bitmap = optional_ptr<int32_t>(mask_or_rank_bitmap);
       p.req_to_token = optional_ptr<int32_t>(req_to_token);
