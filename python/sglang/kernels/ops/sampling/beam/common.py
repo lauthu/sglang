@@ -47,9 +47,7 @@ def trie_workspace_size_u64(
     # less than two extra slots per beam on average. Writes are compact.
     candidate_slots_per_beam = min(codebook_size, max_degree + 2)
     candidate_capacity = total_beam_width * candidate_slots_per_beam
-    # Round once after both uint32 arrays, even for odd candidate_capacity.
-    logit_keys_size_u64 = (candidate_capacity + winner_slots + 1) // 2
-    return state_and_winners_u64 + candidate_capacity + logit_keys_size_u64
+    return state_and_winners_u64 + candidate_capacity
 
 
 class CuteTrieSelection(msgspec.Struct):

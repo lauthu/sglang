@@ -169,8 +169,8 @@ class TestMegaBeamTrie(CustomTestCase):
             )
         )
         # D0 uses one full codebook per group. D1 and D2 share a layout
-        # for both dense and CSR indices. Exercise even and odd candidate logit
-        # key counts, including compact batches with multiple groups.
+        # for both dense and CSR indices. Exercise even and odd candidate
+        # capacities, including compact batches with multiple groups.
         for args, candidate_capacity in (
             ((9, 171, 8192, 31, True), 9 * 8192),
             ((1, 37, 256, 37, False), 37 * 39),
@@ -646,21 +646,27 @@ class TestMegaBeamTrie(CustomTestCase):
         replay()
 
         if len(widths) > 1:
-            # Only the first group needs to refine tied scores into the
-            # logical flat ID. Independent barriers must tolerate extra passes.
+            # Only the first group needs extra radix passes on tied scores.
+            # Independent barriers must tolerate different pass counts.
             parent_scores[: widths[0]].zero_()
             for rs in (slice(0, 1), slice(num_leaders, num_leaders + widths[0] - 1)):
                 pairs[rs].zero_()
                 pairs[rs, :, 1].fill_(1)
                 sid_logits[rs].zero_()
             replay()
-        # Exact score ties exceed shared memory, forcing radix refinement
-        # into the inverted flat ID. Reuse the graph after changing data.
+        # More than MAX_WINNERS exact ties force radix passes on the
+        # parent ID and, for a wide parent, the child code.
         pairs.zero_()
         pairs[..., 1].fill_(1)
         sid_logits.zero_()
         parent_scores.zero_()
         replay()
+        if wide_parent:
+            # The highest code has a larger logit but still ties after FP32
+            # normalization. The child-code radix cutoff must exclude it.
+            sid_logits[0, 4096] = 2**-25
+            replay()
+            sid_logits[0, 4096] = 0
         # Verify fallback when all parents are dead and when legal children
         # are model-masked. These give distinct results for CSR and dense.
         sid_logits[:, 7] = -torch.inf
@@ -675,6 +681,69 @@ class TestMegaBeamTrie(CustomTestCase):
         pairs[leader_rows[0], :, 1] = 0
         sid_logits[tail_starts[0] + num_leaders].zero_()
         replay()
+
+    def test_decode_tied_score_cutoff(self):
+        # W=4, C=8. Only codes 2 and 7 are legal. A peak of 32 outside
+        # the codebook makes both logits round to the same FP32 score.
+        mask = torch.zeros((64, 8), device="cuda", dtype=torch.bool)
+        mask[0, [2, 7]] = True
+        metadata = build_trie_metadata(codebook_size=8, child_masks=mask)
+        prefix = torch.zeros((4, 2), device="cuda", dtype=torch.long)
+        token_start = 8
+
+        def check(vocab, prior, parents, codes, scores):
+            logits = vocab[:, token_start : token_start + 8].float().contiguous()
+            stats = _tile_stats(vocab)
+            out = try_select_trie(
+                metadata=metadata,
+                leader_logits=logits[:1],
+                tail_logits=logits[1:],
+                leader_tile_stats=stats[:1],
+                tail_tile_stats=stats[1:],
+                leader_rows=[0],
+                tail_starts=[0],
+                beam_widths=[4],
+                prefix_codes=prefix,
+                cum_logprobs=prior,
+                depth=2,
+                final=True,
+                codebook_size=8,
+                token_start=token_start,
+                child_masks=mask,
+            )
+            self.assertIsNotNone(out)
+            self.assertEqual(out.parent_idx.tolist(), parents)
+            self.assertEqual((out.tokens - token_start).tolist(), codes)
+            self.assertEqual(out.cum_logprobs.tolist(), scores)
+
+        for dtype, low, delta in (
+            (torch.float32, 1.0, 2**-23),
+            (torch.bfloat16, 2**-14, 2**-21),
+        ):
+            with self.subTest(dtype=dtype):
+                prior = torch.zeros(4, device="cuda")
+                vocab = torch.full((4, 128), -torch.inf, device="cuda", dtype=dtype)
+                vocab[:, 0] = 32
+                sid = vocab[:, token_start : token_start + 8]
+                sid[0, 2] = low
+                sid[:2, 7] = low + delta
+                score = low - 32
+                # W-1, W and W+1 finite slots. Code 7 loses both the top
+                # spot and the last spot to code 2 despite its higher logit.
+                check(
+                    vocab, prior, [0, 0, 1, 0], [2, 7, 7, 2], [score] * 3 + [-torch.inf]
+                )
+                sid[2, 2] = low
+                check(vocab, prior, [0, 0, 1, 2], [2, 7, 7, 2], [score] * 4)
+                sid[2, 7] = low + delta
+                check(vocab, prior, [0, 0, 1, 2], [2, 7, 7, 2], [score] * 4)
+
+                # All scores are -inf. Parent 0 ranks codes [0, 1, 2, 7].
+                # Padding and masked children fall back to 2 at writeback.
+                prior.fill_(-torch.inf)
+                check(vocab, prior, [0] * 4, [2, 2, 2, 7], [-torch.inf] * 4)
+                sid[0, 7] = -torch.inf
+                check(vocab, prior, [0] * 4, [2] * 4, [-torch.inf] * 4)
 
     def test_sparse_padding_uses_codebook_width(self):
         # A CSR row with one legal but masked code has W fallback positions
@@ -870,6 +939,9 @@ class TestMegaBeamTrie(CustomTestCase):
                     kernel.launch(logits, invalid, *args)
             with self.assertRaises(RuntimeError):
                 kernel.launch(logits, tile_stats, *args[:-1], table.cpu())
+            # A decode child code occupies 13 bits. Bypass Python admission.
+            with self.assertRaisesRegex(RuntimeError, "codebook_size <= 8192"):
+                kernel.launch(logits, tile_stats, *args[:-7], 8193, *args[-6:])
             # Bypass Python admission with G=4, X=3 and a full table.
             with self.assertRaisesRegex(RuntimeError, "at least one CTA per BeamGroup"):
                 kernel.launch(logits, tile_stats, *args[:-3], 3, *args[-2:])

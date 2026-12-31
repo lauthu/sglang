@@ -72,6 +72,8 @@ struct Trie {
     auto dev = SymbolicDevice{};
     TensorMatcher({-1, -1}).with_device<kDLCUDA>(dev).with_dtype<float>().verify(logits);
     TensorMatcher({-1}).with_device<kDLCUDA>(dev).with_dtype<int64_t>().verify(scratch);
+    CHECK_HOST(Depth == 0 || codebook_size <= MAX_DECODE_CODES)
+        << "Trie decode requires codebook_size <= " << MAX_DECODE_CODES;
     CHECK_HOST(codebook_size > 1 && max_degree >= 0 && max_degree <= codebook_size);
     std::conditional_t<Depth == 0, TriePrefillParams, TrieDecodeParams> p{};
     const bool use_beam_group_table = beam_group_table.has_value();
@@ -113,8 +115,6 @@ struct Trie {
       p.new_kv = optional_ptr<int32_t>(new_kv);
       p.kv_pitch = req_to_token.has_value() ? req_to_token.value().size(1) : 0;
       p.candidate_slots_per_beam = layout.candidate_slots_per_beam;
-      p.candidate_logit_keys = workspace.candidate_logit_keys;
-      p.winner_logit_keys = workspace.winner_logit_keys;
       if (should_use_warp_per_row(p, grid_x_ctas, max_degree)) {
         return WarpPerRowLauncher::launch(p, logits.device(), grid_x_ctas, num_beam_groups);
       }

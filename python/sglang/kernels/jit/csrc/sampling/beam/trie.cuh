@@ -80,9 +80,9 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
     const int32_t child_code = p.children[i];
     const uint32_t logit_key = i < p.max_degree ? sortable(row_logits[p.token_start + child_code]) : neg_inf_key;
     if (candidate_count <= MAX_WINNERS) {
-      winner_score_keys[i] = pack_candidate_key(logit_key, child_code);
+      winner_score_keys[i] = pack_root_key(logit_key, child_code);
     } else {
-      candidate_score_keys[i] = pack_candidate_key(logit_key, child_code);
+      candidate_score_keys[i] = pack_root_key(logit_key, child_code);
       count_digit(s.cta_histogram, first_digit(logit_key));
     }
   }
@@ -108,12 +108,10 @@ __global__ __launch_bounds__(THREADS_PER_CTA, 5) void trie_prefill(const __grid_
   if (tid == 0) lse_partials[THREADS_PER_CTA + cta] = cta_exp_sum;
   int32_t retained_count = candidate_count;
   if (candidate_count > MAX_WINNERS) {
-    retained_count = select_topk<false, 1>(
+    retained_count = select_topk<1>(
         selection_state,
         winner_score_keys,
         candidate_score_keys,
-        nullptr,
-        nullptr,
         s.cta_histogram,
         s.scan_scratch,
         candidate_count,
@@ -238,6 +236,10 @@ SGL_DEVICE float2 reduce_trie_rows(
   return normalizer;
 }
 
+// D1/D2 selection per BeamGroup
+//   legal children + padding -> packed score keys -> radix cutoff -> exact ranks -> output codes
+//   Rank by FP32 cumulative score descending, then parent ID and candidate child code ascending.
+//
 // D1 KV remap for one group (O = output_offset, column = kv_start).
 // Snapshot | req_to_token[kv_rows[parent_id], column] -> old_kv[O + parent_id]
 // Remap    | old_kv[O + parent_id] -> new_kv[O + rank] and req_to_token[kv_rows[rank], column]
@@ -258,12 +260,8 @@ SGL_DEVICE void decode_beam_group(const TrieDecodeParams& p, int32_t beam_group_
   const int32_t padding_width = min(beam_width, codebook_size);
   const int64_t candidate_offset = static_cast<int64_t>(output_offset) * p.candidate_slots_per_beam;
   auto* selection_state = p.selection_state + beam_group_idx * RADIX_STATE_I32_COUNT;  // [RADIX_STATE_I32_COUNT]
-  // Each BeamGroup reserves beam_width * candidate_slots_per_beam slots in both arrays.
-  // candidate_score_keys | variable-length parent spans in reservation order | unused capacity |
-  // candidate_logit_keys | matching logit keys in the same slots            | unused capacity |
-  // The packed flat_id preserves logical order regardless of which CTA reserves a span first.
+  // Each parent reserves a variable-length span. Its key preserves order across CTA reservations.
   auto* candidate_score_keys = p.candidate_score_keys + candidate_offset;  // [beam_width * candidate_slots_per_beam]
-  auto* candidate_logit_keys = p.candidate_logit_keys + candidate_offset;  // Matching sortable logit keys
   const uint32_t neg_inf_key = sortable(-CUDART_INF_F);
   const int32_t thread_offset = ctas.rank * THREADS_PER_CTA + tid;
   const int32_t thread_stride = ctas.size * THREADS_PER_CTA;
@@ -285,8 +283,7 @@ SGL_DEVICE void decode_beam_group(const TrieDecodeParams& p, int32_t beam_group_
       const int32_t child_count = p.child_offsets[trie_row + 1] - child_offset;
       if (i >= child_count) {
         candidate_score_keys[i] =
-            pack_candidate_key(neg_inf_key, padding_code(p.children, child_offset, child_count, i - child_count));
-        candidate_logit_keys[i] = neg_inf_key;
+            pack_decode_key(neg_inf_key, 0, padding_code(p.children, child_offset, child_count, i - child_count), true);
         count_digit(s.cta_histogram, first_digit(neg_inf_key));
       }
     }
@@ -334,40 +331,28 @@ SGL_DEVICE void decode_beam_group(const TrieDecodeParams& p, int32_t beam_group_
       write_offset = s.padding_code_or_offset;
     }
     for (int32_t i = thread_in_row; i < slots_to_write; i += threads_per_row) {
-      uint32_t score_key = neg_inf_key, logit_key = neg_inf_key;
+      uint32_t score_key = neg_inf_key;
+      bool fallback = true;
       int32_t child_code;
       if (i < child_count) {
         child_code = p.children[child_offset + i];
         const float logit = p.logits[logit_row * codebook_size + child_code];
-        logit_key = sortable(logit);
-        if (parent_score != -CUDART_INF_F && logit != -CUDART_INF_F) {
+        fallback = logit == -CUDART_INF_F;
+        if (parent_score != -CUDART_INF_F && !fallback) {
           score_key = compute_score_key(logit, normalizer, parent_score);
         }
       } else {
         child_code = padding_code(p.children, child_offset, child_count, i - child_count);
       }
-      // The logical flat_id uses the full codebook width even for compacted child lists.
-      candidate_score_keys[write_offset + i] = pack_candidate_key(score_key, parent_id * codebook_size + child_code);
-      candidate_logit_keys[write_offset + i] = logit_key;
+      candidate_score_keys[write_offset + i] = pack_decode_key(score_key, parent_id, child_code, fallback);
       count_digit(s.cta_histogram, first_digit(score_key));
     }
     __syncthreads();
   }
 
   auto* winner_score_keys = p.winner_score_keys + beam_group_idx * MAX_WINNERS;  // [MAX_WINNERS]
-  auto* winner_logit_keys = p.winner_logit_keys + beam_group_idx * MAX_WINNERS;  // [MAX_WINNERS]
-  const int32_t retained_count = select_topk<true>(
-      selection_state,
-      winner_score_keys,
-      candidate_score_keys,
-      candidate_logit_keys,
-      winner_logit_keys,
-      s.cta_histogram,
-      s.scan_scratch,
-      -1,
-      beam_width,
-      codebook_size,
-      ctas);
+  const int32_t retained_count = select_topk<>(
+      selection_state, winner_score_keys, candidate_score_keys, s.cta_histogram, s.scan_scratch, -1, beam_width, ctas);
   if (!WarpPerRow && p.beam_group_table) {
     for (int32_t i = tid; i < retained_count; i += THREADS_PER_CTA)
       s.cached_winner_score_keys[i] = winner_score_keys[i];
@@ -376,14 +361,13 @@ SGL_DEVICE void decode_beam_group(const TrieDecodeParams& p, int32_t beam_group_
   }
   for (int32_t i = thread_offset / 32; i < retained_count; i += thread_stride / 32) {
     const uint64_t winner_score_key = winner_score_keys[i];
-    const int32_t rank = winner_rank<true>(winner_score_keys, retained_count, i, winner_logit_keys, codebook_size);
+    const int32_t rank = winner_rank(winner_score_keys, retained_count, i);
     if (device::get_lane_id() == 0 && rank < beam_width) {
-      const int32_t flat_id = static_cast<int32_t>(~static_cast<uint32_t>(winner_score_key));
-      const int32_t parent_id = flat_id / codebook_size;
-      int32_t child_code = flat_id % codebook_size;
-      // A logit of -inf (including padding) falls back to the first valid child, or 0 for an empty row.
-      // A parent score of -inf alone does not change the child code.
-      if (winner_logit_keys[i] == neg_inf_key) {
+      const int32_t parent_id = (~winner_score_key >> PARENT_ID_SHIFT) & (MAX_WINNERS - 1);
+      int32_t child_code = (~winner_score_key >> CHILD_CODE_SHIFT) & (MAX_DECODE_CODES - 1);
+      // Only after ranking, replace padding and masked logits with the first legal code (0 for an empty row).
+      // A dead parent alone keeps the candidate code.
+      if (winner_score_key & FALLBACK_MASK) {
         const int32_t trie_row =
             trie_parent_row<Final, Sparse>(group.prefix_codes, parent_id, codebook_size, p.prefix_rank_bitmap);
         const int32_t child_offset = p.child_offsets[trie_row];

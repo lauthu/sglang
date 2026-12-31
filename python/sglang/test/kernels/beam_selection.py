@@ -78,7 +78,7 @@ def reference_trie(
     tokens, parents, scores, prefixes = [], [], [], []
     for g, w in enumerate(beam_widths):
         lo, hi = row_offsets[g : g + 2]
-        prior = cum_logprobs[lo:hi, None]
+        prior = cum_logprobs[lo:hi]
         prefix = prefix_codes[lo:hi]
         x = _rows(leader_logits, tail_logits, g, leader_rows, tail_starts, hi - lo)
         norm = _rows(
@@ -91,30 +91,33 @@ def reference_trie(
             valid = child_masks[row]
         else:
             valid = child_masks
-        # Sort before normalization. Distinct logits can round to equal scores,
-        # in which case the global sort must preserve local logit order.
-        raw = x.masked_fill(~valid, -torch.inf)
-        if depth:
-            ids = raw.argsort(dim=1, descending=True, stable=True)[:, :w]
-        else:
-            # D0 ranks one root, padding with just enough masked positions.
-            padding = min(w, c) - valid.sum()
-            eligible = valid | ((~valid).cumsum(1) <= padding)
-            ids = eligible.nonzero(as_tuple=True)[1][None, :]
-        values = raw.gather(1, ids)
-        fallback = valid.long().argmax(1, keepdim=True)
+        # Include every legal child. Only the first ceil(W / C) parents need
+        # padding. Use the lowest missing codes until each has min(W, C) slots.
+        eligible = valid.clone()
+        first = valid[: (w + c - 1) // c]
+        padding = min(w, c) - first.sum(1, keepdim=True)
+        eligible[: len(first)] |= (~first).cumsum(1) <= padding
+
+        # nonzero enumerates (parent, child) in ascending order. A stable sort
+        # preserves that order even when different logits round to one score.
+        parent, code = eligible.nonzero(as_tuple=True)
+        legal = valid[parent, code]
+        values = x[parent, code].masked_fill(~legal, -torch.inf)
+        dead = prior[parent].isneginf()
+        score = prior[parent] + ((values - norm[parent, 0]) - norm[parent, 1])
+        score.masked_fill_(values.isneginf() | dead, -torch.inf)
+        key = score if depth else values
+        picked = key.argsort(descending=True, stable=True)[:w]
+
+        # Rank by candidate code before substituting the first legal output
+        # code (zero for an empty row). A dead D0 root keeps masked legal codes.
         use_first = values.isneginf()
         if not depth:
-            # A dead root keeps its masked legal children.
-            use_first &= ~prior.isneginf() | ~valid.gather(1, ids)
-        ids = torch.where(use_first, fallback, ids)
-        score = prior + ((values - norm[:, :1]) - norm[:, 1:2])
-        score.masked_fill_(values.isneginf() | prior.isneginf(), -torch.inf)
-        key = score if depth else values
-        picked = key.flatten().argsort(descending=True, stable=True)[:w]
-        parent = picked // ids.shape[1]
-        code = ids.flatten()[picked]
-        live = score.flatten()[picked]
+            use_first &= ~dead | ~legal
+        parent = parent[picked]
+        fallback = valid.long().argmax(1)
+        code = torch.where(use_first[picked], fallback[parent], code[picked])
+        live = score[picked]
         if len(code) < w:
             pad = w - len(code)
             code = torch.cat((code, code[:1].expand(pad)))

@@ -55,8 +55,6 @@ inline bool check_constants(int inline_beam_groups, int threads,
          MAX_WINNERS == max_winners && RADIX_STATE_I32_COUNT == state_i32_count;
 }
 
-// Walk the typed views in allocation order. Only the very end may round up
-// to 64 bits, even when candidate_logit_keys has an odd number of entries.
 // This host probe never dereferences device memory.
 struct PackedRegions {
   uintptr_t begin, next;
@@ -74,12 +72,11 @@ struct PackedRegions {
   }
 
   int64_t workspace_size_u64() const {
-    return (next - begin + sizeof(uint64_t) - 1) / sizeof(uint64_t);
+    CHECK_HOST((next - begin) % sizeof(uint64_t) == 0);
+    return (next - begin) / sizeof(uint64_t);
   }
 };
 
-// Check the entire launch, including the boundary between the two uint32_t
-// arrays.
 inline int64_t trie_workspace_size_u64(tvm::ffi::TensorView scratch,
                                        int num_beam_groups,
                                        int total_beam_width, int codebook_size,
@@ -97,12 +94,9 @@ inline int64_t trie_workspace_size_u64(tvm::ffi::TensorView scratch,
   regions.expect(view.winner_score_keys, num_beam_groups * MAX_WINNERS);
   regions.expect(view.candidate_score_keys, candidate_capacity);
   if (is_prefill) {
-    CHECK_HOST(!view.candidate_logit_keys && !view.winner_logit_keys);
     regions.expect(view.lse_partials, num_beam_groups * 2 * THREADS_PER_CTA);
   } else {
     CHECK_HOST(!view.lse_partials);
-    regions.expect(view.candidate_logit_keys, candidate_capacity);
-    regions.expect(view.winner_logit_keys, num_beam_groups * MAX_WINNERS);
   }
   return regions.workspace_size_u64();
 }

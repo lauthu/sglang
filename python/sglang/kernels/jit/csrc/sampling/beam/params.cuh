@@ -87,8 +87,6 @@ struct TrieDecodeParams : BeamGroups<TrieDecodeBeamGroup>, TrieOutput {
   int32_t* req_to_token;              // [num_req_slots, kv_pitch] D1 token slots
   int32_t* old_kv;                    // [total_beam_width, 1] D1 snapshot
   int32_t* new_kv;                    // [total_beam_width, 1] D1 remap
-  uint32_t* candidate_logit_keys;     // [K] sortable logit bits in candidate slot order
-  uint32_t* winner_logit_keys;        // [num_beam_groups, MAX_WINNERS] sortable logit bits in winner slot order
   int64_t kv_pitch;                   // req_to_token row stride in int32 elements.
   int32_t candidate_slots_per_beam, tiles_per_row;
 };

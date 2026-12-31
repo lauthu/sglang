@@ -213,6 +213,9 @@ def try_select_trie(
     D1/D2 take adjacent FP32 [R,C] views (2 <= C <= 8192) and packed int64
     tile stats [R,T] with 1 <= T <= 2**24 and R*max(C,T) < 2**31. R counts
     physical rows. D1 remaps one KV slot. D2 is final and accepts dense or CSR.
+    D0 ranks by logit then code. D1/D2 rank by descending FP32 cumulative
+    score, then ascending parent ID and candidate child code. Padding and
+    masked logits use the first legal code (or zero) only at writeback.
     Device-table decode declines before launch if the grid cannot assign at
     least one CTA to each BeamGroup.
     """

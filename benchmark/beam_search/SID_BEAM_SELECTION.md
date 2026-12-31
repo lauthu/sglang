@@ -88,12 +88,32 @@ no RL on-policy target and no two-batch overlap. Fused K1 also checks the standa
 logits processor, contiguous BF16 hidden states and weights, 16-byte alignment,
 `H % 8 == 0`, no FP32 head or softcap, and `R * max(C,T) < 2^31`.
 
-**Ranking and KV.** Trie decode scores all legal children. [Radix selection](../../python/sglang/kernels/jit/csrc/sampling/beam/radix.cuh)
-orders by cumulative score descending, parent ascending, raw logit descending within
-a parent, then code ascending. For ordinary finite inputs, normalization is monotone
-within a parent. A child outside the parent's raw Top-W always has `W` siblings
-ahead, even on a rounded tie. K2 can skip the local Top-W pass. Several winners
-can share a parent, so K2 snapshots KV mappings before writing destinations.
+**Mega ranking.** D0 ranks root logits in descending order, breaking ties by
+ascending code. At D1 and D2, [K2](../../python/sglang/kernels/jit/csrc/sampling/beam/trie.cuh)
+generates every legal child. Each of the first `ceil(W / C)` parents also gets
+the smallest missing codes needed to reach at least `min(W, C)` candidates.
+These padding candidates score `-inf`. No other missing codes participate.
+
+[Radix selection and exact ranking](../../python/sglang/kernels/jit/csrc/sampling/beam/radix.cuh)
+compare one 64-bit key per decode candidate. The fields below are listed in priority order.
+
+1. FP32 cumulative score, descending. For finite inputs, K2 computes
+   `parent_score + ((logit - row_peak) - log_shifted_sum)`.
+2. BeamGroup-local parent ID, ascending.
+3. Candidate child code, ascending.
+
+Distinct logits can round to the same FP32 score bits. The smaller child code then wins
+within the parent, even at rank W. Ordinary selection can differ because it
+first selects each row's Top-W by logit. A change to a D1 prefix can also
+change the final recommendations.
+
+**Writeback and KV.** After ranking, padding and legal children with a logit
+of `-inf` emit the parent's first legal code, or zero for an empty row. A
+parent score of `-inf` alone preserves the candidate code. For example, with
+`W=3`, `C=8`, all parents dead and finite logits for parent 0's only legal
+codes 5 and 7, the first three candidates are 0, 5, 7. Their output codes are
+5, 5, 7. D1 writes these output codes to prefixes and snapshots KV before
+remapping by winning parent. D2 returns the final beams.
 
 HA (`W=2000, C=8192`) can have 2,000 live parents. QRP (`W=1800, C=256`) has at
 most 256 after D0. The other rows start at `-inf`. K2 still returns 1,800 beams.
@@ -137,9 +157,10 @@ table. They partition `[0, X)` into fixed CTAGroups. When `G > X`, the selector
 returns `None` before launching K2 or writing KV. SRT can split the declined
 segment using its existing retry logic.
 
-Trie decode reserves 12 bytes per candidate across `sum(widths) * min(C, max_degree + 2)`
-slots, plus per-group state and retained keys. Device-table decode reuses the shared
-histogram storage for retained score keys. The graph pool owns pinned descriptors through replay.
+Trie decode reserves 8 bytes per candidate across `sum(widths) * min(C, max_degree + 2)`
+slots. Each group has its own state and 2,048 eight-byte winner slots.
+Device-table decode reuses the shared histogram storage for retained score keys.
+The graph pool owns pinned descriptors through replay.
 
 The [candidate generation paths](../../python/sglang/kernels/jit/csrc/sampling/beam/schedule.cuh)
 name the threads generating **valid** children. CTAPerRow uses a CTA per BeamRow.
