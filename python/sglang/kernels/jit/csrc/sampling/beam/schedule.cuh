@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+// G = num_beam_groups, X = gridDim.x.
+//
+// Stage  Group storage  Grid    CTA scheduling   Candidate generation
+// D0     Inline         (X, G)  Rectangular      -
+// D0     Device table   (X, G)  Rectangular      -
+// D1/D2  Inline         (X, G)  Rectangular      CTAPerRow
+// D1/D2  Inline         (X, G)  Rectangular      WarpPerRow
+// D1/D2  Device table   (X, 1)  Width-weighted   CTAPerRow
+//
+// Rectangular grids use X CTAs per BeamGroup. Flat grids share X CTAs across G <= X groups.
+// Python computes the group boundaries in mega/trie.py. See params.cuh for
+// their storage and trie_jit.cuh for the grid and WarpPerRow launch conditions.
+
+#include <cuda/atomic>
+
+#include "workspace.cuh"
+
+namespace sglang::beam {
+
+// Rank and size within the CTAs cooperating on one BeamGroup. Membership stays
+// fixed through the last barrier for that group. A grid row is the default group.
+struct CTAGroup {
+  int32_t rank = static_cast<int32_t>(blockIdx.x);
+  int32_t size = static_cast<int32_t>(gridDim.x);
+};
+
+// Each BeamGroup starts at round 1 with zero arrivals. All CTAs in the CTAGroup
+// visit the same rounds in order. Each contributes one arrival per round,
+// so the counter never needs resetting between barriers. A lone CTA uses
+// only the block barriers.
+SGL_DEVICE int cta_group_sync(
+    int* selection_state,  // [RADIX_STATE_I32_COUNT] for this group
+    int barrier_round,
+    CTAGroup ctas = {}) {
+  __syncthreads();
+  if (threadIdx.x == 0 && ctas.size > 1) {
+    cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(selection_state[STATE_BARRIER_ARRIVALS]);
+    arrivals.fetch_add(1, cuda::memory_order_acq_rel);
+    while (arrivals.load(cuda::memory_order_acquire) < ctas.size * barrier_round) {
+    }
+  }
+  __syncthreads();
+  return barrier_round + 1;
+}
+
+// Device-table decode partitions gridDim.x CTAs by consecutive group boundaries.
+// Example for widths [512, 1024, 2048] and offsets [0, 2, 5, 10]
+// CTA IDs    | 0 1 | 2 3 4 | 5 6 7 8 9 |
+// BeamGroup  |  0  |   1   |     2     |
+SGL_DEVICE int32_t locate_beam_group(
+    const int64_t* cta_group_offsets,  // [num_beam_groups + 1] boundaries in CTA units
+    int32_t num_beam_groups,
+    CTAGroup& ctas) {
+  const int32_t cta = blockIdx.x;
+  int32_t lo = 0, hi = num_beam_groups;
+  while (lo + 1 < hi) {
+    const int32_t mid = (lo + hi) / 2;
+    if (cta_group_offsets[mid] <= cta) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const int32_t first_cta = static_cast<int32_t>(cta_group_offsets[lo]);
+  ctas = CTAGroup{cta - first_cta, static_cast<int32_t>(cta_group_offsets[hi]) - first_cta};
+  return lo;
+}
+
+}  // namespace sglang::beam
